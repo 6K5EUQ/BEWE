@@ -68,9 +68,9 @@ void worker(FFTViewer& v, int ch_idx){
     // 음성 프레임 올 때만 push → 음성 없으면 무음(스컬치). FM 오디오는 ext_audio 로 억제.
     DsdProc dsd; dsd.configure((double)out_sr);
     if(!dsd.start()) bewe_log_push(0,"DMR[%d] voice decoder unavailable\n", ch_idx);
-    // 음성 AGC: dsd 합성 PCM 레벨이 송신기·수신세기마다 크게 다름(실측 피크 1.5k~30k) →
-    // 프레임 피크 추적(즉시 attack, ~4.6 s 반감 decay) 해 피크를 −6 dBFS 로. 최대 ×20.
-    float agc_pk = 0.f;
+    // 음성 AGC: dsd 합성 PCM 레벨이 송신기·수신세기마다 크게 다름(실측 피크 1.5k~30k).
+    // 프레임 RMS 엔벨로프(attack 0.3, ~2.8 s 반감 decay) 를 0.3 으로 맞추고 tanh 로 스파이크 제한. 최대 ×30.
+    float agc_env = 0.f;
     const int up = std::max(1, (int)llround((double)out_sr/8000.0));   // 8k→out_sr 정수배
     float a_prev = 0.f;
     std::vector<float> nbuf; nbuf.reserve(256);
@@ -111,15 +111,16 @@ void worker(FFTViewer& v, int ch_idx){
         int64_t t = now_ms(); int sl = r.slot & 1;
         bool active = act_slot >= 0 && t - last_voice_ms[act_slot] <= 500;
         last_voice_ms[sl] = t;
-        if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_pk = 0.f; }   // 새 통화 → 새 WAV
+        if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; }   // 새 통화 → 새 WAV
         else if(sl != act_slot) return;
         if(r.muted) return;                                           // 암호화 → 무음
-        float fpk = 0.f;
-        for(int i=0;i<160;i++){ float a = fabsf(r.pcm[i] * (1.f/32768.f)); if(a>fpk) fpk=a; }
-        agc_pk = std::max(fpk, agc_pk*0.997f);
-        const float g = std::min(20.f, std::max(1.f, 0.5f / std::max(agc_pk, 1e-6f)));
+        float e2 = 0.f;
+        for(int i=0;i<160;i++){ float a = r.pcm[i] * (1.f/32768.f); e2 += a*a; }
+        float rms = sqrtf(e2/160.f);
+        agc_env = rms > agc_env ? agc_env + 0.3f*(rms-agc_env) : agc_env*0.995f;
+        const float g = std::min(30.f, std::max(1.f, 0.3f / std::max(agc_env, 1e-6f)));
         short pcm[160];
-        for(int i=0;i<160;i++){ float v = r.pcm[i]*g; pcm[i] = (short)(v>32767.f?32767:v<-32768.f?-32768:v); }
+        for(int i=0;i<160;i++) pcm[i] = (short)(32767.f * tanhf(r.pcm[i] * (g/32768.f)));
         if(rec_fp){ fwrite(pcm,sizeof(short),160,rec_fp); rec_frames+=160; }   // 8kHz mono int16 녹음
         for(int i=0;i<160;i++){
             float s = pcm[i] * (1.f/32768.f);
