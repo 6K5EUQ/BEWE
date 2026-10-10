@@ -30,7 +30,7 @@ below is the working snapshot as of 2026-07-15.
 | **DGS-1** | HOST (dev+HOST, has venv → AI/guard) | `100.99.120.110` | `ku@100.99.120.110` | `~/BEWE/build-cli` | `BEWE` |
 | **DGS-2** | HOST | `100.126.69.82` | `dsa@100.126.69.82` | `~/BEWE/build-cli` | `BEWE` |
 | **DGS-3** | HOST | `100.126.161.1` | `raspb1@100.126.161.1` | `~/BEWE/build-cli` | `BEWE` |
-| **DGS-7** | HOST (temporary, on `gram` laptop, dev+HOST) | `100.66.204.25` | *account varies — ask; gram is usually the machine you run FROM, not into* | `~/BEWE/build-cli` | `BEWE` |
+| **DGS-7** | HOST (temporary, on `gram` laptop, dev+HOST) | `100.99.245.29` | *account varies — ask; gram is usually the machine you run FROM, not into* | `~/BEWE/build-cli` | `BEWE` |
 | desk | dev only (not a base) | `100.82.246.35` | — | — | — |
 
 SSH rules that make this "just work":
@@ -260,7 +260,7 @@ old node (e.g. `raspb2`) to a new one:
 4. Start the new node: `sudo systemctl start bewe-central.service` and verify §8.
 5. **Re-point every HOST/JOIN to the new Central's Tailscale IP.** The clients
    are DGS-1 (`ku@100.99.120.110`), DGS-2 (`dsa@100.126.69.82`),
-   DGS-3 (`raspb1@100.126.161.1`), DGS-7 (`gram`, `100.66.204.25`), plus any
+   DGS-3 (`raspb1@100.126.161.1`), DGS-7 (`gram`, `100.99.245.29`), plus any
    operator workstation running the GUI. Update wherever each client stores the
    Central address, then restart that client (`/bewe-restart <base>` idioms live
    in the `bewe-fleet` skill). Confirm each reconnects: its globe marker
