@@ -120,3 +120,6 @@ BEAE/amc/data/
 BEAE/uav/.venv/
 BEAE/uav/**/__pycache__/
 BEAE/uav/data/
+# 학술대회 포스터 (로컬 전용 — public repo 에 올리지 않는다)
+SHADE_poster.*
+poster_img/

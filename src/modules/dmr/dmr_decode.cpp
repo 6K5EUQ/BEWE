@@ -41,10 +41,12 @@ void worker(FFTViewer& v, int ch_idx){
       for(int k=0;k<4;k++){ lpi[k].set(cn); lpq[k].set(cn); } }
     double dec_i=0, dec_q=0; uint32_t dec_cnt=0;
 
-    // FM 판별기 상태 + boxcar 정합필터 (1심볼 = round(out_sr/4800) 샘플)
+    // FM 판별기 상태 + DMR RRC(β=0.7) 정합필터 (dsd-fme dmrcoeffs, 61탭, ~10 sps=48kHz).
+    // boxcar 대비 ISI 대폭↓ → AMBE FEC 오류율 급감(하니스 A/B: high-err 26%→~18%).
     float prev_i=0, prev_q=0;
-    int   W = std::max(1, (int)llround((double)out_sr/4800.0));
-    std::vector<float> box(W,0.f); int box_pos=0; double box_sum=0;
+    static const float RRC[61]={0.0301506278f,0.0269200615f,0.0159662432f,-0.0013114705f,-0.0216605133f,-0.0404938748f,-0.0528141756f,-0.0543747957f,-0.0428325003f,-0.0186176083f,0.0147202645f,0.0508418571f,0.0816392577f,0.0988113688f,0.0957187780f,0.0691512084f,0.0206194642f,-0.0431564563f,-0.1107569268f,-0.1675773224f,-0.1981519842f,-0.1889130786f,-0.1308939560f,-0.0218608492f,0.1325685970f,0.3190962499f,0.5182530574f,0.7070497652f,0.8623526878f,0.9644213921f,1.0000000000f,0.9644213921f,0.8623526878f,0.7070497652f,0.5182530574f,0.3190962499f,0.1325685970f,-0.0218608492f,-0.1308939560f,-0.1889130786f,-0.1981519842f,-0.1675773224f,-0.1107569268f,-0.0431564563f,0.0206194642f,0.0691512084f,0.0957187780f,0.0988113688f,0.0816392577f,0.0508418571f,0.0147202645f,-0.0186176083f,-0.0428325003f,-0.0543747957f,-0.0528141756f,-0.0404938748f,-0.0216605133f,-0.0013114705f,0.0159662432f,0.0269200615f,0.0301506278f};
+    const float RRC_G=6.82973073748f;   // DC 이득 1 정규화
+    float rhist[61]={0}; int rpos=0;
 
     DmrDecoder dec; dec.configure((double)out_sr);
     long frames=0;
@@ -167,7 +169,7 @@ void worker(FFTViewer& v, int ch_idx){
                          // (polLock_/omega_ 적응 유지 — 약신호 재획득 성능 보존).
             for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
             dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
-            std::fill(box.begin(),box.end(),0.f); box_sum=0; box_pos=0;
+            std::fill(rhist,rhist+61,0.f); rpos=0;
             idle_skip=false;
         }
 
@@ -179,7 +181,7 @@ void worker(FFTViewer& v, int ch_idx){
             rp=(wp-keep)&IQ_RING_MASK; my_rp.store(rp,std::memory_order_release);
             for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
             dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
-            std::fill(box.begin(),box.end(),0.f); box_sum=0; box_pos=0;
+            std::fill(rhist,rhist+61,0.f); rpos=0;
             dec.reset();
             lag=(wp-rp)&IQ_RING_MASK;
         }
@@ -197,12 +199,14 @@ void worker(FFTViewer& v, int ch_idx){
             float oi=(float)(dec_i/dec_cnt), oq=(float)(dec_q/dec_cnt);
             dec_i=dec_q=0; dec_cnt=0;
 
-            // FM 판별 (순시주파수) → boxcar 정합필터(이동평균) → 디코더
+            // FM 판별 (순시주파수) → RRC 정합필터(β=0.7, 61탭 FIR) → 디코더
             float dft = atan2f(oq*prev_i - oi*prev_q, oi*prev_i + oq*prev_q + 1e-20f);
             prev_i=oi; prev_q=oq;
-            box_sum += dft - box[box_pos]; box[box_pos]=dft;
-            if(++box_pos>=W) box_pos=0;
-            dec.feed((float)(box_sum/W));   // 스컬치 열림 구간만 복조 (gate 닫힘은 위에서 continue)
+            rhist[rpos]=dft;
+            float acc=0; int j=rpos;
+            for(int k=0;k<61;k++){ acc+=RRC[k]*rhist[j]; j=(j==0)?60:j-1; }
+            rpos=(rpos+1)%61;
+            dec.feed(acc/RRC_G);            // 스컬치 열림 구간만 복조 (gate 닫힘은 위에서 continue)
         }
         my_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release);
 
