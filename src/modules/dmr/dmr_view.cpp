@@ -267,7 +267,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 std::string rp; int rst = dmr_rec_state(S.rec_id, rp);
                 bool playing = rst==2 && !rp.empty() && v.audio_player &&
                                v.audio_player->active() && v.audio_player->path()==rp;
-                ImGui::PushID((int)(S.rec_id & 0x7fffffffu));
+                ImGui::PushID(rvis[r]);                        // 세션 행 기준 (한 녹음을 두 세션이 공유할 수 있음)
                 if(rst==3){
                     modview::cell("no file", ImVec4(0.45f,0.45f,0.45f,1.f));   // 호스트에 파일없음
                 } else if(playing){                                           // 재생중 → 정지 + 진행바(실제 길이)
