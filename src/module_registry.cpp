@@ -238,6 +238,18 @@ float bewe_mod_ch_spec_bw(int ch){
     return best;
 }
 
+float bewe_mod_ch_lock_bw(int ch){
+    if(ch<0 || ch>=64) return 0.f;
+    float best = 0.f;
+    std::lock_guard<std::mutex> lk(g_fw_mtx);
+    for(auto& kv : g_fw){
+        if(!((kv.second.host_mask>>ch)&1)) continue;
+        const BeweModule* m = find_mod(kv.first.c_str());
+        if(m && m->lock_bw && m->spec_bw_hz > best) best = m->spec_bw_hz;
+    }
+    return best;
+}
+
 void bewe_mod_host_announce(FFTViewer& v){
     (void)v;
     for(auto& m : reg()) if(m.target_modes) host_send_state(m.id);
@@ -271,6 +283,18 @@ static void host_apply_set_owned(FFTViewer& v, const BeweModule& m, int ch, bool
 static void host_apply_set(FFTViewer& v, const BeweModule& m, int ch, bool on){
     if(ch<0 || ch>=MAX_CHANNELS) return;
     bool ok = false;
+#ifdef BEWE_HOST_BUILD
+    // 폭 고정 디코더: 워커가 새 대역으로 뜨도록 host_start 전에 필터를 규격 폭으로 맞춘다.
+    if(on && m.lock_bw && m.spec_bw_hz > 0.f){
+        Channel& c = v.channels[ch];
+        float mid = (c.s + c.e) * 0.5f, half = m.spec_bw_hz * 0.5e-6f;
+        if(fabsf((c.e - c.s) - 2.f*half) > 1e-6f){
+            c.s = mid - half; c.e = mid + half;
+            if(c.dem_run.load()){ Channel::DemodMode md = c.mode; v.stop_dem(ch,false); v.start_dem(ch, md); }
+            if(v.net_srv) v.net_srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
+        }
+    }
+#endif
     if(on){ if(m.host_start) ok = m.host_start(v, ch); }
     else  { if(m.host_stop)  m.host_stop(v, ch); }
     {

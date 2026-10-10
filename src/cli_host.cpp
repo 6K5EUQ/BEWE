@@ -1648,6 +1648,11 @@ void run_cli_host(){
     srv->cb.on_update_ch_range = [&](int idx, float s, float e){
         if(idx<0||idx>=MAX_CHANNELS) return;
         Channel& c = v.channels[idx];
+        // 폭 고정 디코더(DMR 등)가 켜진 채널: 이동만 반영, 폭은 규격값으로 되돌린다
+        if(float lb = bewe_mod_ch_lock_bw(idx); lb > 0.f){
+            float mid = (s + e) * 0.5f, half = lb * 0.5e-6f;
+            s = mid - half; e = mid + half;
+        }
         // detect 채널을 lock 아닌 상태에서 사용자가 넓히면(= 탐색 대역을 다시 그린 것)
         // det_s/det_e 도 따라가야 한다. arm 시점 값만 붙들고 있으면, 신호가 끝나 release
         // 될 때 ch.s/e 를 옛 폭으로 되돌려 사용자가 늘린 게 사라진다.

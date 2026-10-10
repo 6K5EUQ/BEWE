@@ -30,6 +30,9 @@ struct BeweModule {
     // — 디코더가 원하는 통과대역과 화면의 필터가 어긋나지 않게 하고, 버스트마다 검출 폭이
     // 흔들려도 디코더 입력이 흔들리지 않게 한다.
     float spec_bw_hz;
+    // true = 디코드가 켜진 채널의 필터 폭을 spec_bw_hz 로 고정한다. 켜는 순간 중심 기준으로
+    // 맞추고, 켜져 있는 동안 리사이즈 요청은 폭을 되돌린다(이동은 허용).
+    bool lock_bw;
     // ── GUI hooks (CLI 빌드에선 nullptr) ──
     void (*init)(FFTViewer& v);                            // 시작 시 1회 (DB 로드 등)
     void (*draw_content)(FFTViewer& v, bool just_opened);  // 데이터 뷰 탭 내용
@@ -88,6 +91,8 @@ bool bewe_mod_ch_decode_on(bool remote, int ch);                 // decode 활�
 // detect 가 신호를 잡을 때 필터 폭을 이 값으로 맞추는 데 쓴다 — 중심주파수는 검출값,
 // 폭은 규격값.
 float bewe_mod_ch_spec_bw(int ch);
+// 이 채널에 켜진 lock_bw 디코더의 규격 폭 (Hz). 없으면 0 → 리사이즈 자유.
+float bewe_mod_ch_lock_bw(int ch);
 void bewe_mod_reconcile(FFTViewer& v);                           // want↔host_mask 재조정 (HOST 주기 호출)
 void bewe_mod_want_clear_ch(int ch);                             // 채널 진짜 삭제 시 그 ch want 해제
 // ── 모듈 가용성 (그 기지에서 이 모듈이 실제로 동작 가능한가) ────────────────
