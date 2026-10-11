@@ -313,7 +313,7 @@ void worker(FFTViewer& v, int ch_idx){
     long C=((long)(SEG_S*sr)/H+1)*H, P=H, Q=((long)(0.005*sr)/H+1)*H;
     long K=P+C+Q, nblk=K/H, ny=nblk*Hm, nbb=(long)(ny*FS_BB/r);
 
-    // 포워드 FFT plan + per-thread 역FFT scratch
+    // 포워드 FFT plan + per-thread scratch (역FFT 버퍼 + 포워드 입력)
     int NT=(int)std::thread::hardware_concurrency(); if(NT<1)NT=1; if(NT>8)NT=8;
     fftwf_complex* xin=fftwf_alloc_complex(L);
     fftwf_complex* spec=fftwf_alloc_complex((size_t)L*nblk);
@@ -321,8 +321,12 @@ void worker(FFTViewer& v, int ch_idx){
     fftwf_complex* tb0=fftwf_alloc_complex(M);
     fftwf_plan pi=fftwf_plan_dft_1d(M,tb0,tb0,FFTW_BACKWARD,FFTW_ESTIMATE);
     fftwf_free(tb0);
-    std::vector<fftwf_complex*> tbs(NT), ys(NT); std::vector<std::vector<cd>> bbs(NT);
-    for(int t=0;t<NT;t++){ tbs[t]=fftwf_alloc_complex(M); ys[t]=fftwf_alloc_complex(ny); bbs[t].assign(nbb,cd(0,0)); }
+    std::vector<fftwf_complex*> tbs(NT), ys(NT), xins(NT); std::vector<std::vector<cd>> bbs(NT);
+    for(int t=0;t<NT;t++){ tbs[t]=fftwf_alloc_complex(M); ys[t]=fftwf_alloc_complex(ny);
+        xins[t]=fftwf_alloc_complex(L); bbs[t].assign(nbb,cd(0,0)); }
+    // pass A 채널 baseband 풀 — passB 가 재채널라이즈 없이 재사용 (채널라이징 절반). 메모리 상한 POOL개.
+    const int POOL=std::min<int>(24, elrs_dsp::FC_N);
+    std::vector<std::vector<cd>> pool(POOL); for(auto& p:pool) p.assign(nbb,cd(0,0));
 
     BlindTracker tracker;
     std::unordered_map<int,MavReasm> mav;
@@ -380,26 +384,32 @@ void worker(FFTViewer& v, int ch_idx){
         }
         if(scanci.empty()){ dehop=false; for(size_t ci=0;ci<chs.size();ci++) scanci.push_back(ci); }
 
-        // ── 포워드 FFT (단일 스레드; plan 공유 안전 위해) ──
-        for(long j=0;j<nblk;j++){
-            for(long k=0;k<L;k++){ xin[k][0]=(float)win[j*H+k].real(); xin[k][1]=(float)win[j*H+k].imag(); }
-            fftwf_execute_dft(pf,xin,spec+j*L);
-        }
-        // ── pass A: 채널별 블록 에너지 → 블록별 최대(win) [누출 게이트용] ──
+        // ── 포워드 FFT (블록 단위 멀티스레드; per-thread xin, plan 은 distinct 배열에 thread-safe) ──
+        { std::vector<std::thread> th; long per=(nblk+NT-1)/NT;
+          auto fwd=[&](int t){ for(long j=t*per; j<std::min((long)nblk,(long)(t+1)*per); j++){
+              fftwf_complex* xi=xins[t];
+              for(long k=0;k<L;k++){ xi[k][0]=(float)win[j*H+k].real(); xi[k][1]=(float)win[j*H+k].imag(); }
+              fftwf_execute_dft(pf,xi,spec+j*L); } };
+          for(int t=0;t<NT;t++){ if((long)t*per>=nblk) break; th.emplace_back(fwd,t); }
+          for(auto& x:th) x.join(); }
+        // ── pass A: 채널별 블록 에너지 → 블록별 최대(win) [누출 게이트용]. baseband 는 POOL 에 보존 ──
         long nsym_blk=nbb/CH.NSYM; size_t NSC=scanci.size();
         std::vector<double> Emat(NSC*nsym_blk), winmax(nsym_blk,0);
         auto passA=[&](int t,size_t i0,size_t i1){ for(size_t i=i0;i<i1;i++){ size_t ci=scanci[i];
-            channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bbs[t].data());
-            block_energy(bbs[t].data(),nbb,CH.NSYM,&Emat[i*nsym_blk]); } };
+            cd* bb = (i<(size_t)POOL)? pool[i].data() : bbs[t].data();
+            channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb);
+            block_energy(bb,nbb,CH.NSYM,&Emat[i*nsym_blk]); } };
         { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
           for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passA,t,i0,i1); }
           for(auto& x:th) x.join(); }
         for(long b=0;b<nsym_blk;b++){ double mx=0; for(size_t i=0;i<NSC;i++){ double e=Emat[i*nsym_blk+b]; if(e>mx)mx=e; } winmax[b]=mx; }
-        // ── pass B: 채널별 디처프 (멀티스레드) → 패킷 ──
+        // ── pass B: 디처프 → 패킷. POOL 에 있는 채널은 passA baseband 재사용(재채널라이즈 생략) ──
         std::vector<std::vector<Pkt>> perT(NT);
         auto passB=[&](int t,size_t i0,size_t i1){ for(size_t i=i0;i<i1;i++){ size_t ci=scanci[i];
-            channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bbs[t].data());
-            demod_channel(bbs[t].data(),nbb,chs[ci],t0,CH,R,winmax.data(),perT[t]); } };
+            cd* bb;
+            if(i<(size_t)POOL) bb=pool[i].data();
+            else { bb=bbs[t].data(); channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb); }
+            demod_channel(bb,nbb,chs[ci],t0,CH,R,winmax.data(),perT[t]); } };
         { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
           for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passB,t,i0,i1); }
           for(auto& x:th) x.join(); }
@@ -456,7 +466,7 @@ void worker(FFTViewer& v, int ch_idx){
         }
     }
     fftwf_destroy_plan(pf); fftwf_destroy_plan(pi); fftwf_free(xin); fftwf_free(spec);
-    for(int t=0;t<NT;t++){ fftwf_free(tbs[t]); fftwf_free(ys[t]); }
+    for(int t=0;t<NT;t++){ fftwf_free(tbs[t]); fftwf_free(ys[t]); fftwf_free(xins[t]); }
     if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx);
     bewe_log_push(0,"ELRS[%d] stop\n",ch_idx);
 }
