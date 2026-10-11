@@ -73,17 +73,18 @@ static void block_energy(const cd* bb, long nbb, int NSYM, double* pw){
 // ── 1채널 baseband 버스트 디처프 (SF 가변, win 누출게이트) ───────────────────
 static void demod_channel(const cd* bb, long nbb, int ch, double t0,
                           const elrs_dsp::Chirp& chp, const RateCfg& R,
-                          const double* win, std::vector<Pkt>& out){
+                          const double* win, const double* pw_pre, std::vector<Pkt>& out){
     const int NSYM=chp.NSYM, N=chp.N, NPAY=R.npay, NPRE=R.npre;
     long nsym_blk=nbb/NSYM;
     if(nsym_blk<NPRE+NPAY+10) return;
-    std::vector<double> pw(nsym_blk), tmp(nsym_blk); double pmax=0;
-    for(long b=0;b<nsym_blk;b++){ double e=0; for(int k=0;k<NSYM;k++) e+=std::norm(bb[b*NSYM+k]);
-        pw[b]=tmp[b]=e; if(e>pmax)pmax=e; }
-    std::nth_element(tmp.begin(),tmp.begin()+nsym_blk/10,tmp.end());
+    // 블록 에너지는 passA 가 이미 계산(pw_pre) — 재계산 않고 그대로 쓴다. tmp=임계용 복사본.
+    const double* pw=pw_pre;
+    static thread_local std::vector<double> tmp; if((long)tmp.size()<nsym_blk) tmp.resize(nsym_blk);
+    double pmax=0; for(long b=0;b<nsym_blk;b++){ double e=pw[b]; tmp[b]=e; if(e>pmax)pmax=e; }
+    std::nth_element(tmp.begin(),tmp.begin()+nsym_blk/10,tmp.begin()+nsym_blk);
     double thr=tmp[nsym_blk/10]*3.0; if(thr<pmax*1e-6) thr=pmax*1e-6;
     const long WLEN=NSYM*(NPRE+NPAY+24);
-    std::vector<cd> dw(WLEN);
+    static thread_local std::vector<cd> dw; if((long)dw.size()<WLEN) dw.resize(WLEN);
     auto derot=[&](const cd* src,long n,double df){ cd ph(1,0), w=std::exp(cd(0,-2*M_PI*df/FS_BB));
         for(long j=0;j<n;j++){ dw[j]=src[j]*ph; ph*=w; if((j&1023)==1023) ph/=std::abs(ph); } };
     auto pre_q=[&](long st,int& bin)->double{ double q=0; int b0=-1;
@@ -126,7 +127,8 @@ static void demod_channel(const cd* bb, long nbb, int ch, double t0,
                 if(std::min(s1,s2)>sbest){ sbest=std::min(s1,s2); kd=k; grid=gc; tau=tc; } } }
         double nu=fmod(bup-tau+1.5*N,N)-N/2.0, nfr=nu-floor(nu);
         if(nfr!=0){ bestdf+=nfr*BW/N; nu-=nfr; derot(bb+base,wlen,bestdf); }
-        std::vector<int> hist(N,0);
+        static thread_local std::vector<int> hist; if((int)hist.size()<N) hist.resize(N);
+        std::fill(hist.begin(), hist.begin()+N, 0);
         for(int k=0;k<kd-4;k++){ double sn; int bk=chp.dechirp(&dw[grid+k*NSYM],chp.up.data(),&sn); if(sn>6) hist[bk]++; }
         int prebin=0; for(int k=1;k<N;k++) if(hist[k]>hist[prebin]) prebin=k;
         long ds=grid+(long)((kd+2.25)*NSYM);
@@ -408,7 +410,7 @@ void worker(FFTViewer& v, int ch_idx){
             cd* bb;
             if(i<(size_t)POOL) bb=pool[i].data();
             else { bb=bbs[t].data(); channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb); }
-            demod_channel(bb,nbb,chs[ci],t0,CH,R,winmax.data(),perT[t]); } };
+            demod_channel(bb,nbb,chs[ci],t0,CH,R,winmax.data(),&Emat[i*nsym_blk],perT[t]); } };
         { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
           for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passB,t,i0,i1); }
           for(auto& x:th) x.join(); }

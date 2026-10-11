@@ -3,6 +3,7 @@
 #include "dmr_meta.hpp"
 #include "config.hpp"
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -12,7 +13,7 @@ struct FFTViewer;
 namespace dmr_mod {
 
 extern std::mutex              mtx;
-extern std::vector<DmrRecord>  log;
+extern std::deque<DmrRecord>   log;   // pop-front O(1) (vector 는 O(n))
 extern char                    filter[64];
 constexpr int LOG_MAX = 100000;
 

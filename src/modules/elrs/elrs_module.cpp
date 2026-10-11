@@ -19,7 +19,7 @@
 namespace elrs_mod {
 
 std::mutex              mtx;
-std::vector<ElrsRecord> log;
+std::deque<ElrsRecord> log;
 uint64_t                log_gen = 0;
 char                    filter[64] = {};
 
@@ -99,9 +99,14 @@ static std::string store_path(int64_t t_ms){
     return store_dir() + "/elrs_" + d + ".jsonl";
 }
 void store_append(const ElrsRecord& m){
-    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
-    mkdir(store_dir().c_str(),0755);
-    FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
+    // 핸들 캐시: 레코드마다 mkdir/fopen/fclose 하지 않고 열어 둔 채 날짜 롤오버 때만 reopen.
+    // 다중 DM_NONE 워커가 동시 호출 가능 → mutex 필수. fflush 로 동일프로세스 read 가시성 유지.
+    static std::mutex fmtx; static FILE* f=nullptr; static std::string cur_path; static bool dir_made=false;
+    std::lock_guard<std::mutex> lk(fmtx);
+    if(!dir_made){ mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(store_dir().c_str(),0755); dir_made=true; }
+    std::string p=store_path(m.t_ms);
+    if(f && p!=cur_path){ fclose(f); f=nullptr; }
+    if(!f){ f=fopen(p.c_str(),"ab"); if(!f) return; cur_path=p; }
     fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"u2\":%d,\"u3\":%d,\"u4\":%d,\"u5\":%d,"
               "\"lk\":%d,\"lq\":%d,\"ri\":%d,\"np\":%d,\"nh\":%d,\"cn\":%d,\"co\":%d",
         (long long)m.t_ms,m.ch,m.freq,m.uid2,m.uid3,m.uid4,m.uid5,
@@ -112,7 +117,7 @@ void store_append(const ElrsRecord& m){
     if(m.has_rc)  fprintf(f,",\"rcn\":%d,\"rc0\":%d,\"rc1\":%d,\"rc2\":%d,\"rc3\":%d,\"arm\":%d",
                           m.rc_cnt,m.rc[0],m.rc[1],m.rc[2],m.rc[3],m.rc_arm);
     fprintf(f,"}\n");
-    fclose(f);
+    fflush(f);
 }
 bool store_read_today(std::string& out){
     int64_t now=(int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -173,7 +178,7 @@ static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t 
 }
 
 // ── Hist (과거조회) ──────────────────────────────────────────────────────────
-static std::vector<ElrsRecord> g_stash;
+static std::deque<ElrsRecord> g_stash;
 static void log_stash(){ std::lock_guard<std::mutex> lk(mtx); g_stash=std::move(log); log.clear(); log_gen++; }
 static void log_restore(){ std::lock_guard<std::mutex> lk(mtx); log=std::move(g_stash); g_stash.clear(); log_gen++; }
 static void on_hist_file(const char* station, const char* data, size_t n){
@@ -192,7 +197,7 @@ void local_load_today(FFTViewer& v){
     std::vector<ElrsRecord> parsed; store_parse_jsonl(body.data(),body.size(),parsed);
     for(auto& m : parsed) strncpy(m.station,"LOCAL",sizeof(m.station)-1);
     std::lock_guard<std::mutex> lk(mtx);
-    if(!parsed.empty()) log=std::move(parsed);
+    if(!parsed.empty()) log.assign(parsed.begin(), parsed.end());
     if((int)log.size()>LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
     log_gen++;
 }

@@ -3,6 +3,7 @@
 #include "elrs_meta.hpp"
 #include "config.hpp"
 #include <atomic>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -12,7 +13,7 @@ struct FFTViewer;
 namespace elrs_mod {
 
 extern std::mutex              mtx;
-extern std::vector<ElrsRecord> log;
+extern std::deque<ElrsRecord>  log;   // pop-front O(1) (vector 는 O(n))
 extern uint64_t                log_gen;
 extern char                    filter[64];
 constexpr int LOG_MAX = 50000;

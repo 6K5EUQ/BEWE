@@ -20,7 +20,7 @@
 namespace dmr_mod {
 
 std::mutex             mtx;
-std::vector<DmrRecord> log;
+std::deque<DmrRecord> log;
 char                   filter[64] = {};
 
 // ── 워커 슬롯 ──────────────────────────────────────────────────────────────
@@ -96,11 +96,7 @@ static void station_disp(const char* sid, char* out, size_t cap){
 }
 
 // ── 호스트 일 단위 JSONL 아카이브 ──────────────────────────────────────────
-static std::string store_dir(){
-    const char* home = getenv("HOME");
-    std::string base = home ? std::string(home) : std::string(".");
-    return base + "/BEWE/modules/dmr";
-}
+static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/dmr"; }   // rec 경로와 동일 베이스
 static void mkdirs(const std::string& path){
     std::string p;
     for(size_t i=0;i<path.size();i++){ p += path[i];
@@ -118,13 +114,14 @@ static std::string store_path_today(){
     return store_dir() + "/dmr_" + d + ".jsonl";
 }
 void store_append(const DmrRecord& m){
-    static std::mutex fmtx;
+    // 핸들 캐시: 레코드마다 mkdir/fopen/fclose 하지 않고 열어 둔 채 날짜 롤오버 때만 reopen.
+    static std::mutex fmtx; static FILE* f=nullptr; static std::string cur_path; static bool dir_made=false;
     std::lock_guard<std::mutex> lk(fmtx);
-    mkdirs(store_dir());
+    if(!dir_made){ mkdirs(store_dir()); dir_made=true; }
     char d[9]; kst_date_of(m.t_ms, d);
     std::string path = store_dir() + "/dmr_" + d + ".jsonl";
-    FILE* f = fopen(path.c_str(), "ab");
-    if(!f) return;
+    if(f && path!=cur_path){ fclose(f); f=nullptr; }
+    if(!f){ f=fopen(path.c_str(),"ab"); if(!f) return; cur_path=path; }
     fprintf(f,
         "{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"crc\":%d,\"sl\":%d,\"cc\":%d,"
         "\"dt\":%d,\"flco\":%d,\"csbko\":%d,\"src\":%u,\"dst\":%u,\"ct\":%d,\"v\":%d,\"e\":%d,\"rid\":%llu",
@@ -142,7 +139,7 @@ void store_append(const DmrRecord& m){
     if(m.has_raw){  fprintf(f,",\"raw\":\""); for(int i=0;i<10;i++) fprintf(f,"%02X",m.raw[i]); fprintf(f,"\""); }
     if(m.vframes>0) fprintf(f,",\"vf\":%d,\"q\":%.2f,\"sig\":%.1f",m.vframes,m.ambe_err,m.sig_db);
     fprintf(f,"}\n");
-    fclose(f);
+    fflush(f);
 }
 bool store_read_today(std::string& out){
     out.clear();
@@ -235,7 +232,7 @@ static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t 
 }
 
 // ── 과거조회(Hist): 라이브 log 대피/복원 + 과거 JSONL 오버레이 ──────────────
-static std::vector<DmrRecord> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
+static std::deque<DmrRecord> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
 static void log_stash(){
     std::lock_guard<std::mutex> lk(mtx);
     g_stash = std::move(log); log.clear();   // move: 이전 잔여 버퍼 폐기
@@ -268,7 +265,7 @@ void local_load_today(FFTViewer& v){
     store_parse_jsonl(body.data(), body.size(), parsed);
     for(auto& m : parsed) strncpy(m.station, "LOCAL", sizeof(m.station)-1);
     std::lock_guard<std::mutex> lk(mtx);
-    if(!parsed.empty()) log = std::move(parsed);
+    if(!parsed.empty()) log.assign(parsed.begin(), parsed.end());
     if((int)log.size() > LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
 }
 #endif
