@@ -93,6 +93,8 @@ void worker(FFTViewer& v, int ch_idx){
     auto rec_close = [&](){
         if(rec_fp){ fseek(rec_fp,0,SEEK_SET); ch.audio_rec_write_wav_hdr(rec_fp,8000,rec_frames); fclose(rec_fp); rec_fp=nullptr; }
         if(cur_rec_id && q_frames>0){
+            if(!q_src) q_src=pend_src;   // 통화 중간 진입: 시작 땐 0 → 도중 LC 로 채워진 ID 로 메움
+            if(!q_dst) q_dst=pend_dst;
             DmrRecord s{}; s.ch=ch_idx; s.is_voice=true; s.rec_id=cur_rec_id;
             s.src_id=q_src; s.dst_id=q_dst;
             s.vframes=q_frames; s.ambe_err=(float)(q_err/q_frames); s.sig_db=(float)(q_sig/q_frames);
