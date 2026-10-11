@@ -74,14 +74,17 @@ struct Chirp {
         }
     }
     // seg(NSYM) × ref → (bin, snr). ref = up(디코드) 또는 dn(SFD).
+    // 핫패스: 창당 수백만 회 호출 → thread_local 스크래치 재사용(호출마다 할당 금지).
     int dechirp(const cd* seg, const cd* ref, double* snr_out) const {
-        std::vector<cd> buf(NSYM);
+        static thread_local std::vector<cd> buf; static thread_local std::vector<double> g, t;
+        if((int)buf.size()<NSYM) buf.resize(NSYM);
+        if((int)g.size()<N){ g.resize(N); t.resize(N); }
         for(int k=0;k<NSYM;k++) buf[k]=seg[k]*ref[k];
         fft(buf.data(),NSYM,0);
-        std::vector<double> g(N,0.0);
+        for(int b=0;b<N;b++) g[b]=0.0;
         for(int o=0;o<OS;o++) for(int b=0;b<N;b++) g[b]+=std::abs(buf[o*N+b]);
         int bb=0; double mx=0; for(int b=0;b<N;b++) if(g[b]>mx){ mx=g[b]; bb=b; }
-        if(snr_out){ std::vector<double> t=g; std::nth_element(t.begin(),t.begin()+N/2,t.end());
+        if(snr_out){ for(int b=0;b<N;b++) t[b]=g[b]; std::nth_element(t.begin(),t.begin()+N/2,t.begin()+N);
             double med=t[N/2]; *snr_out=mx/(med+1e-12); }
         return bb;
     }

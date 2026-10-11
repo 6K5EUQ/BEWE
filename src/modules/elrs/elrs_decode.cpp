@@ -16,6 +16,8 @@
 #include <complex>
 #include <unordered_map>
 #include <map>
+#include <mutex>
+#include <atomic>
 #include <cstring>
 
 namespace elrs_mod {
@@ -151,41 +153,71 @@ static void dedup(std::vector<Pkt>& v){
 
 // ── 블라인드 FHSS 트래커 (blind_fhss 포팅) ──────────────────────────────────
 struct BlindTracker {
-    std::map<std::pair<int,int>,int> sync_votes;
     struct Link { int u2,u3,u4,u5; double q; int seq_off; int seq[elrs_dsp::SEQ_LEN]; };
+    std::mutex mx;                                        // sync_votes/links/hops/busy 보호
+    std::map<std::pair<int,int>,int> sync_votes;
     std::map<std::pair<int,int>,Link> links;
-    static void seq_pos(const int* seq,int pos[80][3],int* pc){
-        for(int c=0;c<80;c++) pc[c]=0;
-        for(int i=0;i<elrs_dsp::SEQ_LEN;i++){ int c=seq[i]; if(c>=0&&c<80&&pc[c]<3) pos[c][pc[c]++]=i; }
-    }
-    // (u4,u5) 고정, 2^16 (u2,u3) brute → 최적 시드 + 시퀀스 오프셋(seq_off)까지 반환.
-    // seq_off = 홉 k 에 더해 실제 시퀀스 인덱스를 주는 정렬값 → de-hop 예측에 필수.
-    double recover(const std::vector<std::pair<double,int>>& pk,int u4,int u5,double hop_s,
-                   int& ru2,int& ru3,int& rseqoff){
+    std::vector<std::pair<double,int>> hops;              // 롤링 (ms,ch) — 블라인드 복구 입력
+    std::atomic<bool> busy{false};                        // 비동기 복구 진행 중
+    ~BlindTracker(){ while(busy.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+
+    // (u4,u5) 고정, 2^16 (u2,u3) brute → 최적 시드 + 시퀀스 오프셋(seq_off). 멤버 비접근(스레드 안전).
+    static double recover(const std::vector<std::pair<double,int>>& pk,int u4,int u5,double hop_s,
+                          int& ru2,int& ru3,int& rseqoff){
         int npk=(int)pk.size(); if(!npk) return 0;
         int bestsc=-1, bestseed=0, bestoff=0, pos[80][3], pc[80], seq[elrs_dsp::SEQ_LEN];
         static thread_local int hist[elrs_dsp::SEQ_LEN];
         for(int seed16=0; seed16<65536; seed16++){
             int u2=seed16>>8, u3=seed16&0xFF;
-            elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,u4,u5),seq); seq_pos(seq,pos,pc);
-            memset(hist,0,sizeof(hist)); int mx=0, mxdd=0;
+            elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,u4,u5),seq);
+            for(int c=0;c<80;c++) pc[c]=0;
+            for(int i=0;i<elrs_dsp::SEQ_LEN;i++){ int c=seq[i]; if(c>=0&&c<80&&pc[c]<3) pos[c][pc[c]++]=i; }
+            memset(hist,0,sizeof(hist)); int m=0, mdd=0;
             for(auto& p : pk){ int ch=p.second; if(ch<0||ch>=80) continue;
                 long k=(long)floor(p.first/1000.0/hop_s);
                 for(int q=0;q<pc[ch];q++){ long dd=(((long)pos[ch][q]-k)%elrs_dsp::SEQ_LEN+elrs_dsp::SEQ_LEN)%elrs_dsp::SEQ_LEN;
-                    if(++hist[dd]>mx){ mx=hist[dd]; mxdd=(int)dd; } } }
-            if(mx>bestsc){ bestsc=mx; bestseed=seed16; bestoff=mxdd; }
+                    if(++hist[dd]>m){ m=hist[dd]; mdd=(int)dd; } } }
+            if(m>bestsc){ bestsc=m; bestseed=seed16; bestoff=mdd; }
         }
         ru2=bestseed>>8; ru3=bestseed&0xFF; rseqoff=bestoff; return npk?(double)bestsc/npk:0.0;
     }
-    void add_sync(int u4,int u5){ sync_votes[{u4,u5}]++; }
-    void update(const std::vector<std::pair<double,int>>& pk,double hop_s){
-        if((int)pk.size()<150) return;
-        for(auto& sv : sync_votes){ auto key=sv.first; if(links.count(key)) continue;
-            int u4=key.first,u5=key.second,u2,u3,off; double q=recover(pk,u4,u5,hop_s,u2,u3,off);
-            if(q>=0.70){ Link L; L.u2=u2;L.u3=u3;L.u4=u4;L.u5=u5;L.q=q; L.seq_off=off;
-                elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,u4,u5),L.seq); links[key]=L; } }
+    void add_sync(int u4,int u5){ std::lock_guard<std::mutex> lk(mx); sync_votes[{u4,u5}]++; }
+    // 이 창의 crc-ok 홉을 롤링 버퍼에 누적 + 최근 KEEP_MS 밖 prune (작은 창 여러 개로 150개 모으기).
+    void add_hops(const std::vector<std::pair<double,int>>& pk){
+        if(pk.empty()) return;
+        std::lock_guard<std::mutex> lk(mx);
+        double newest=0; for(auto& h:hops) if(h.first>newest) newest=h.first;
+        for(auto& p:pk){ hops.push_back(p); if(p.first>newest) newest=p.first; }
+        const double KEEP_MS=3000.0;
+        hops.erase(std::remove_if(hops.begin(),hops.end(),
+            [&](const std::pair<double,int>& h){ return newest-h.first>KEEP_MS; }), hops.end());
+    }
+    std::vector<Link> snapshot(){ std::lock_guard<std::mutex> lk(mx); std::vector<Link> v;
+        for(auto& kv:links) v.push_back(kv.second); return v; }
+    // 아직 락 안 된 SYNC 후보가 있고 홉이 충분하면 백그라운드 스레드로 2^16 복구 (워커 비차단).
+    void maybe_recover(double hop_s){
+        if(busy.load()) return;
+        std::vector<std::pair<int,int>> todo; std::vector<std::pair<double,int>> pk;
+        { std::lock_guard<std::mutex> lk(mx);
+          if((int)hops.size()<150) return;
+          for(auto& sv:sync_votes) if(!links.count(sv.first)) todo.push_back(sv.first);
+          if(todo.empty()) return; pk=hops; }
+        busy.store(true);
+        std::thread([this,todo,pk,hop_s](){
+            for(auto& key:todo){ int u2,u3,off; double q=recover(pk,key.first,key.second,hop_s,u2,u3,off);
+                if(q>=0.70){ Link L; L.u2=u2;L.u3=u3;L.u4=key.first;L.u5=key.second;L.q=q;L.seq_off=off;
+                    elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,key.first,key.second),L.seq);
+                    std::lock_guard<std::mutex> lk(mx); links[key]=L; } }
+            busy.store(false);
+        }).detach();
     }
 };
+// 스냅샷 링크 L 이 시각 t 에 채널 ch 를 쓰는가 (FHSS 예측) — 패킷 귀속·de-hop 예측 공용.
+static bool link_uses_channel(const BlindTracker::Link& L, double t, double hop_s, int ch){
+    long hop=(long)floor(t/hop_s);
+    int c=L.seq[(((hop+L.seq_off)%elrs_dsp::SEQ_LEN)+elrs_dsp::SEQ_LEN)%elrs_dsp::SEQ_LEN];
+    return c==ch;
+}
 
 // ── MAVLink2 재조립 (텔레메트리) + RC 언팩 (조종) ────────────────────────────
 struct MavReasm {
@@ -211,6 +243,9 @@ struct MavReasm {
                 if(vo>=0&&vo<=60&&cu>=-300&&cu<=300){ rec->has_bat=1; rec->volt=vo; rec->cur=cu; } }
             pos=end;
         }
+        // 소비한 앞부분 제거 — 버퍼 무한 증가 방지. 미완 프레임(pos 이후)만 남긴다.
+        if(pos){ buf.erase(buf.begin(), buf.begin()+pos); pos=0; }
+        if(buf.size()>512){ buf.erase(buf.begin(), buf.end()-256); }   // 프레임 시작 못 찾는 쓰레기 상한
     }
 };
 // RC 언팩 (best-effort, 표시용): ELRS HybridSwitch 상행 — payload[1..5] 에 4×10bit 아날로그(AETR).
@@ -274,7 +309,7 @@ void worker(FFTViewer& v, int ch_idx){
     for(long m=0;m<M;m++){ long mm=m<M/2?m:m-M; double f=fabs(mm*sr/L);
         double val=f<=CH_PASS?1.0:f>=CH_STOP?0.0:0.5*(1+cos(M_PI*(f-CH_PASS)/(CH_STOP-CH_PASS))); mask[m]=(float)(val/L); }
 
-    double SEG_S=1.0;
+    double SEG_S=0.25;   // 0.25s 창 (40MSPS 메모리 억제). 블라인드 락은 롤링 홉버퍼로 창 넘어 누적.
     long C=((long)(SEG_S*sr)/H+1)*H, P=H, Q=((long)(0.005*sr)/H+1)*H;
     long K=P+C+Q, nblk=K/H, ny=nblk*Hm, nbb=(long)(ny*FS_BB/r);
 
@@ -328,16 +363,19 @@ void worker(FFTViewer& v, int ch_idx){
         const RateCfg& R=cfg[rate]; const elrs_dsp::Chirp& CH=chp[rate]; const elrs_dsp::CrLi& CR=crli[rate];
         double hop_s = 4.0*(R.iv_ms/1000.0);   // 홉 dwell = 4 슬롯
 
+        // 락된 링크 스냅샷 (창 1회; 이후 디코드는 락 없이 이 스냅샷만 참조 — 비동기 복구와 분리)
+        std::vector<BlindTracker::Link> snap = tracker.snapshot();
+
         // ── 스캔 대상 채널 선택: 락 전/5창마다=전대역 탐색, 그 외=de-hop(예측 홉만, 경량) ──
         // 예측 채널 = seq[(hop + seq_off) % SEQ]. seq_off 는 블라인드 복구가 정렬해 Link 에 저장.
         std::vector<size_t> scanci;
-        bool dehop = !tracker.links.empty() && (wincnt%5!=0);
+        bool dehop = !snap.empty() && (wincnt%5!=0);
         if(dehop){
             std::vector<char> want(elrs_dsp::FC_N,0);
-            for(auto& kv : tracker.links){ const BlindTracker::Link& L=kv.second;
+            for(const auto& L : snap)
                 for(double t=t0; t<t0+SEG_S+hop_s; t+=hop_s){ long hop=(long)floor(t/hop_s);
                     int c=L.seq[(((hop+L.seq_off)%elrs_dsp::SEQ_LEN)+elrs_dsp::SEQ_LEN)%elrs_dsp::SEQ_LEN];
-                    if(c>=0&&c<elrs_dsp::FC_N) want[c]=1; } }
+                    if(c>=0&&c<elrs_dsp::FC_N) want[c]=1; }
             for(size_t ci=0;ci<chs.size();ci++) if(want[chs[ci]]) scanci.push_back(ci);
         }
         if(scanci.empty()){ dehop=false; for(size_t ci=0;ci<chs.size();ci++) scanci.push_back(ci); }
@@ -390,11 +428,14 @@ void worker(FFTViewer& v, int ch_idx){
             bool crc_ok=false; int u4=0,u5=0;
             if(typ==2){ int isync=((payload[5]<<8)|payload[6])^(OTA_VER<<8);
                 if(crc.calc(payload,R.ota-2,(uint16_t)isync)==rx){ crc_ok=true; u4=payload[5]; u5=payload[6]; } }
-            else { // 락된 링크(또는 SYNC 투표 1위)의 UID4,5 로 nonce brute
-                int bu4=0,bu5=0; if(!tracker.links.empty()){ auto& L=tracker.links.begin()->second; bu4=L.u4; bu5=L.u5; }
-                else if(!tracker.sync_votes.empty()){ bu4=tracker.sync_votes.begin()->first.first; bu5=tracker.sync_votes.begin()->first.second; }
-                int INIT=((bu4<<8)|bu5)^(OTA_VER<<8), hits=0; for(int n=0;n<256;n++) if(crc.calc(payload,R.ota-2,(uint16_t)(INIT^n))==rx) hits++;
-                crc_ok=(hits==1); u4=bu4; u5=bu5; }
+            else {
+                // 비-SYNC 는 UID 가 payload 에 없다 → 소속 드론을 FHSS 로 귀속한다 (여러 대 지원).
+                // 1순위: 이 (홉,채널)을 예측하는 락 링크. 없으면 각 링크 UID 로 nonce brute 해 유일히트.
+                auto try_uid=[&](int cu4,int cu5)->bool{ int INIT=((cu4<<8)|cu5)^(OTA_VER<<8),hits=0;
+                    for(int n=0;n<256;n++) if(crc.calc(payload,R.ota-2,(uint16_t)(INIT^n))==rx) hits++; return hits==1; };
+                for(const auto& L : snap) if(link_uses_channel(L,p.t,hop_s,p.ch) && try_uid(L.u4,L.u5)){ crc_ok=true; u4=L.u4; u5=L.u5; break; }
+                if(!crc_ok) for(const auto& L : snap) if(try_uid(L.u4,L.u5)){ crc_ok=true; u4=L.u4; u5=L.u5; break; }
+            }
             if(!u4 && !u5) continue;
             ElrsRecord& rc=link_rec(u4,u5); rc.crc_n++;
             if(crc_ok){ rc.crc_ok++; uint32_t lk=((uint32_t)u4<<8)|u5;
@@ -404,12 +445,13 @@ void worker(FFTViewer& v, int ch_idx){
                 else if(typ==0){ rc.rc_cnt++; rc_unpack(payload,R.ota,rc); }
             }
         }
-        tracker.update(hopobs,hop_s);
-        // 링크별 레코드 마무리 + 락 정보 주입 + emit
+        tracker.add_hops(hopobs);            // 롤링 누적 (창 넘어 150개 모으기)
+        tracker.maybe_recover(hop_s);        // 비동기 2^16 복구 (워커 비차단)
+        // 링크별 레코드 마무리 + 락 정보 주입(스냅샷) + emit
         for(auto& kv : recs){ ElrsRecord& rc=kv.second;
             uint32_t lk=kv.first; rc.nhop=(uint16_t)hopch[lk].size(); rc.npkt=rc.crc_n;
-            int u4=(lk>>8)&0xFF,u5=lk&0xFF; auto it=tracker.links.find({u4,u5});
-            if(it!=tracker.links.end()){ rc.locked=1; rc.uid2=it->second.u2; rc.uid3=it->second.u3; rc.lock_q=(uint16_t)(it->second.q*1000); }
+            int u4=(lk>>8)&0xFF,u5=lk&0xFF;
+            for(const auto& L : snap) if(L.u4==u4 && L.u5==u5){ rc.locked=1; rc.uid2=L.u2; rc.uid3=L.u3; rc.lock_q=(uint16_t)(L.q*1000); break; }
             host_emit(v, rc);
         }
     }
