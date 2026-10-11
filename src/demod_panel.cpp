@@ -263,7 +263,7 @@ static void draw_targets(FFTViewer& v){
             //   상태라 AM/FM 을 보여주는 게 거짓말이다. 신호를 잡으면(det==2) 그때 정해진
             //   AM/FM 이 뜬다.
             // 디코더 활성 → 'DEMOD'/보라 (기존 동작).
-            // 콤보는 어느 경우든 AM/FM 편집 가능.
+            // 자체 복조 디코더가 도는 채널은 AM/FM 을 고를 수 없다 (HOST start_dem 도 거부).
             ImGui::TableSetColumnIndex(3);
             { int cm=r.mode<3?r.mode:0; ImGui::SetNextItemWidth(-1);
               bool dec_on  = (r.running>=0);
@@ -276,8 +276,10 @@ static void draw_targets(FFTViewer& v){
               overlay_ctr_combo(mlbl, mcol);
               if(tint) ImGui::PopStyleColor();
               if(mo){
+                  bool none_only = dec_on && mods[r.running].target_modes == (uint8_t)(1u<<Channel::DM_NONE);
                   for(int k=0;k<3;k++){ bool s=(k==cm);
-                      if(ImGui::Selectable(mode_name((uint8_t)k),s) && !s)
+                      ImGuiSelectableFlags sf = (none_only && k!=0) ? ImGuiSelectableFlags_Disabled : 0;
+                      if(ImGui::Selectable(mode_name((uint8_t)k),s,sf) && !s)
                           bewe_mod_edit_ch(v, r.station.c_str(), r.ch, k, r.lo, r.hi); }
                   ImGui::EndCombo(); } }
             // ── Channel: SDR 가시대역 안=Active / 밖=Holding. dem_paused 가 소스

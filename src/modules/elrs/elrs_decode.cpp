@@ -152,34 +152,38 @@ static void dedup(std::vector<Pkt>& v){
 // ── 블라인드 FHSS 트래커 (blind_fhss 포팅) ──────────────────────────────────
 struct BlindTracker {
     std::map<std::pair<int,int>,int> sync_votes;
-    struct Link { int u2,u3,u4,u5; double q; int pos[80][3]; int poscnt[80]; };
+    struct Link { int u2,u3,u4,u5; double q; int seq_off; int seq[elrs_dsp::SEQ_LEN]; };
     std::map<std::pair<int,int>,Link> links;
-    static void seq_pos(int u2,int u3,int u4,int u5,int pos[80][3],int* pc){
-        int seq[elrs_dsp::SEQ_LEN]; elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,u4,u5),seq);
+    static void seq_pos(const int* seq,int pos[80][3],int* pc){
         for(int c=0;c<80;c++) pc[c]=0;
         for(int i=0;i<elrs_dsp::SEQ_LEN;i++){ int c=seq[i]; if(c>=0&&c<80&&pc[c]<3) pos[c][pc[c]++]=i; }
     }
-    double recover(const std::vector<std::pair<double,int>>& pk,int u4,int u5,double hop_s,int& ru2,int& ru3){
+    // (u4,u5) 고정, 2^16 (u2,u3) brute → 최적 시드 + 시퀀스 오프셋(seq_off)까지 반환.
+    // seq_off = 홉 k 에 더해 실제 시퀀스 인덱스를 주는 정렬값 → de-hop 예측에 필수.
+    double recover(const std::vector<std::pair<double,int>>& pk,int u4,int u5,double hop_s,
+                   int& ru2,int& ru3,int& rseqoff){
         int npk=(int)pk.size(); if(!npk) return 0;
-        int bestsc=-1, bestseed=0, pos[80][3], pc[80];
+        int bestsc=-1, bestseed=0, bestoff=0, pos[80][3], pc[80], seq[elrs_dsp::SEQ_LEN];
         static thread_local int hist[elrs_dsp::SEQ_LEN];
         for(int seed16=0; seed16<65536; seed16++){
-            int u2=seed16>>8, u3=seed16&0xFF; seq_pos(u2,u3,u4,u5,pos,pc);
-            memset(hist,0,sizeof(hist)); int mx=0;
+            int u2=seed16>>8, u3=seed16&0xFF;
+            elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,u4,u5),seq); seq_pos(seq,pos,pc);
+            memset(hist,0,sizeof(hist)); int mx=0, mxdd=0;
             for(auto& p : pk){ int ch=p.second; if(ch<0||ch>=80) continue;
                 long k=(long)floor(p.first/1000.0/hop_s);
                 for(int q=0;q<pc[ch];q++){ long dd=(((long)pos[ch][q]-k)%elrs_dsp::SEQ_LEN+elrs_dsp::SEQ_LEN)%elrs_dsp::SEQ_LEN;
-                    if(++hist[dd]>mx) mx=hist[dd]; } }
-            if(mx>bestsc){ bestsc=mx; bestseed=seed16; }
+                    if(++hist[dd]>mx){ mx=hist[dd]; mxdd=(int)dd; } } }
+            if(mx>bestsc){ bestsc=mx; bestseed=seed16; bestoff=mxdd; }
         }
-        ru2=bestseed>>8; ru3=bestseed&0xFF; return npk?(double)bestsc/npk:0.0;
+        ru2=bestseed>>8; ru3=bestseed&0xFF; rseqoff=bestoff; return npk?(double)bestsc/npk:0.0;
     }
     void add_sync(int u4,int u5){ sync_votes[{u4,u5}]++; }
     void update(const std::vector<std::pair<double,int>>& pk,double hop_s){
         if((int)pk.size()<150) return;
         for(auto& sv : sync_votes){ auto key=sv.first; if(links.count(key)) continue;
-            int u4=key.first,u5=key.second,u2,u3; double q=recover(pk,u4,u5,hop_s,u2,u3);
-            if(q>=0.70){ Link L; L.u2=u2;L.u3=u3;L.u4=u4;L.u5=u5;L.q=q; seq_pos(u2,u3,u4,u5,L.pos,L.poscnt); links[key]=L; } }
+            int u4=key.first,u5=key.second,u2,u3,off; double q=recover(pk,u4,u5,hop_s,u2,u3,off);
+            if(q>=0.70){ Link L; L.u2=u2;L.u3=u3;L.u4=u4;L.u5=u5;L.q=q; L.seq_off=off;
+                elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(u2,u3,u4,u5),L.seq); links[key]=L; } }
     }
 };
 
@@ -219,6 +223,25 @@ static void rc_unpack(const uint8_t* p, int plen, ElrsRecord& rec){
     rec.rc[3]=(uint16_t)(((p[4]&0x03)<<8) | p[5]);
     rec.rc_arm = (plen>6) ? ((p[6]>>6)&1) : 0;    // AUX1 상위 bit 추정
     rec.has_rc=1;
+}
+
+// 레이트 자동감지: 광대역 창 포락선 10µs 블록 → 버스트 주기 중앙값 → 최근접 레이트 인덱스.
+static int detect_rate(const cd* win, long K, double sr, const RateCfg cfg[6]){
+    long blk=std::max(1L,(long)(sr*1e-5)), nb=K/blk;
+    if(nb<8) return 1;
+    std::vector<double> pe(nb);
+    for(long i=0;i<nb;i++){ double e=0; for(long k=0;k<blk;k++) e+=std::norm(win[i*blk+k]); pe[i]=e; }
+    std::vector<double> sp=pe; std::sort(sp.begin(),sp.end());
+    double p10=sp[nb/10], p90=sp[nb*9/10], thr=sqrt((p10>0?p10:1e-12)*(p90>0?p90:1e-12));
+    std::vector<long> edges; for(long i=1;i<nb;i++) if(pe[i-1]<=thr && pe[i]>thr) edges.push_back(i);
+    if(edges.size()<6) return 1;
+    std::vector<double> d; for(size_t i=1;i<edges.size();i++){ double ms=(edges[i]-edges[i-1])*blk/sr*1e3; if(ms>1.0) d.push_back(ms); }
+    if(d.size()<4) return 1;
+    std::sort(d.begin(),d.end()); double med=d[d.size()/2];
+    std::vector<double> near; for(double x:d) if(fabs(x-med)<0.5*med) near.push_back(x);
+    double per = near.empty()?med:near[near.size()/2];
+    int best=1; double bd=1e9; for(int i=0;i<6;i++){ double e=fabs(per-cfg[i].iv_ms); if(e<bd){ bd=e; best=i; } }
+    return best;
 }
 
 void worker(FFTViewer& v, int ch_idx){
@@ -272,11 +295,13 @@ void worker(FFTViewer& v, int ch_idx){
     bewe_log_push(0,"ELRS[%d] start: cf=%.3f MHz SR=%u L=%ld M=%ld r=%.0f %zu ch NT=%d (6 rates)\n",
         ch_idx, cf/1e6, msr, L, M, r, chs.size(), NT);
 
-    std::vector<cd> win(K); size_t fill=0;
+    const long WIN=K+H;                 // FFT 가 win[j*H+k], j<nblk,k<L → 최대 (nblk-1)*H+L-1 = K+H-1
+    std::vector<cd> win(WIN); size_t fill=0;
     const size_t MAX_LAG=ring_max_lag(msr, v.hw.burst_samples);
     std::atomic<size_t>& my_rp=worker_rp(ch_idx); my_rp.store(v.ring_wp.load());
     uint64_t sample_ctr=0;
     bool hold_prev=false;
+    int wincnt=0;                       // 워커 지역 (static 금지 — 채널마다 워커가 공유되면 레이스)
 
     while(!worker_stop_req(ch_idx) && !v.sdr_stream_error.load() && ch.filter_active){
         bool hold=ch.dem_paused.load(std::memory_order_relaxed);
@@ -290,39 +315,29 @@ void worker(FFTViewer& v, int ch_idx){
         if(lag>MAX_LAG){ size_t keep=ring_keep_after_lag(msr, v.hw.burst_samples);
             rp=(wp-keep)&IQ_RING_MASK; my_rp.store(rp,std::memory_order_release); fill=0; sample_ctr+=keep; lag=(wp-rp)&IQ_RING_MASK; }
         if(lag==0){ std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
-        size_t avail=std::min<size_t>(lag,(size_t)K-fill);
+        size_t avail=std::min<size_t>(lag,(size_t)WIN-fill);
         for(size_t s=0;s<avail;s++){ size_t pos=(rp+s)&IQ_RING_MASK;
             win[fill+s]=cd(v.ring[pos*2]*inv_scale, v.ring[pos*2+1]*inv_scale); }
         fill+=avail; my_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release); sample_ctr+=avail;
-        if(fill<(size_t)K) continue;
+        if(fill<(size_t)WIN) continue;
+        wincnt++;
 
-        double t0=(double)(sample_ctr-K+P)/sr;
+        double t0=(double)(sample_ctr-WIN+P)/sr;
 
-        // ── 레이트 자동감지: 광대역 창 포락선 10µs 블록 → 버스트 주기 중앙값 → 최근접 레이트 ──
-        int rate=1;   // 기본 333Full
-        { long blk=std::max(1L,(long)(sr*1e-5)); long nb=K/blk;
-          std::vector<double> pe(nb); for(long i=0;i<nb;i++){ double e=0; for(long k=0;k<blk;k++) e+=std::norm(win[i*blk+k]); pe[i]=e; }
-          std::vector<double> sp=pe; std::sort(sp.begin(),sp.end());
-          double p10=sp[nb/10], p90=sp[nb*9/10], thr=sqrt((p10>0?p10:1e-12)*(p90>0?p90:1e-12));
-          std::vector<long> edges; for(long i=1;i<nb;i++) if(pe[i-1]<=thr && pe[i]>thr) edges.push_back(i);
-          if(edges.size()>=6){ std::vector<double> d; for(size_t i=1;i<edges.size();i++){ double ms=(edges[i]-edges[i-1])*blk/sr*1e3; if(ms>1.0) d.push_back(ms); }
-            if(d.size()>=4){ std::sort(d.begin(),d.end()); double med=d[d.size()/2];
-              std::vector<double> near; for(double x:d) if(fabs(x-med)<0.5*med) near.push_back(x);
-              double per = near.empty()?med:near[near.size()/2];
-              int best=1; double bd=1e9; for(int i=0;i<6;i++){ double e=fabs(per-cfg[i].iv_ms); if(e<bd){ bd=e; best=i; } } rate=best; } } }
+        int rate=detect_rate(win.data(), K, sr, cfg);
         const RateCfg& R=cfg[rate]; const elrs_dsp::Chirp& CH=chp[rate]; const elrs_dsp::CrLi& CR=crli[rate];
         double hop_s = 4.0*(R.iv_ms/1000.0);   // 홉 dwell = 4 슬롯
 
         // ── 스캔 대상 채널 선택: 락 전/5창마다=전대역 탐색, 그 외=de-hop(예측 홉만, 경량) ──
-        static int wincnt=0; wincnt++;
+        // 예측 채널 = seq[(hop + seq_off) % SEQ]. seq_off 는 블라인드 복구가 정렬해 Link 에 저장.
         std::vector<size_t> scanci;
         bool dehop = !tracker.links.empty() && (wincnt%5!=0);
         if(dehop){
             std::vector<char> want(elrs_dsp::FC_N,0);
-            for(auto& kv : tracker.links){ int seq[elrs_dsp::SEQ_LEN];
-                elrs_dsp::build_sequence(elrs_dsp::uid_to_seed(kv.second.u2,kv.second.u3,kv.second.u4,kv.second.u5),seq);
+            for(auto& kv : tracker.links){ const BlindTracker::Link& L=kv.second;
                 for(double t=t0; t<t0+SEG_S+hop_s; t+=hop_s){ long hop=(long)floor(t/hop_s);
-                    int c=seq[((hop%elrs_dsp::SEQ_LEN)+elrs_dsp::SEQ_LEN)%elrs_dsp::SEQ_LEN]; if(c>=0&&c<elrs_dsp::FC_N) want[c]=1; } }
+                    int c=L.seq[(((hop+L.seq_off)%elrs_dsp::SEQ_LEN)+elrs_dsp::SEQ_LEN)%elrs_dsp::SEQ_LEN];
+                    if(c>=0&&c<elrs_dsp::FC_N) want[c]=1; } }
             for(size_t ci=0;ci<chs.size();ci++) if(want[chs[ci]]) scanci.push_back(ci);
         }
         if(scanci.empty()){ dehop=false; for(size_t ci=0;ci<chs.size();ci++) scanci.push_back(ci); }
@@ -353,8 +368,8 @@ void worker(FFTViewer& v, int ch_idx){
         std::vector<Pkt> pkts; for(auto& pv:perT) for(auto& p:pv) pkts.push_back(std::move(p));
         dedup(pkts);
 
-        // 창 overlap: 끝 P+Q 샘플 당김
-        size_t carry=(size_t)(P+Q);
+        // 창 overlap: 코어 C 만큼 전진 → 마지막 (WIN-C)=P+Q+H 샘플을 앞으로 당긴다 (연속성·t0 정합)
+        size_t carry=(size_t)(WIN-C);
         if(fill>=carry){ std::memmove(win.data(), win.data()+(fill-carry), carry*sizeof(cd)); fill=carry; }
         else fill=0;
 

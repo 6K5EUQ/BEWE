@@ -196,6 +196,9 @@ void FFTViewer::dem_worker(int ch_idx){
 void FFTViewer::start_dem(int ch_idx, Channel::DemodMode mode){
     Channel& ch=channels[ch_idx];
     if(ch.dem_run.load()||!ch.filter_active) return;
+    // 자체 복조 디코더가 도는 채널엔 AM/FM 오디오 복조를 띄우지 않는다 (이중 복조 금지).
+    // 모든 경로(CH_EDIT·/ch·detect·Holding 복귀·상태 복원)가 여기를 지나므로 한 곳에서 막는다.
+    if(mode!=Channel::DM_NONE && bewe_mod_ch_none_only(ch_idx)){ ch.mode=Channel::DM_NONE; return; }
     ch.mode=mode;
     ch.dem_rp.store(ring_wp.load());
     ch.dem_stop_req.store(false);
