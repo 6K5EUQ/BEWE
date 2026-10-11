@@ -114,8 +114,6 @@ void worker(FFTViewer& v, int ch_idx){
         if(rec_fp) ch.audio_rec_write_wav_hdr(rec_fp,8000,0);   // 자리표시 헤더
         q_src=pend_src; q_dst=pend_dst;
     };
-    // DmrDecoder 의 음성버스트 처리는 콜 활동 레코드(Dur/빈도)용으로만 유지 — 음성은 DmrVoice.
-    dec.on_voice = [](const uint8_t*, int, bool){};
     // 통화 경계 = 음성 프레임 공백(>500 ms). 두 슬롯 동시 통화면 먼저 시작한 슬롯만 재생.
     int act_slot = -1; int64_t last_voice_ms[2] = {0, 0};
     vdec.on_frame = [&](const dmr::DmrVoice::Frame& r){

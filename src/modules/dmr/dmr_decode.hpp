@@ -16,9 +16,7 @@
 class DmrDecoder {
 public:
     std::function<void(const DmrRecord&)> on_record;
-    // 음성버스트 → AMBE 프레임 dibit 방출 (frames = nframes*36 dibit; new_call=새 통화).
-    // mbelib 비의존 — 소비자(워커/하니스)가 dmr_ambe.hpp 로 디코드.
-    std::function<void(const uint8_t* frames, int nframes, bool new_call)> on_voice;
+    // 음성 자체(AMBE)는 DmrVoice(dmr_voice.hpp) 가 디코드. 여기선 음성버스트를 통화 활동(Dur/빈도)으로만 센다.
 
     long dbgDet=0, dbgExtract=0, dbgVoice=0, dbgData=0;   // 진단 카운터
     void configure(double out_sr){ omega_ = omegaNom_ = out_sr/4800.0; reset(); buildPats(); }
@@ -64,10 +62,10 @@ public:
             double ss = pend_.front(); pend_.pop_front();
             if(ss - 56*omega_ >= (double)base_) extractBurst(ss);
         }
-        // 음성 슈퍼프레임 B–F (예약, voice-A 가 등록) — sync 없이 위치+A레벨로 추출
-        while(!voicePend_.empty() && voicePend_.front().s0 + 84*omega_ < strobe_){
-            VPend vp = voicePend_.front(); voicePend_.pop_front();
-            if(vp.s0 - 56*omega_ >= (double)base_) extractVoiceBurst(vp);
+        // 음성 슈퍼프레임 B–F (예약, voice-A 가 등록): sync 없음 → 예상 위치에 음성이 이어진 것으로 본다
+        while(!voicePend_.empty() && voicePend_.front() + 84*omega_ < strobe_){
+            double s0 = voicePend_.front(); voicePend_.pop_front();
+            if(s0 - 56*omega_ >= (double)base_) lastVoiceSmp_ = s0;   // A 의 new_call 오판(360ms 공백) 방지
         }
         // 버퍼 트림 (필요분 보존 + 여유)
         if(buf_.size() > 24000){
@@ -90,10 +88,8 @@ private:
     std::deque<float> symv_; std::deque<double> syms_;
     std::deque<double> pend_;
     static constexpr double VBURST = 288.0;   // 음성버스트 간격(심볼) = 60ms × 4800
-    // 음성 슈퍼프레임 B–F 예약: voice-A 만 트리거(데이터버스트는 안 함 → 과추출 없음).
-    // A 의 sync-보정 레벨/극성을 B–F 에 물려줌(B–F 는 EMB 라 sync 없음).
-    struct VPend{ double s0,sdc,slvl,ol; int pol; };
-    std::deque<VPend> voicePend_;
+    // 음성 슈퍼프레임 B–F 예상 위치 (voice-A 만 등록; B–F 는 EMB 라 sync 없음)
+    std::deque<double> voicePend_;
 
     // sync 부호열 (모든 sync = ±3 → 부호상관, AGC-독립)
     int8_t patSgn_[dmr::N_SYNC][dmr::SYNC_SYMS];
@@ -236,16 +232,8 @@ private:
                 }
             }
             if(emit && on_record) on_record(m);
-        } else if(voiceSync && on_voice){ dbgVoice++;  // ── VOICE 버스트 (voice-sync) → 3 AMBE ──
-            // 음성버스트는 60ms(=288심볼)마다 sync 보유 → omega 트래킹으로 전부 검출.
-            // 프레임0=sym0..35, 프레임1=36..53++78..95(SYNC 건너뜀), 프레임2=96..131.
+        } else if(voiceSync){ dbgVoice++;              // ── VOICE 버스트 (voice-sync, 슈퍼프레임 A) ──
             bool new_call = (S0 - lastVoiceSmp_) > 4.0*VBURST*ol;
-            uint8_t fr[3*36];
-            for(int k=0;k<36;k++) fr[k]       = (uint8_t)dibitAt(k,pol);
-            for(int k=0;k<18;k++) fr[36+k]    = (uint8_t)dibitAt(36+k,pol);
-            for(int k=0;k<18;k++) fr[36+18+k] = (uint8_t)dibitAt(78+k,pol);
-            for(int k=0;k<36;k++) fr[72+k]    = (uint8_t)dibitAt(96+k,pol);
-            on_voice(fr, 3, new_call);
             lastVoiceSmp_ = S0;
             // ── 음성 활동을 메타에 흘림 (스로틀 ~360ms; src/dst 는 직전 Voice LC Hdr 에서 물려받음).
             //    이게 있어야 세션이 콜 전체 span → Dur/빈도 실측 (헤더만으론 Dur=0). ──
@@ -257,33 +245,9 @@ private:
                 vm.fid=curFid_; vm.svc=curSvc_; vm.alg=curAlg_; vm.key=curKey_;
                 on_record(vm); lastVoiceEmit_=S0;
             }
-            // 슈퍼프레임 B–F 예약 (A 의 레벨/극성 물려줌; B–F 는 EMB 라 sync 없음)
-            for(int n=1;n<=5;n++) voicePend_.push_back({S0+n*VBURST*ol, sdc, slvl, ol, pol});
+            // 슈퍼프레임 B–F 예약
+            for(int n=1;n<=5;n++) voicePend_.push_back(S0+n*VBURST*ol);
         }
     }
 
-    // 음성버스트(A 포함): sync 없이 위치로 추출 (극성 고정, 타이밍/레벨 자체추정)
-    void extractVoiceBurst(const VPend& vp){
-        // 타이밍만 국소 보정(레벨/극성은 voice-A 에서 물려받음 → B–F 도 깨끗)
-        double S0=vp.s0, bsc=-1;
-        for(double dl=-omega_*0.5; dl<=omega_*0.5+1e-9; dl+=0.25){
-            double base=vp.s0+dl, sc=0;
-            for(int b=0;b<132;b+=2) sc+=fabs(interpAbs(base+(b-54)*vp.ol));
-            if(sc>bsc){ bsc=sc; S0=base; }
-        }
-        double sdc=vp.sdc, slvl=vp.slvl, ol=vp.ol; int pol=vp.pol;
-        if(slvl<1e-4 || !on_voice) return;
-        lastVoiceSmp_ = S0;        // B–F 도 갱신 → A 의 new_call 오판(360ms 공백) 방지
-        auto dibitAt=[&](double bsym)->int{
-            double v=interpAbs(S0+(bsym-54.0)*ol); v=pol?(2*sdc-v):v;
-            int sym=(v>=sdc+2*slvl/3)?3:(v>=sdc)?1:(v>=sdc-2*slvl/3)?-1:-3;
-            return dmr::sym_to_dibit(sym);
-        };
-        uint8_t fr[3*36];
-        for(int k=0;k<36;k++) fr[k]       = (uint8_t)dibitAt(k);
-        for(int k=0;k<18;k++) fr[36+k]    = (uint8_t)dibitAt(36+k);
-        for(int k=0;k<18;k++) fr[36+18+k] = (uint8_t)dibitAt(78+k);
-        for(int k=0;k<36;k++) fr[72+k]    = (uint8_t)dibitAt(96+k);
-        on_voice(fr, 3, false);
-    }
 };

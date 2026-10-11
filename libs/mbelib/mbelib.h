@@ -18,7 +18,6 @@
 #ifndef _MBELIB_H
 #define _MBELIB_H
 
-#define MBELIB_VERSION "1.3.0"
 
 struct mbe_parameters
 {
@@ -42,20 +41,6 @@ typedef struct mbe_parameters mbe_parms;
  */
 void mbe_checkGolayBlock (long int *block);
 int mbe_golay2312 (char *in, char *out);
-int mbe_hamming1511 (char *in, char *out);
-int mbe_7100x4400hamming1511 (char *in, char *out);
-
-/*
- * Prototypes from ambe3600x2400.c
- */
-int mbe_eccAmbe3600x2400C0 (char ambe_fr[4][24]);
-int mbe_eccAmbe3600x2400Data (char ambe_fr[4][24], char *ambe_d);
-int mbe_decodeAmbe2400Parms (char *ambe_d, mbe_parms * cur_mp, mbe_parms * prev_mp);
-void mbe_demodulateAmbe3600x2400Data (char ambe_fr[4][24]);
-void mbe_processAmbe2400Dataf (float *aout_buf, int *errs, int *errs2, char *err_str, char ambe_d[49], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processAmbe2400Data (short *aout_buf, int *errs, int *errs2, char *err_str, char ambe_d[49], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processAmbe3600x2400Framef (float *aout_buf, int *errs, int *errs2, char *err_str, char ambe_fr[4][24], char ambe_d[49], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processAmbe3600x2400Frame (short *aout_buf, int *errs, int *errs2, char *err_str, char ambe_fr[4][24], char ambe_d[49], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
 
 /*
  * Prototypes from ambe3600x2450.c
@@ -70,36 +55,8 @@ void mbe_processAmbe3600x2450Framef (float *aout_buf, int *errs, int *errs2, cha
 void mbe_processAmbe3600x2450Frame (short *aout_buf, int *errs, int *errs2, char *err_str, char ambe_fr[4][24], char ambe_d[49], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
 
 /*
- * Prototypes from imbe7200x4400.c
- */
-void mbe_dumpImbe4400Data (char *imbe_d);
-void mbe_dumpImbe7200x4400Data (char *imbe_d);
-void mbe_dumpImbe7200x4400Frame (char imbe_fr[8][23]);
-int mbe_eccImbe7200x4400C0 (char imbe_fr[8][23]);
-int mbe_eccImbe7200x4400Data (char imbe_fr[8][23], char *imbe_d);
-int mbe_decodeImbe4400Parms (char *imbe_d, mbe_parms * cur_mp, mbe_parms * prev_mp);
-void mbe_demodulateImbe7200x4400Data (char imbe[8][23]);
-void mbe_processImbe4400Dataf (float *aout_buf, int *errs, int *errs2, char *err_str, char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processImbe4400Data (short *aout_buf, int *errs, int *errs2, char *err_str, char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processImbe7200x4400Framef (float *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[8][23], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processImbe7200x4400Frame (short *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[8][23], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-
-/*
- * Prototypes from imbe7100x4400.c
- */
-void mbe_dumpImbe7100x4400Data (char *imbe_d);
-void mbe_dumpImbe7100x4400Frame (char imbe_fr[7][24]);
-int mbe_eccImbe7100x4400C0 (char imbe_fr[7][24]);
-int mbe_eccImbe7100x4400Data (char imbe_fr[7][24], char *imbe_d);
-void mbe_demodulateImbe7100x4400Data (char imbe[7][24]);
-void mbe_convertImbe7100to7200 (char *imbe_d);
-void mbe_processImbe7100x4400Framef (float *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[7][24], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-void mbe_processImbe7100x4400Frame (short *aout_buf, int *errs, int *errs2, char *err_str, char imbe_fr[7][24], char imbe_d[88], mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced, int uvquality);
-
-/*
  * Prototypes from mbelib.c
  */
-void mbe_printVersion (char *str);
 void mbe_moveMbeParms (mbe_parms * cur_mp, mbe_parms * prev_mp);
 void mbe_useLastMbeParms (mbe_parms * cur_mp, mbe_parms * prev_mp);
 void mbe_initMbeParms (mbe_parms * cur_mp, mbe_parms * prev_mp, mbe_parms * prev_mp_enhanced);

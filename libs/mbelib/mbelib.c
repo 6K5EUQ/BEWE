@@ -57,12 +57,6 @@ mbe_rand_phase()
 }
 
 void
-mbe_printVersion (char *str)
-{
-  sprintf (str, "%s", MBELIB_VERSION);
-}
-
-void
 mbe_moveMbeParms (mbe_parms * cur_mp, mbe_parms * prev_mp)
 {
 
