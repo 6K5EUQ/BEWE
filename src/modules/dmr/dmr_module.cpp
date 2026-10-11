@@ -335,7 +335,7 @@ static bool s_registered = [](){
     BeweModule m{};
     m.id    = "dmr";
     m.label = "DMR";
-    m.target_modes = (uint8_t)(1u << Channel::DM_FM);
+    m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 자체 복조 — 채널 오디오 복조 불필요
     m.spec_bw_hz   = 12500.0f;   // ETSI TS 102 361: 12.5 kHz 채널 (4FSK 9600 bps)
     m.lock_bw      = true;       // 디코드 중 필터 폭 12.5 kHz 고정
     m.planned = false;

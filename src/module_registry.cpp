@@ -238,6 +238,18 @@ float bewe_mod_ch_spec_bw(int ch){
     return best;
 }
 
+// 그 채널에 NONE 전용 디코더가 돌고 있나 — 그러면 오디오 복조를 띄우지 않는다 (이중 복조 방지).
+bool bewe_mod_ch_none_only(int ch){
+    if(ch<0 || ch>=64) return false;
+    std::lock_guard<std::mutex> lk(g_fw_mtx);
+    for(auto& kv : g_fw){
+        if(!((kv.second.host_mask>>ch)&1)) continue;
+        const BeweModule* m = find_mod(kv.first.c_str());
+        if(m && m->target_modes == (uint8_t)(1u << Channel::DM_NONE)) return true;
+    }
+    return false;
+}
+
 float bewe_mod_ch_lock_bw(int ch){
     if(ch<0 || ch>=64) return 0.f;
     float best = 0.f;
@@ -291,6 +303,17 @@ static void host_apply_set(FFTViewer& v, const BeweModule& m, int ch, bool on){
         if(fabsf((c.e - c.s) - 2.f*half) > 1e-6f){
             c.s = mid - half; c.e = mid + half;
             if(c.dem_run.load()){ Channel::DemodMode md = c.mode; v.stop_dem(ch,false); v.start_dem(ch, md); }
+            if(v.net_srv) v.net_srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
+        }
+    }
+    // NONE 전용 디코더: 디코더는 IQ ring 을 직접 탭해 자체 복조한다. 채널이 AM/FM 이면
+    // 오디오 복조가 같은 신호를 한 번 더 복조하고 잡음 오디오를 내보내므로 NONE 으로 내린다.
+    if(on && m.target_modes == (uint8_t)(1u << Channel::DM_NONE)){
+        Channel& c = v.channels[ch];
+        if(c.mode != Channel::DM_NONE || c.dem_run.load() || c.dem_paused_mode != Channel::DM_NONE){
+            v.stop_dem(ch, false);
+            c.mode = Channel::DM_NONE;
+            c.dem_paused_mode = Channel::DM_NONE;
             if(v.net_srv) v.net_srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
         }
     }

@@ -91,6 +91,7 @@ bool bewe_mod_ch_decode_on(bool remote, int ch);                 // decode 활�
 // detect 가 신호를 잡을 때 필터 폭을 이 값으로 맞추는 데 쓴다 — 중심주파수는 검출값,
 // 폭은 규격값.
 float bewe_mod_ch_spec_bw(int ch);
+bool  bewe_mod_ch_none_only(int ch);   // NONE 전용 디코더 동작 중 → 오디오 복조 생략
 // 이 채널에 켜진 lock_bw 디코더의 규격 폭 (Hz). 없으면 0 → 리사이즈 자유.
 float bewe_mod_ch_lock_bw(int ch);
 void bewe_mod_reconcile(FFTViewer& v);                           // want↔host_mask 재조정 (HOST 주기 호출)

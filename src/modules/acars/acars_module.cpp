@@ -302,7 +302,7 @@ static bool s_registered = [](){
     BeweModule m{};
     m.id    = "acars";
     m.label = "ACARS";
-    m.target_modes = (uint8_t)(1u << Channel::DM_AM);
+    m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 자체 복조 — 채널 오디오 복조 불필요
     m.spec_bw_hz   = 12500.0f;   // ARINC 618: 2400 baud MSK/AM — 12.5 kHz 항공채널
 #ifndef BEWE_HEADLESS
     m.init         = &init_gui;

@@ -443,7 +443,7 @@ void FFTViewer::update_channel_squelch(){
                 bewe_log_push(0,"[DETECT] CH%d locked %.4f-%.4f MHz (%s)\n",
                               d.ch, d.s, d.e, md==Channel::DM_AM?"AM":"FM");
             }
-            start_dem(d.ch, md);
+            if(!bewe_mod_ch_none_only(d.ch)) start_dem(d.ch, md);   // 디코더가 자체 복조하면 오디오 복조 생략
         } else {
             // 신호 종료 → 오디오 복조만 정지하고 **디코더는 보존**한다 (stop_decoders=false).
             // detect 채널에 decode 를 걸어두는 것이 주 용도다 — 예: AIS 두 주파수를 한 detect

@@ -267,7 +267,7 @@ static bool s_registered = [](){
     m.id    = "btle";
     m.label = "Bluetooth LE";
     m.planned = false;
-    m.target_modes = (uint8_t)(1u << Channel::DM_FM);   // GFSK → FM 채널필터에 노출
+    m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 자체 복조 — 채널 오디오 복조 불필요
     m.spec_bw_hz   = 2000000.0f;  // BT 4.x: 1 Mbit/s GFSK — 2 MHz 채널간격
 #ifndef BEWE_HEADLESS
     m.draw_content = &draw_content;
