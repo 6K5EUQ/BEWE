@@ -1,0 +1,218 @@
+// ── ELRS 모듈 본체: 등록, 워커 관리, 일 단위 아카이브, framework 연동 ─────────
+// wifi_module.cpp 구조 미러 (광대역 DM_NONE 채널). 제어/전송은 전부 framework 경유.
+// 차이 하나: host_poll 이 "이 기지가 BladeRF 냐"로 avail 을 방송한다 — 2.4GHz 광대역
+// 수신이 필요해 RTL/Pluto/Kraken 기지에선 못 돈다. avail=false 면 런처가 "-" 로 비활성.
+#include "elrs_module.hpp"
+#include "module_api.hpp"
+#include "fft_viewer.hpp"
+#include "bewe_paths.hpp"
+#include "kst_time.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <ctime>
+#include <thread>
+#include <sys/stat.h>
+
+namespace elrs_mod {
+
+std::mutex              mtx;
+std::vector<ElrsRecord> log;
+uint64_t                log_gen = 0;
+char                    filter[64] = {};
+
+struct ChWork {
+    std::atomic<bool>   on{false};
+    std::atomic<bool>   stop{false};
+    std::atomic<size_t> rp{0};
+    std::thread         thr;
+};
+static ChWork g_w[MAX_CHANNELS];
+static std::mutex g_mgmt;
+
+std::atomic<size_t>& worker_rp(int ch){ return g_w[ch].rp; }
+bool worker_stop_req(int ch){ return g_w[ch].stop.load(std::memory_order_relaxed); }
+void worker_natural_exit(FFTViewer& v, int ch){
+    g_w[ch].on.store(false);
+    bewe_mod_host_mask_clear(v, "elrs", ch);
+}
+
+// 이 기지에서 ELRS 수신이 가능한가 = BladeRF 인가. 2.4GHz 광대역이 필요해 다른 SDR 은 불가.
+static bool station_capable(FFTViewer& v){ return v.hw.type == HWType::BLADERF; }
+
+static bool host_start(FFTViewer& v, int ch){
+    if(ch<0 || ch>=MAX_CHANNELS) return false;
+    if(!station_capable(v)) return false;             // BladeRF 아니면 워커 자체를 안 띄움
+    std::lock_guard<std::mutex> lk(g_mgmt);
+    ChWork& w = g_w[ch];
+    if(!w.on.load() && w.thr.joinable()) w.thr.join();
+    if(w.on.load()) return true;
+    if(!v.channels[ch].filter_active) return false;
+    w.stop.store(false);
+    w.on.store(true);
+    w.thr = std::thread(worker, std::ref(v), ch);     // ring 공급은 framework 가 host_mask 로 관리
+    return true;
+}
+
+static void host_stop(FFTViewer& v, int ch){
+    if(ch<0 || ch>=MAX_CHANNELS) return;
+    std::lock_guard<std::mutex> lk(g_mgmt);
+    ChWork& w = g_w[ch];
+    if(w.on.load()){
+        w.stop.store(true);
+        if(w.thr.joinable()) w.thr.join();
+        w.on.store(false);
+    } else if(w.thr.joinable()) w.thr.join();
+}
+
+static void on_ch_stop(FFTViewer& v, int ch){
+    if((bewe_mod_host_mask("elrs")>>ch)&1){
+        host_stop(v, ch);
+        bewe_mod_host_mask_clear(v, "elrs", ch);
+    }
+}
+
+// HOST 주기(~1Hz): 이 기지가 BladeRF 일 때만 avail 방송. 사용자가 비-BladeRF 기지에
+// 켜도 host_start 가 false 를 반환해 워커가 안 뜨고, 런처는 avail=false 로 "-" 표시한다.
+static void host_poll(FFTViewer& v){
+    bewe_mod_set_avail("elrs", station_capable(v));
+}
+
+// ── 표시 로그 append ────────────────────────────────────────────────────────
+void append_log(const ElrsRecord& m){
+#ifdef BEWE_HEADLESS
+    (void)m; return;
+#endif
+    std::lock_guard<std::mutex> lk(mtx);
+    if((int)log.size() >= LOG_MAX) log.erase(log.begin());
+    log.push_back(m);
+    log_gen++;
+}
+
+// ── 일 단위 JSONL 아카이브 ────────────────────────────────────────────────
+static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/elrs"; }
+static std::string store_path(int64_t t_ms){
+    struct tm tmv; KST::to_tm((time_t)(t_ms/1000), tmv);
+    char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
+    return store_dir() + "/elrs_" + d + ".jsonl";
+}
+void store_append(const ElrsRecord& m){
+    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
+    mkdir(store_dir().c_str(),0755);
+    FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
+    fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"u2\":%d,\"u3\":%d,\"u4\":%d,\"u5\":%d,"
+              "\"lk\":%d,\"lq\":%d,\"ri\":%d,\"np\":%d,\"nh\":%d,\"cn\":%d,\"co\":%d",
+        (long long)m.t_ms,m.ch,m.freq,m.uid2,m.uid3,m.uid4,m.uid5,
+        m.locked,m.lock_q,m.rate_idx,m.npkt,m.nhop,m.crc_n,m.crc_ok);
+    if(m.has_pos) fprintf(f,",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f",m.lat,m.lon,m.alt);
+    if(m.has_att) fprintf(f,",\"ro\":%.3f,\"pi\":%.3f,\"ya\":%.3f",m.roll,m.pitch,m.yaw);
+    if(m.has_bat) fprintf(f,",\"vo\":%.2f,\"cu\":%.2f",m.volt,m.cur);
+    fprintf(f,"}\n");
+    fclose(f);
+}
+bool store_read_today(std::string& out){
+    int64_t now=(int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    FILE* f=fopen(store_path(now).c_str(),"rb"); if(!f) return false;
+    char buf[8192]; size_t n;
+    while((n=fread(buf,1,sizeof(buf),f))>0) out.append(buf,n);
+    fclose(f); return true;
+}
+static long long jll(const char* l,const char* k){ const char* p=strstr(l,k); return p?atoll(p+strlen(k)):0; }
+static double    jf (const char* l,const char* k){ const char* p=strstr(l,k); return p?atof (p+strlen(k)):0.0; }
+void store_parse_jsonl(const char* data, size_t n, std::vector<ElrsRecord>& out){
+    size_t i=0; std::string line;
+    while(i<n){
+        size_t e=i; while(e<n && data[e]!='\n') e++;
+        line.assign(data+i,e-i); i=e+1;
+        if(line.size()<8) continue;
+        const char* l=line.c_str();
+        ElrsRecord m{};
+        m.t_ms=jll(l,"\"t\":"); m.ch=(int)jll(l,"\"ch\":"); m.freq=(float)jf(l,"\"f\":");
+        m.uid2=(uint8_t)jll(l,"\"u2\":"); m.uid3=(uint8_t)jll(l,"\"u3\":");
+        m.uid4=(uint8_t)jll(l,"\"u4\":"); m.uid5=(uint8_t)jll(l,"\"u5\":");
+        m.locked=(uint8_t)jll(l,"\"lk\":"); m.lock_q=(uint16_t)jll(l,"\"lq\":");
+        m.rate_idx=(uint8_t)jll(l,"\"ri\":"); m.npkt=(uint16_t)jll(l,"\"np\":");
+        m.nhop=(uint16_t)jll(l,"\"nh\":"); m.crc_n=(uint16_t)jll(l,"\"cn\":"); m.crc_ok=(uint16_t)jll(l,"\"co\":");
+        if(strstr(l,"\"lat\":")){ m.has_pos=1; m.lat=jf(l,"\"lat\":"); m.lon=jf(l,"\"lon\":"); m.alt=(float)jf(l,"\"alt\":"); }
+        if(strstr(l,"\"ro\":")){ m.has_att=1; m.roll=(float)jf(l,"\"ro\":"); m.pitch=(float)jf(l,"\"pi\":"); m.yaw=(float)jf(l,"\"ya\":"); }
+        if(strstr(l,"\"vo\":")){ m.has_bat=1; m.volt=(float)jf(l,"\"vo\":"); m.cur=(float)jf(l,"\"cu\":"); }
+        out.push_back(m);
+    }
+}
+
+// ── HOST: 워커 → 스탬프 + 아카이브 + framework emit ────────────────────────
+void host_emit(FFTViewer& v, ElrsRecord m){
+    m.t_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::system_clock::now().time_since_epoch()).count();
+    store_append(m);
+    ElrsWireMsg w; elrs_msg_to_wire(m, w);
+    bewe_mod_emit(v, "elrs", &w, sizeof(w));
+}
+
+static void station_disp(const char* sid, char* out, size_t cap){
+    size_t o=0; for(const char* p=sid; *p && *p!='_' && o+1<cap; ++p) out[o++]=*p;
+    if(o==0 && cap>5){ strncpy(out,"LOCAL",cap-1); out[cap-1]=0; return; }
+    out[o]=0;
+}
+
+static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t n){
+    (void)v;
+    if(n < sizeof(ElrsWireMsg)) return;
+    ElrsRecord m; elrs_wire_to_msg(*reinterpret_cast<const ElrsWireMsg*>(d), m);
+    bewe_mod_stat_bump("elrs", station, m.ch, m.t_ms);
+    station_disp(station, m.station, sizeof(m.station));
+    append_log(m);
+}
+
+// ── Hist (과거조회) ──────────────────────────────────────────────────────────
+static std::vector<ElrsRecord> g_stash;
+static void log_stash(){ std::lock_guard<std::mutex> lk(mtx); g_stash=std::move(log); log.clear(); log_gen++; }
+static void log_restore(){ std::lock_guard<std::mutex> lk(mtx); log=std::move(g_stash); g_stash.clear(); log_gen++; }
+static void on_hist_file(const char* station, const char* data, size_t n){
+    std::vector<ElrsRecord> parsed; store_parse_jsonl(data,n,parsed);
+    for(auto& m : parsed) station_disp(station, m.station, sizeof(m.station));
+    std::lock_guard<std::mutex> lk(mtx);
+    log.insert(log.end(), parsed.begin(), parsed.end());
+    std::stable_sort(log.begin(),log.end(),[](const ElrsRecord&a,const ElrsRecord&b){ return a.t_ms<b.t_ms; });
+    if((int)log.size()>LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
+    log_gen++;
+}
+
+#ifndef BEWE_HEADLESS
+void local_load_today(FFTViewer& v){
+    (void)v; std::string body; if(!store_read_today(body)) return;
+    std::vector<ElrsRecord> parsed; store_parse_jsonl(body.data(),body.size(),parsed);
+    for(auto& m : parsed) strncpy(m.station,"LOCAL",sizeof(m.station)-1);
+    std::lock_guard<std::mutex> lk(mtx);
+    if(!parsed.empty()) log=std::move(parsed);
+    if((int)log.size()>LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
+    log_gen++;
+}
+#endif
+
+// ── 모듈 등록 ──────────────────────────────────────────────────────────────
+static bool s_registered = [](){
+    BeweModule m{};
+    m.id    = "elrs";
+    m.label = "ELRS";
+    m.planned = false;
+    m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 광대역 raw 채널 — 자체 복조
+#ifndef BEWE_HEADLESS
+    m.draw_content = &draw_content;
+#endif
+    m.host_start = &host_start;
+    m.host_stop  = &host_stop;
+    m.on_ch_stop = &on_ch_stop;
+    m.host_poll  = &host_poll;
+    m.on_data    = &on_data;
+    m.log_stash    = &log_stash;
+    m.log_restore  = &log_restore;
+    m.on_hist_file = &on_hist_file;
+    bewe_register_module(m);
+    return true;
+}();
+
+} // namespace elrs_mod
