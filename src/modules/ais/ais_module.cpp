@@ -16,11 +16,6 @@
 #include <vector>
 #include <sys/stat.h>
 
-#ifdef BEWE_MODULE_GUARD
-// 관제 플랫폼(guard) 데몬/경보 tail 자동시작 — AIS 디코드 시작 시 1회 확보 (guard_module.cpp)
-namespace guard_mod { void host_ensure(FFTViewer& v); }
-#endif
-
 namespace ais_mod {
 
 std::mutex             mtx;
@@ -52,12 +47,6 @@ static bool host_start(FFTViewer& v, int ch){
     if(!w.on.load() && w.thr.joinable()) w.thr.join();
     if(w.on.load()) return true;
     if(!v.channels[ch].filter_active) return false;   // 복조 모드 무관 — 워커가 IQ ring 직접 탭
-#ifdef BEWE_MODULE_AIS_AI
-    ai_ensure_daemon();   // 단일스레드(g_mgmt 락)에서 추론 데몬 확보 — 워커 fork 위험 회피
-#endif
-#ifdef BEWE_MODULE_GUARD
-    guard_mod::host_ensure(v);   // 관제 플랫폼: guard 데몬 fork + 경보 tail 시작 (동일 락 하)
-#endif
     w.stop.store(false);
     w.on.store(true);
     w.thr = std::thread(worker, std::ref(v), ch);
@@ -130,20 +119,10 @@ void store_append(const AisRecord& m){
     fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"crc\":%d,\"ty\":%d,\"mmsi\":%u,"
               "\"hp\":%d,\"lat\":%.6f,\"lon\":%.6f,\"sog\":%.1f,\"cog\":%.1f,"
               "\"hdg\":%d,\"ns\":%d,\"nm\":\"%s\",\"cs\":\"%s\",\"st\":%d,"
-              "\"imo\":%u,\"dst\":\"%s\",\"dr\":%.1f,\"em\":%d,\"ed\":%d,\"eh\":%d,\"ei\":%d",
+              "\"imo\":%u,\"dst\":\"%s\",\"dr\":%.1f,\"em\":%d,\"ed\":%d,\"eh\":%d,\"ei\":%d}\n",
         (long long)m.t_ms,m.ch,m.freq,m.crc_ok?1:0,m.msg_type,m.mmsi,
         m.has_pos?1:0,m.lat,m.lon,m.sog,m.cog,m.heading,m.nav_status,nm,cs,m.ship_type,
         m.imo,dt,m.draught,m.eta_mon,m.eta_day,m.eta_hour,m.eta_min);
-    if(m.has_rf)   // RF 지문 버스트 특징 (진단용)
-        fprintf(f,",\"fpv\":%u,\"cfo\":%.1f,\"fstd\":%.1f,\"rssi\":%.1f,\"ppm\":%.2f,\"dur\":%.1f",
-            m.fp_ver,m.cfo_hz,m.fdev_std_hz,m.rssi_db,m.clk_ppm,m.dur_ms);
-    if(m.ai_status)   // Match_AI (DL 지문 예측)
-        fprintf(f,",\"aist\":%u,\"aim\":%u,\"aic\":%u",
-            (unsigned)m.ai_status,m.ai_mmsi,(unsigned)m.ai_conf);   // aic = decipercent (percent*10)
-    if(m.anom_flag)   // Behavior 이상탐지 (규칙층)
-        fprintf(f,",\"anf\":%u,\"anr\":%u,\"ans\":%u",
-            (unsigned)m.anom_flag,(unsigned)m.anom_reason,(unsigned)m.anom_score);
-    fprintf(f,"}\n");
     fclose(f);
 }
 bool store_read_today(std::string& out){
@@ -179,47 +158,16 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<AisRecord>& out){
         if(strstr(l,"\"dr\":")) m.draught=(float)jf(l,"\"dr\":");    // 없으면 기본 -1(n/a) 유지
         m.eta_mon=(uint8_t)jll(l,"\"em\":"); m.eta_day=(uint8_t)jll(l,"\"ed\":");
         m.eta_hour=(uint8_t)jll(l,"\"eh\":"); m.eta_min=(uint8_t)jll(l,"\"ei\":");
-        if(strstr(l,"\"fpv\":")){   // RF 지문 (없으면 has_rf=false 유지)
-            m.fp_ver=(uint16_t)jll(l,"\"fpv\":"); m.has_rf=true;
-            m.cfo_hz=(float)jf(l,"\"cfo\":"); m.fdev_std_hz=(float)jf(l,"\"fstd\":");
-            m.rssi_db=(float)jf(l,"\"rssi\":"); m.clk_ppm=(float)jf(l,"\"ppm\":"); m.dur_ms=(float)jf(l,"\"dur\":");
-        }
-        if(strstr(l,"\"aist\":")){   // Match_AI (없으면 기본 0 유지)
-            m.ai_status=(uint8_t)jll(l,"\"aist\":");
-            m.ai_mmsi=(uint32_t)jll(l,"\"aim\":"); m.ai_conf=(uint16_t)jll(l,"\"aic\":");
-        }
-        if(strstr(l,"\"anf\":")){   // Behavior 이상탐지 (없으면 기본 0 유지)
-            m.anom_flag=(uint8_t)jll(l,"\"anf\":");
-            m.anom_reason=(uint8_t)jll(l,"\"anr\":"); m.anom_score=(uint16_t)jll(l,"\"ans\":");
-        }
         out.push_back(m);
     }
 }
 
-// raw 시리즈 사이드카 (학습데이터; BEWE_AIS_FPCAP 켤 때만 호출됨)
-void host_fpcap(uint32_t mmsi, const float* series, int n){
-    if(n<=0) return;
-    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(store_dir().c_str(),0755);
-    int64_t now=(int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-    struct tm tmv; KST::to_tm((time_t)(now/1000),tmv); char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
-    FILE* f=fopen((store_dir()+"/fpcap_"+d+".f32").c_str(),"ab"); if(!f) return;
-    uint16_t cnt=(uint16_t)n; fwrite(&mmsi,4,1,f); fwrite(&cnt,2,1,f); fwrite(series,4,n,f);
-    fclose(f);
-}
-
-// ── HOST: 워커 → 지문판정 + 스탬프 + 아카이브 + framework emit ──────────────
-void host_emit(FFTViewer& v, AisRecord m, const float* ai_iq, int ai_n, uint32_t ai_sr){
+// ── HOST: 워커 → 스탬프 + 아카이브 + framework emit ──────────────────────────
+void host_emit(FFTViewer& v, AisRecord m){
     if(m.ch>=0 && m.ch<MAX_CHANNELS && v.channels[m.ch].filter_active)
         m.freq = (v.channels[m.ch].s + v.channels[m.ch].e)/2.0f;
     m.t_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                  std::chrono::system_clock::now().time_since_epoch()).count();
-#ifdef BEWE_MODULE_AIS_AI
-    if(ai_iq) host_ai(m, ai_sr, ai_iq, ai_n);   // Match_AI: 캡처 append + 데몬 질의 (BEWE_AIS_AI)
-#else
-    (void)ai_iq; (void)ai_n; (void)ai_sr;        // AI 모듈 제거 빌드 — 미사용 인자 경고 억제
-#endif
-    host_anom(m);   // Behavior 이상탐지 규칙층 (결정적; store 전에 m.anom_* 채움)
     store_append(m);
     AisWireMsg w; ais_msg_to_wire(m, w);
     bewe_mod_emit(v, "ais", &w, sizeof(w));

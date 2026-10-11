@@ -13,38 +13,18 @@
 #include <vector>
 #include <set>
 #include <deque>
-#include <array>
 #include <unordered_map>
 #include <ctime>
 #include <chrono>
 #include <algorithm>
-#ifdef BEWE_MODULE_GUARD
-#include "../guard/guard_meta.hpp"   // guard_mod::snapshot/overlays/generation (경보 오버레이)
-#endif
 
-// Match_AI 열(테이블 idx 11)은 AI 모듈(ais_ai.cpp) 있을 때만 표시. 없으면 열 개수·Info
-// 인덱스가 하나씩 줄어든다. 컴파일 타임 상수로 인덱스 밀림을 일괄 처리.
-// (비-DL Match 열은 제거됨 — 기본 열 = Up~Cnt 11개 + Info.)
-// Behavior 열은 항상 존재(규칙층은 DL 아님). Match_AI 는 AI 모듈 있을 때만.
-#ifdef BEWE_MODULE_AIS_AI
-  #define AIS_TBL_NCOL  14
-  #define AIS_TBL_BEHAV 12   // Match_AI(11) 다음
-  #define AIS_TBL_INFO  13
-#else
-  #define AIS_TBL_NCOL  13
-  #define AIS_TBL_BEHAV 11
-  #define AIS_TBL_INFO  12
-#endif
+// 표 열 = Up~Cnt 11개 + Info.
+#define AIS_TBL_NCOL  12
+#define AIS_TBL_INFO  11
 
 namespace ais_mod {
 
 namespace {
-#ifdef BEWE_MODULE_GUARD
-inline int64_t wall_now_ms(){
-    return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-}
-#endif
 void hms(int64_t ms, char* o){
     time_t t=(time_t)(ms/1000); struct tm tv; KST::to_tm(t,tv);
     strftime(o,12,"%H:%M:%S",&tv);
@@ -96,15 +76,9 @@ struct AisGrp {
     int64_t  last;         // Down — 최근 수신(갱신)
     AisRecord latest;      // last 시점의 최신 레코드 (Type/Lat/Lon/SOG/COG/Info)
     char     name[21]={};  // 최신 비공백 선박명
-    uint8_t  ai_status=0;  // Match_AI (최신 non-zero; sticky)
-    uint32_t ai_mmsi=0;
-    uint16_t ai_conf=0;    // decipercent (percent*10)
-    uint8_t  anom_flag=0;  // Behavior 이상탐지 (최신 non-zero; sticky)
-    uint8_t  anom_reason=0;
-    uint16_t anom_score=0;
     int      ship_type=0;  // sticky (static msg 5/24) — 지도 마커 색용
 };
-// 컬럼: 0 Up 1 Down 2 MMSI 3 Type 4 Name 5 Country 6 Lat 7 Lon 8 SOG 9 COG 10 Cnt [11 Match_AI] Behavior Info
+// 컬럼: 0 Up 1 Down 2 MMSI 3 Type 4 Name 5 Country 6 Lat 7 Lon 8 SOG 9 COG 10 Cnt 11 Info
 int grp_cmp(int c, const AisGrp& a, const AisGrp& b){
     switch(c){
         case 0:  return a.first<b.first?-1:(a.first>b.first?1:0);
@@ -118,15 +92,7 @@ int grp_cmp(int c, const AisGrp& a, const AisGrp& b){
         case 8:  return a.latest.sog<b.latest.sog?-1:(a.latest.sog>b.latest.sog?1:0);
         case 9:  return a.latest.cog<b.latest.cog?-1:(a.latest.cog>b.latest.cog?1:0);
         case 10: return a.cnt-b.cnt;
-#ifdef BEWE_MODULE_AIS_AI
-        case 11: return a.ai_mmsi<b.ai_mmsi?-1:(a.ai_mmsi>b.ai_mmsi?1:0);
-#endif
-        default:
-            if(c==AIS_TBL_BEHAV){   // Behavior: flag 우선, 동급이면 score 순
-                if(a.anom_flag!=b.anom_flag) return a.anom_flag-b.anom_flag;
-                return a.anom_score<b.anom_score?-1:(a.anom_score>b.anom_score?1:0);
-            }
-            return a.latest.nav_status-b.latest.nav_status;   // Info
+        default: return a.latest.nav_status-b.latest.nav_status;   // Info
     }
 }
 // 선종(ITU shiptype)별 마커 색 — 화물/유조/여객/어선 등 한눈 구분
@@ -157,12 +123,6 @@ void draw_content(FFTViewer& v, bool just_opened){
     ImVec2 avail = ImGui::GetContentRegionAvail();
     float W=avail.x, H=avail.y, x0=ImGui::GetCursorPosX(), y0=ImGui::GetCursorPosY();
     bool win_focus = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
-#ifdef BEWE_MODULE_GUARD
-    // guard 자동구독: AIS 구독 중이면 경보 스트림도 따라 켬 — 지도 카드/링/행 강조가 바로 뜬다.
-    if(remote && bewe_mod_recv("ais") && !bewe_mod_recv("guard")) bewe_mod_set_recv(v, "guard", true);
-    // G키: 데모 온/오프 토글 (창 포커스 + 텍스트입력 아님; 기본 OFF)
-    if(win_focus && !io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_G,false)) guard_mod::demo_toggle();
-#endif
 
     static std::set<std::string> sel; static std::string anchor;
     static AisRecord focus{}; static bool has_focus=false;
@@ -368,8 +328,6 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(m.rx_cnt>G.auth_cnt) G.auth_cnt=m.rx_cnt;   // Central 요약 실제 누계 (권위)
                 if(m.t_ms<G.first) G.first=m.t_ms;          // Up = 최초(불변)
                 if(m.t_ms>=G.last){ G.last=m.t_ms; G.latest=m; }   // Down = 최근
-                if(m.ai_status){ G.ai_status=m.ai_status; G.ai_mmsi=m.ai_mmsi; G.ai_conf=m.ai_conf; }  // Match_AI sticky: non-zero 만 갱신
-                if(m.anom_flag){ G.anom_flag=m.anom_flag; G.anom_reason=m.anom_reason; G.anom_score=m.anom_score; }  // Behavior sticky
                 if(m.name[0] && !G.name[0]){ strncpy(G.name,m.name,sizeof(G.name)-1); G.name[sizeof(G.name)-1]=0; }
                 if(m.ship_type>0) G.ship_type=m.ship_type;   // 지도 마커 색 sticky
                 if(m.has_pos){ AisRecord& L=ml[m.mmsi];
@@ -388,34 +346,6 @@ void draw_content(FFTViewer& v, bool just_opened){
         }
     }
 
-#ifdef BEWE_MODULE_GUARD
-    // ── GUARD 경보 스냅샷 캐시 (g_gen 세대 게이팅) — 카드/링/행강조/상세/오버레이 공용 ──
-    // 매 프레임 snapshot()/overlays() 복사 + 선박별 vessel_alert 락 스캔 제거. 세대 변화 시에만 재생성.
-    static std::vector<guard_mod::AlertRow> galerts;       // 경보 스냅샷 (tl_filt 시 LOCAL 만)
-    static std::vector<guard_mod::OverlayPath> govl;       // 보조 오버레이 (구역/데모항적)
-    static std::unordered_map<uint32_t,uint32_t> valert;   // mmsi → (typ<<8)|sev — 필터 전 전체 기준
-    {
-        static uint64_t c_ggen=~0ull; static bool c_tlf=false;
-        uint64_t ggen=guard_mod::generation();
-        if(ggen!=c_ggen || tl_filt!=c_tlf){
-            galerts = guard_mod::snapshot();
-            govl    = guard_mod::overlays();
-            valert.clear();
-            for(const auto& r : galerts){                  // 필터 전 전체 기준 = 기존 vessel_alert 동일
-                if(!r.active || r.a.typ>=5) continue;
-                uint32_t mms[2]={r.a.mmsi,r.a.mmsi2};
-                for(uint32_t mm : mms){ if(!mm) continue;
-                    auto it=valert.find(mm); uint32_t val=((uint32_t)r.a.typ<<8)|r.a.sev;
-                    if(it==valert.end()) valert[mm]=val;
-                    else if(r.a.sev>(uint8_t)(it->second&0xff)) it->second=val; }   // 동률=선행 유지 (vessel_alert 동일)
-            }
-            // 플레이백/Hist 중엔 데몬(원격) 라이브 경보는 그 시각과 무관 → 로컬(구역·플레이백계산)만 표시
-            if(tl_filt) galerts.erase(std::remove_if(galerts.begin(),galerts.end(),
-                [](const guard_mod::AlertRow& r){ return strcmp(r.a.station,"LOCAL")!=0; }), galerts.end());
-            c_ggen=ggen; c_tlf=tl_filt;
-        }
-    }
-#endif
 
     // ── 지도 오버레이 빌드: grps(표)와 같은 필터/타임라인 윈도우 → 표에 뜬 배만 지도에 (100% 동기) ──
     //    마커=mlatest[최신 위치], 꼬리=mtrail[최근10분 전점]. 선택 배는 log 전체(전 항적).
@@ -469,11 +399,6 @@ void draw_content(FFTViewer& v, bool just_opened){
             pts[sel_idx].trail_n = (int)sel_tr.size()/2;
             pts[sel_idx].trail_t = sel_trt.empty()? nullptr : sel_trt.data();
         }
-#ifdef BEWE_MODULE_GUARD
-        // 경보 선박 마커를 뒤로 정렬 → 밀집 해역에서도 경보 배가 위에 그려짐 (valert = 캐시)
-        std::stable_partition(pts.begin(), pts.end(), [](const modview_map::MapPoint& p){
-            return valert.find((uint32_t)p.id)==valert.end(); });
-#endif
     }
 
     // ── 좌(표) | 우(지도) ──  (지도 크게보기 mv.big 면 표 숨기고 지도 전폭; mv 는 위에서 선언)
@@ -481,12 +406,7 @@ void draw_content(FFTViewer& v, bool just_opened){
     float tw, mapw;
     if(mv.big){ tw=0.f; mapw=W; }
     else {
-        const float FIXED_COLS = 70+70+82+40+130+64+78+84+48+48+46  // Up Down MMSI Type Name Country Lat Lon SOG COG Cnt
-#ifdef BEWE_MODULE_AIS_AI
-            +96                                                     // Match_AI (모듈 있을 때만)
-#endif
-            +96                                                     // Behavior (항상)
-            ;
+        const float FIXED_COLS = 70+70+82+40+130+64+78+84+48+48+46;  // Up Down MMSI Type Name Country Lat Lon SOG COG Cnt
         // 컬럼 cell padding(~8px each) + inner border + 세로스크롤바(~14). 이만큼만 더해
         // Info 셀 뒤 빈 여백 없이 마지막 Info 가 데이터폭에서 끝나게.
         float auto_tw = FIXED_COLS + info_w + AIS_TBL_NCOL*8.f + (float)AIS_TBL_NCOL;
@@ -511,10 +431,6 @@ void draw_content(FFTViewer& v, bool just_opened){
         ImGui::TableSetupColumn("SOG",     ImGuiTableColumnFlags_WidthFixed, 48);
         ImGui::TableSetupColumn("COG",     ImGuiTableColumnFlags_WidthFixed, 48);
         ImGui::TableSetupColumn("Cnt",     ImGuiTableColumnFlags_WidthFixed, 46);
-#ifdef BEWE_MODULE_AIS_AI
-        ImGui::TableSetupColumn("Match_AI",ImGuiTableColumnFlags_WidthFixed, 96);  // DL 지문 예측 MMSI+% (AI 모듈)
-#endif
-        ImGui::TableSetupColumn("Behavior",ImGuiTableColumnFlags_WidthFixed, 96);  // 이상탐지 규칙층 (GAP/JUMP/SPEED)
         ImGui::TableSetupColumn("Info",    ImGuiTableColumnFlags_WidthStretch);  // 남는 폭 흡수 → Info 뒤 빈 칸 없음
         modview::sortable_headers(AIS_TBL_NCOL, sort_col, sort_asc, AIS_TBL_INFO);  // Info 만 좌측, 나머지 중앙
 
@@ -523,12 +439,6 @@ void draw_content(FFTViewer& v, bool just_opened){
             const AisGrp& G=grps[r];
             const AisRecord& m=G.latest;
             ImGui::TableNextRow();
-#ifdef BEWE_MODULE_GUARD
-            { auto va=valert.find(G.mmsi);                       // 경보 선박 행 강조 (sev 색; valert = 캐시)
-              if(va!=valert.end()){ uint8_t gs=(uint8_t)(va->second&0xff);
-                  ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0,
-                      gs>=3? IM_COL32(120,32,26,95) : gs==2? IM_COL32(115,78,22,85) : IM_COL32(105,96,26,70)); } }
-#endif
             char up[12]; hms(G.first,up);
             bool selrow = (sel_mmsi==G.mmsi);
             if(modview::row_col0(r, selrow, up)){               // col0 = Up time
@@ -548,35 +458,12 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::TableSetColumnIndex(8); if(m.sog>=0){ snprintf(b,sizeof(b),"%.1f",m.sog); modview::cell(b); }
             ImGui::TableSetColumnIndex(9); if(m.cog>=0){ snprintf(b,sizeof(b),"%.0f",m.cog); modview::cell(b); }
             ImGui::TableSetColumnIndex(10); snprintf(b,sizeof(b),"%d",G.cnt); modview::cell(b);
-#ifdef BEWE_MODULE_AIS_AI
-            ImGui::TableSetColumnIndex(11);   // Match_AI: DL 지문 예측 (불일치=빨강, 불확실=UNKNOWN)
-            if(G.ai_status==2){ snprintf(b,sizeof(b),"%u %.1f%%",G.ai_mmsi,G.ai_conf/10.0);
-                modview::cell(b, G.ai_mmsi==G.mmsi? ImVec4(0.55f,0.8f,0.55f,1.f):ImVec4(1.f,0.5f,0.4f,1.f)); }
-            else if(G.ai_status==1) modview::cell("UNKNOWN", ImVec4(0.75f,0.72f,0.5f,1.f));
-            else modview::cell("-", ImVec4(0.4f,0.4f,0.4f,1.f));
-#endif
-            ImGui::TableSetColumnIndex(AIS_TBL_BEHAV);   // Behavior: 이상탐지 규칙 발화 (alert=빨강, watch=앰버)
-            if(G.anom_flag==2){ snprintf(b,sizeof(b),"ALERT %s",ais_anom_reason(G.anom_reason));
-                modview::cell(b, ImVec4(1.f,0.4f,0.35f,1.f)); }
-            else if(G.anom_flag==1){ snprintf(b,sizeof(b),"watch %s",ais_anom_reason(G.anom_reason));
-                modview::cell(b, ImVec4(0.9f,0.7f,0.35f,1.f)); }
-            else modview::cell("-", ImVec4(0.4f,0.4f,0.4f,1.f));
             ImGui::TableSetColumnIndex(AIS_TBL_INFO); { char inf[64]; info_str(m,inf,sizeof(inf)); if(inf[0]) ImGui::TextUnformatted(inf); }
         }
         ImGui::EndTable();
     }
     // ── 선박 이력 뷰: 선택 MMSI 의 Up~Down 사이 모든 메시지 (시간순) ──
-    // 기록별 히스토리 테이블. Match_AI 열은 AI 모듈 있을 때만, Behavior 는 항상 → 인덱스 가변.
-#ifdef BEWE_MODULE_AIS_AI
-    #define AIS_HIST_NCOL  9
-    #define AIS_HIST_BEHAV 7   // Match_AI(6) 다음
-    #define AIS_HIST_INFO  8
-#else
-    #define AIS_HIST_NCOL  8
-    #define AIS_HIST_BEHAV 6
-    #define AIS_HIST_INFO  7
-#endif
-    else if(!mv.big && cur_view!=0 && ImGui::BeginTable("##ais_hist", AIS_HIST_NCOL, tf, ImVec2(tw, upper_h))){
+    else if(!mv.big && cur_view!=0 && ImGui::BeginTable("##ais_hist", 7, tf, ImVec2(tw, upper_h))){
         ImGui::TableSetupScrollFreeze(1,1);
         ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 70);
         ImGui::TableSetupColumn("Lat",  ImGuiTableColumnFlags_WidthFixed, 78);
@@ -584,13 +471,9 @@ void draw_content(FFTViewer& v, bool just_opened){
         ImGui::TableSetupColumn("SOG",  ImGuiTableColumnFlags_WidthFixed, 48);
         ImGui::TableSetupColumn("COG",  ImGuiTableColumnFlags_WidthFixed, 48);
         ImGui::TableSetupColumn("HDG",  ImGuiTableColumnFlags_WidthFixed, 44);
-#ifdef BEWE_MODULE_AIS_AI
-        ImGui::TableSetupColumn("Match_AI", ImGuiTableColumnFlags_WidthFixed, 96);  // 기록별 DL 지문 예측
-#endif
-        ImGui::TableSetupColumn("Behavior", ImGuiTableColumnFlags_WidthFixed, 96);  // 기록별 이상탐지 규칙
         ImGui::TableSetupColumn("Info", ImGuiTableColumnFlags_WidthStretch);
         static int hsc=-1; static bool hsa=true;
-        modview::sortable_headers(AIS_HIST_NCOL, hsc, hsa, AIS_HIST_INFO);   // Info 만 좌측, 나머지 중앙
+        modview::sortable_headers(7, hsc, hsa, 6);   // Info 만 좌측, 나머지 중앙
 
         std::lock_guard<std::mutex> lk(mtx);
         static std::vector<int> hvis; hvis.clear();
@@ -609,27 +492,11 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::TableSetColumnIndex(3); if(m.sog>=0){ snprintf(b,sizeof(b),"%.1f",m.sog); modview::cell(b); }
             ImGui::TableSetColumnIndex(4); if(m.cog>=0){ snprintf(b,sizeof(b),"%.0f",m.cog); modview::cell(b); }
             ImGui::TableSetColumnIndex(5); if(m.heading!=511){ snprintf(b,sizeof(b),"%d",m.heading); modview::cell(b); }
-#ifdef BEWE_MODULE_AIS_AI
-            ImGui::TableSetColumnIndex(6);   // Match_AI: 이 기록의 DL 지문 예측 (불일치=빨강, 불확실=UNKNOWN)
-            if(m.ai_status==2){ snprintf(b,sizeof(b),"%u %.1f%%",m.ai_mmsi,m.ai_conf/10.0);
-                modview::cell(b, m.ai_mmsi==m.mmsi? ImVec4(0.55f,0.8f,0.55f,1.f):ImVec4(1.f,0.5f,0.4f,1.f)); }
-            else if(m.ai_status==1) modview::cell("UNKNOWN", ImVec4(0.75f,0.72f,0.5f,1.f));
-            else modview::cell("-", ImVec4(0.4f,0.4f,0.4f,1.f));
-#endif
-            ImGui::TableSetColumnIndex(AIS_HIST_BEHAV);   // Behavior: 이 기록의 이상탐지 규칙 발화
-            if(m.anom_flag==2){ snprintf(b,sizeof(b),"ALERT %s",ais_anom_reason(m.anom_reason));
-                modview::cell(b, ImVec4(1.f,0.4f,0.35f,1.f)); }
-            else if(m.anom_flag==1){ snprintf(b,sizeof(b),"watch %s",ais_anom_reason(m.anom_reason));
-                modview::cell(b, ImVec4(0.9f,0.7f,0.35f,1.f)); }
-            else modview::cell("-", ImVec4(0.4f,0.4f,0.4f,1.f));
-            ImGui::TableSetColumnIndex(AIS_HIST_INFO); { char inf[64]; info_str(m,inf,sizeof(inf)); if(inf[0]) ImGui::TextUnformatted(inf); }
+            ImGui::TableSetColumnIndex(6); { char inf[64]; info_str(m,inf,sizeof(inf)); if(inf[0]) ImGui::TextUnformatted(inf); }
         }
         modview::tail_follow(atb, false);
         ImGui::EndTable();
     }
-#undef AIS_HIST_NCOL
-#undef AIS_HIST_BEHAV
-#undef AIS_HIST_INFO
 
     // ── 수신소(기지) 마커: 지구본과 동일하게 discovered_stations 전부 + 내 위치(HOST) 오버레이 ──
     static std::vector<modview_map::MapStation> stns;
@@ -701,240 +568,7 @@ void draw_content(FFTViewer& v, bool just_opened){
     } else {
         ImGui::SetCursorPosX(x0);
     }
-#ifdef BEWE_MODULE_GUARD
-    ImVec2 map_p0 = ImGui::GetCursorScreenPos();   // draw_map 캔버스 좌상단 (투영 기준점)
-#endif
     auto mres = modview_map::draw_map("##ais_map", mv, pts, ImVec2(mapw, map_h), just_opened, &stns, &links);
-#ifdef BEWE_MODULE_GUARD
-    // ── GUARD 오버레이: 위험구역 폴리곤 + 데모항적 + 경보 펄스 링 (전부 지도 위) ──
-    // 유형색: 충돌=빨강 좌초=주황 이상항적=노랑 위협=보라 (카드/링/구역 공용)
-    auto guard_typ_col=[](uint8_t t)->ImU32{
-        switch(t){ case 1: return IM_COL32(255, 97, 82,0);
-                   case 2: return IM_COL32(255,158, 64,0);
-                   case 3: return IM_COL32(242,217, 89,0);
-                   case 4: return IM_COL32(204,140,255,0);
-                   default:return IM_COL32(115,179,255,0); } };
-    // (galerts/valert/govl 스냅샷은 위 집계 블록 직후 g_gen 세대 캐시에서 채워짐)
-    // GUARD 평가 (1초 주기): 구역 진입은 라이브·플레이백 공통. 충돌·위조는 플레이백에서 GUI 계산.
-    {
-        static bool s_land_set=false;
-        if(!s_land_set){ guard_mod::set_land_check(&modview_map::seg_crosses_land); s_land_set=true; }
-        static int64_t last_eval=0; static bool prev_pb=false;
-        int64_t nowm=(int64_t)(ImGui::GetTime()*1000);
-        if(prev_pb && !tl_filt) guard_mod::clear_playback_alerts();   // 플레이백→라이브: PB경보 정리
-        prev_pb = tl_filt;
-        if(nowm-last_eval>=1000){
-            last_eval=nowm;
-            std::vector<guard_mod::VesselSnap> vs; vs.reserve(pts.size());
-            for(const auto& mp : pts){ guard_mod::VesselSnap s{};
-                s.mmsi=(uint32_t)mp.id; s.lat=mp.lat; s.lon=mp.lon; s.sog=-1; s.cog=-1;
-                vs.push_back(s); }
-            int64_t cut = tl_filt ? hi_ms : (int64_t)4e18;
-            { std::lock_guard<std::mutex> lk(mtx);
-              // 최신 레코드(≤cut) → sog/cog/nav/ai; + 최근 120초 변위로 속도 평활화(COG 노이즈 제거)
-              // per-ship 역방향 전체 스캔 대신 단일 전방 패스 O(log+ships) — 시간순 log 에서 결과 동일
-              // (마지막 덮음=최신 ≤cut 레코드, 마지막 pos=최신 위치, 첫 창내 pos=창내 최고령)
-              std::unordered_map<uint32_t,size_t> vidx; vidx.reserve(vs.size()*2);
-              for(size_t k=0;k<vs.size();k++) vidx[vs[k].mmsi]=k;
-              struct VTmp{ int64_t t_new=0,t_old=0; double la_n=0,lo_n=0,la_o=0,lo_o=0; };
-              std::vector<VTmp> tmp(vs.size());
-              for(const AisRecord& r : log){
-                  if(r.t_ms>cut) continue;
-                  auto it=vidx.find(r.mmsi); if(it==vidx.end()) continue;
-                  guard_mod::VesselSnap& s=vs[it->second]; VTmp& t=tmp[it->second];
-                  s.sog=r.sog; s.cog=r.cog; s.nav_status=r.nav_status;
-                  s.ai_status=r.ai_status; s.ai_mmsi=r.ai_mmsi;
-                  if(r.has_pos){
-                      t.t_new=r.t_ms; t.la_n=r.lat; t.lo_n=r.lon;
-                      if(cut-r.t_ms<=120000 && t.t_old==0){ t.t_old=r.t_ms; t.la_o=r.lat; t.lo_o=r.lon; }
-                  }
-              }
-              for(size_t k=0;k<vs.size();k++){ VTmp& t=tmp[k]; guard_mod::VesselSnap& s=vs[k];
-                  if(t.t_new>0 && t.t_old>0 && t.t_new-t.t_old>=20000){
-                      double dt=(t.t_new-t.t_old)/1000.0;
-                      double ml=111320.0, mo=111320.0*cos(t.la_n*M_PI/180.0);
-                      s.vx=(t.lo_n-t.lo_o)*mo/dt; s.vy=(t.la_n-t.la_o)*ml/dt; s.vknown=true;
-                  } } }
-            guard_mod::eval_local_zones(vs, wall_now_ms());
-            if(tl_filt) guard_mod::eval_playback_alerts(vs, wall_now_ms());
-        }
-    }
-    {
-        ImDrawList* gdl = ImGui::GetWindowDrawList();
-        gdl->PushClipRect(map_p0, ImVec2(map_p0.x+mapw, map_p0.y+map_h), true);
-        auto ll2px=[&](double lat,double lon){                 // map_view.cpp 와 동일 등거리원통 투영
-            return ImVec2((float)(map_p0.x+(lon-mv.lon0)/(mv.lon1-mv.lon0)*mapw),
-                          (float)(map_p0.y+(mv.lat1-lat)/(mv.lat1-mv.lat0)*map_h)); };
-        auto px2ll=[&](ImVec2 p, double& lat, double& lon){
-            lon = mv.lon0 + (double)(p.x-map_p0.x)/mapw*(mv.lon1-mv.lon0);
-            lat = mv.lat1 - (double)(p.y-map_p0.y)/map_h*(mv.lat1-mv.lat0); };
-        float tnow=(float)ImGui::GetTime();
-        auto kind_col=[](uint8_t k)->ImU32{                    // 위험수준 색 (구역 공용)
-            return k>=3? IM_COL32(255, 80, 70,0) : k==2? IM_COL32(255,158, 64,0)
-                                                        : IM_COL32(242,217, 89,0); };
-        // ── 로컬 위험구역 렌더 (박스 채움+외곽+이름) + 삭제 hover ──
-        static int lz_del=-1; lz_del=-1;
-        { auto lzs=guard_mod::local_zones();
-          for(size_t i=0;i<lzs.size();i++){
-            const auto& z=lzs[i]; ImU32 zc=kind_col(z.kind);
-            ImVec2 a=ll2px(z.lat1,z.lon0), b=ll2px(z.lat0,z.lon1);   // 좌상~우하
-            gdl->AddRectFilled(a,b, zc|(30u<<24), 0);
-            gdl->AddRect(a,b, zc|(210u<<24), 0, 0, 1.8f);
-            gdl->AddText(ImVec2(a.x+5,a.y+4), zc|(235u<<24), z.name);
-            bool hov = io.MousePos.x>=a.x&&io.MousePos.x<=b.x&&io.MousePos.y>=a.y&&io.MousePos.y<=b.y;
-            if(hov){                                            // 우상단 [x] 삭제
-                ImVec2 xc(b.x-11,a.y+9);
-                gdl->AddText(ImVec2(xc.x-3,xc.y-7), IM_COL32(255,120,120,255), "x");
-                if(io.MousePos.x>=xc.x-8&&io.MousePos.x<=xc.x+8&&io.MousePos.y>=xc.y-8&&io.MousePos.y<=xc.y+8
-                   && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) lz_del=(int)i;
-            }
-          }
-          if(lz_del>=0) guard_mod::del_local_zone((uint32_t)lz_del);
-        }
-        // ── 우클릭 드래그 → 신규 구역 박스 (놓으면 이름·색 입력 팝업) ──
-        static bool drag=false; static ImVec2 dstart;
-        static double nz_la0,nz_la1,nz_lo0,nz_lo1; static bool open_zone_popup=false;
-        bool over_map = io.MousePos.x>=map_p0.x&&io.MousePos.x<=map_p0.x+mapw
-                     && io.MousePos.y>=map_p0.y&&io.MousePos.y<=map_p0.y+map_h;
-        bool zpopup = ImGui::IsPopupOpen("##guardzone");   // 구역 입력 모달 중엔 드래그 무시
-        if(zpopup) drag=false;
-        if(over_map && !zpopup && ImGui::IsMouseClicked(ImGuiMouseButton_Right)){ drag=true; dstart=io.MousePos; }
-        if(drag){
-            ImVec2 cur=io.MousePos;
-            gdl->AddRectFilled(dstart,cur, IM_COL32(255,158,64,36), 0);
-            gdl->AddRect(dstart,cur, IM_COL32(255,158,64,220), 0, 0, 1.8f);
-            if(ImGui::IsMouseReleased(ImGuiMouseButton_Right)){
-                drag=false;
-                if(fabsf(cur.x-dstart.x)>6 && fabsf(cur.y-dstart.y)>6){
-                    px2ll(dstart,nz_la0,nz_lo0); px2ll(cur,nz_la1,nz_lo1);
-                    open_zone_popup=true;
-                }
-            }
-        }
-        auto dash=[&](ImVec2 a, ImVec2 b, ImU32 col, float th){   // 8px 대시 점선
-            float dx=b.x-a.x, dy=b.y-a.y, len=sqrtf(dx*dx+dy*dy);
-            int nseg=(int)(len/8.f)+1;
-            for(int k=0;k<nseg;k+=2){
-                float t0=(float)k/nseg, t1=std::min(1.f,(float)(k+1)/nseg);
-                gdl->AddLine(ImVec2(a.x+dx*t0,a.y+dy*t0), ImVec2(a.x+dx*t1,a.y+dy*t1), col, th);
-            }
-        };
-        // 1) 위험구역(typ6, 닫힌 폴리곤) + 항적(typ7) — 머리 위치는 경보 투영선 앵커로 기억
-        static std::vector<ImVec2> ppx;
-        struct GHead { uint32_t mmsi; ImVec2 px; };
-        static std::vector<GHead> gheads; gheads.clear();
-        for(const auto& ov : govl){                     // g_gen 세대 캐시 (guard_mod::overlays 스냅샷)
-            ppx.clear();
-            for(size_t i=0;i+1<ov.ll.size(); i+=2) ppx.push_back(ll2px(ov.ll[i], ov.ll[i+1]));
-            if(ppx.size()<2) continue;
-            if(ov.typ==6){                                     // 위험구역: 채움+외곽+이름
-                ImU32 zc = ov.kind>=3? IM_COL32(255, 90, 80,0) :
-                           ov.kind==2? IM_COL32(255,158, 64,0) : IM_COL32(242,217, 89,0);
-                gdl->AddConcavePolyFilled(ppx.data(), (int)ppx.size(), zc | (26u<<24));
-                gdl->AddPolyline(ppx.data(), (int)ppx.size(), zc | (150u<<24), ImDrawFlags_Closed, 1.6f);
-                ImVec2 ctr(0,0); for(const auto& p : ppx){ ctr.x+=p.x; ctr.y+=p.y; }
-                ctr.x/=ppx.size(); ctr.y/=ppx.size();
-                ImVec2 ts=ImGui::CalcTextSize(ov.name);
-                gdl->AddText(ImVec2(ctr.x-ts.x*0.5f, ctr.y-ts.y*0.5f), zc | (210u<<24), ov.name);
-            } else {                                           // 항적: 점선 + 위치보고 fix 점 + 머리
-                ImU32 dc = IM_COL32(150,210,255,0);
-                for(size_t i=0;i+1<ppx.size(); i++) dash(ppx[i], ppx[i+1], dc | (115u<<24), 1.3f);
-                for(const auto& p : ppx) gdl->AddCircleFilled(p, 1.8f, dc | (190u<<24));  // fix 점
-                ImVec2 hd=ppx.back();
-                gdl->AddCircleFilled(hd, 2.6f, dc | (255u<<24));           // 머리(현재 위치)
-                gdl->AddCircle(hd, 5.5f, dc | (200u<<24), 0, 1.6f);
-                gdl->AddText(ImVec2(hd.x+8, hd.y-7), dc | (220u<<24), ov.name);
-                if(ov.mmsi) gheads.push_back({ov.mmsi, hd});
-            }
-        }
-        // 선박 머리 조회: typ7 항적 우선, 없으면 실선박 지도 마커 위치
-        auto head_of=[&](uint32_t mm, ImVec2& out)->bool{
-            if(!mm) return false;
-            for(const auto& h : gheads) if(h.mmsi==mm){ out=h.px; return true; }
-            for(const auto& mp : pts) if((uint32_t)mp.id==mm){ out=ll2px(mp.lat,mp.lon); return true; }
-            return false;
-        };
-        // 2) 경보 — 예측 이벤트 지점(경보 좌표)에 정밀 마커 + 선박 머리→지점 점선 투영
-        for(const auto& r : galerts){
-            if(!r.active || r.a.typ>=5) continue;
-            ImU32 base = guard_typ_col(r.a.typ);
-            ImVec2 c = ll2px(r.a.lat, r.a.lon);
-            ImVec2 hp;                                          // 경로 고려 접근 시각화
-            if(head_of(r.a.mmsi,  hp)) dash(hp, c, base | (150u<<24), 1.2f);
-            if(head_of(r.a.mmsi2, hp)) dash(hp, c, base | (150u<<24), 1.2f);
-            float spd = r.a.sev>=3? 1.6f : 1.0f;               // 긴급(sev3)은 빠른 펄스
-            for(int k=0;k<3;k++){
-                float ph = fmodf(tnow*spd + k/3.f, 1.f);       // 0→1 확장 위상 (은은하게)
-                gdl->AddCircle(c, 8.f+ph*14.f, base | ((ImU32)((1.f-ph)*110.f)<<24), 0, 1.6f);
-            }
-            // 정밀 이벤트 마커: 중심 점 + 얇은 링 + 십자 틱 (화면고정 크기 — 줌 시 점처럼 정확)
-            gdl->AddCircleFilled(c, 2.4f, base | (255u<<24));
-            gdl->AddCircle(c, 6.5f, base | (220u<<24), 0, 1.3f);
-            for(int k=0;k<4;k++){
-                float ax = (float)((k==0)-(k==1)), ay = (float)((k==2)-(k==3));
-                gdl->AddLine(ImVec2(c.x+ax*8.5f, c.y+ay*8.5f), ImVec2(c.x+ax*13.f, c.y+ay*13.f),
-                             base | (230u<<24), 1.3f);
-            }
-        }
-        gdl->PopClipRect();
-
-        // ── 신규 구역 입력 팝업 ──
-        static bool zfocus=false;
-        if(open_zone_popup){ ImGui::OpenPopup("##guardzone"); open_zone_popup=false; zfocus=true; }
-        ImVec2 vc=ImGui::GetMainViewport()->GetCenter();
-        ImGui::SetNextWindowPos(vc, ImGuiCond_Appearing, ImVec2(0.5f,0.5f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22,20));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8,11));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.f);
-        if(ImGui::BeginPopupModal("##guardzone", nullptr,
-               ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoTitleBar)){
-            static char zname[48]=""; static int zkind=2;
-            const float W=300.f;
-            ImGui::TextColored(ImVec4(0.95f,0.80f,0.45f,1.f), "위험구역 추가");
-            ImGui::Separator();
-            ImGui::Dummy(ImVec2(0,3));
-
-            ImGui::TextDisabled("이름");
-            ImGui::SetNextItemWidth(W);
-            if(zfocus){ ImGui::SetKeyboardFocusHere(); zfocus=false; }
-            bool enter = ImGui::InputTextWithHint("##zname", "예: 마산항 방파제, 어장, 사격구역",
-                             zname, sizeof(zname), ImGuiInputTextFlags_EnterReturnsTrue);
-
-            ImGui::Dummy(ImVec2(0,5));
-            ImGui::TextDisabled("위험 수준");
-            struct KOpt{ int k; const char* t; ImU32 c; };
-            static const KOpt ko[3]={{1,"주의",IM_COL32(242,217,89,255)},
-                                     {2,"경고",IM_COL32(255,158,64,255)},
-                                     {3,"금지",IM_COL32(255,80,70,255)}};
-            float bw=(W-16.f)/3.f;
-            for(int i=0;i<3;i++){
-                if(i) ImGui::SameLine();
-                bool sel=(zkind==ko[i].k); ImU32 c=ko[i].c;
-                ImGui::PushStyleColor(ImGuiCol_Button,        (c&0x00FFFFFFu)|((sel?255u:55u)<<24));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, (c&0x00FFFFFFu)|(255u<<24));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive,  (c&0x00FFFFFFu)|(255u<<24));
-                ImGui::PushStyleColor(ImGuiCol_Text, sel? IM_COL32(20,20,20,255):IM_COL32(228,228,234,255));
-                if(ImGui::Button(ko[i].t, ImVec2(bw, 30))) zkind=ko[i].k;
-                ImGui::PopStyleColor(4);
-            }
-
-            ImGui::Dummy(ImVec2(0,9));
-            bool ok = zname[0]!=0;
-            ImGui::BeginDisabled(!ok);
-            if(ImGui::Button("추가", ImVec2((W-8.f)/2.f, 34)) || (enter && ok)){
-                guard_mod::add_local_zone(zname, (uint8_t)zkind, nz_la0,nz_la1,nz_lo0,nz_lo1);
-                zname[0]=0; ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndDisabled();
-            ImGui::SameLine();
-            if(ImGui::Button("취소", ImVec2((W-8.f)/2.f, 34)) || ImGui::IsKeyPressed(ImGuiKey_Escape)){
-                zname[0]=0; ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
-        }
-        ImGui::PopStyleVar(3);
-    }
-#endif
     if(mres.clicked_station>=0 && mres.clicked_station<(int)stn_names.size()){
         // 기지 아이콘 클릭 → 그 기지 수신선박 점선 토글
         const std::string& cs = stn_names[mres.clicked_station];
@@ -952,108 +586,6 @@ void draw_content(FFTViewer& v, bool just_opened){
             nav_go(id);                                 // 표 행 클릭과 동일 — 그 선박 전체 이력 화면으로
         }
     }
-#ifdef BEWE_MODULE_GUARD
-    // ── GUARD 경보 카드 스택 (지도 좌상단) + 상태 칩 (지도 우하단) ──────────────
-    // 활성 경보만, sev↓→최신↓ 상위 5장. 클릭=선박 선택, hover=상세(점수/CPA/권고) 툴팁.
-    {
-        std::vector<const guard_mod::AlertRow*> act;
-        for(const auto& r : galerts) if(r.active && r.a.typ<5) act.push_back(&r);
-        std::sort(act.begin(), act.end(), [](const guard_mod::AlertRow* x, const guard_mod::AlertRow* y){
-            if(x->a.sev!=y->a.sev) return x->a.sev>y->a.sev;
-            return x->a.t_ms>y->a.t_ms; });
-        // MMSI → 선명 조회 (AIS log; 없으면 빈문자). "MMSI (이름)" 라벨 생성.
-        // log_gen 세대 캐시 — 카드/툴팁 라벨마다 전체 로그 역스캔 방지.
-        // 전방 스캔 덮어쓰기 = 최신 비어있지 않은 이름 (역스캔 first-hit 과 동일 결과).
-        static std::map<uint32_t, std::array<char,24>> name_cache;
-        static uint64_t name_cache_gen=~0ull;
-        {
-            std::lock_guard<std::mutex> lk(mtx);
-            if(log_gen!=name_cache_gen){
-                name_cache_gen=log_gen;
-                name_cache.clear();
-                for(const AisRecord& m : log)
-                    if(m.name[0]){ auto& a=name_cache[m.mmsi];
-                        strncpy(a.data(), m.name, 23); a[23]=0; }
-            }
-        }
-        auto name_of=[&](uint32_t mm, char* o, size_t cap){
-            o[0]=0; if(!mm) return;
-            auto itn=name_cache.find(mm);
-            if(itn!=name_cache.end()){ strncpy(o,itn->second.data(),cap-1); o[cap-1]=0; }
-        };
-        auto label=[&](uint32_t mm, char* o, size_t cap){   // 이름 있으면 이름만, 없으면 MMSI
-            char nm[24]; name_of(mm,nm,sizeof(nm));
-            if(nm[0]) snprintf(o,cap,"%s",nm); else snprintf(o,cap,"%u",mm);
-        };
-        ImDrawList* gdl = ImGui::GetWindowDrawList();
-        { // 상태 칩: 우하단 스케일바 위 — 플랫폼 가동 표시 (경보 0=녹색, N=빨강)
-            char chip[24]; int n=(int)act.size();
-            if(n) snprintf(chip,sizeof(chip),"GUARD %d",n); else snprintf(chip,sizeof(chip),"GUARD");
-            ImVec2 ts=ImGui::CalcTextSize(chip);
-            ImVec2 c0(map_p0.x+mapw-ts.x-30, map_p0.y+map_h-46), c1(c0.x+ts.x+14, c0.y+ts.y+6);
-            gdl->AddRectFilled(c0, c1, n? IM_COL32(110,28,24,205) : IM_COL32(18,52,32,185), 4.f);
-            gdl->AddText(ImVec2(c0.x+7,c0.y+3), n? IM_COL32(255,165,150,255) : IM_COL32(120,205,150,220), chip);
-        }
-        const float CW=286.f, CH=38.f, GAP=5.f;
-        float cx=map_p0.x+8.f, cy=map_p0.y+34.f;               // ⛶(6..26) 아래부터
-        int shown=0;
-        for(const guard_mod::AlertRow* pr : act){
-            if(shown>=5){ char more[24]; snprintf(more,sizeof(more),"+%d건", (int)act.size()-shown);
-                gdl->AddText(ImVec2(cx+4,cy+2), IM_COL32(180,190,205,200), more); break; }
-            const GuardAlert& a=pr->a;
-            ImVec2 p0c(cx,cy), p1c(cx+CW, cy+CH);
-            bool hov = io.MousePos.x>=p0c.x&&io.MousePos.x<=p1c.x&&io.MousePos.y>=p0c.y&&io.MousePos.y<=p1c.y;
-            ImU32 tc = guard_typ_col(a.typ);
-            gdl->AddRectFilled(p0c,p1c, hov? IM_COL32(26,35,48,238):IM_COL32(14,21,31,216), 4.f);
-            gdl->AddRectFilled(p0c, ImVec2(p0c.x+3,p1c.y), tc | (255u<<24), 2.f);
-            // 상단: "유형 MMSI (이름)"  +  우측 심각도
-            char lbl[48]; label(a.mmsi,lbl,sizeof(lbl));
-            char l1[80]; snprintf(l1,sizeof(l1),"%s  %s", guard_typ_name(a.typ), lbl);
-            const char* sv=guard_sev_name(a.sev);
-            ImVec2 svs=ImGui::CalcTextSize(sv);
-            ImU32 svc = a.sev>=3? IM_COL32(255,95,85,255) : a.sev==2? IM_COL32(255,172,72,255) : IM_COL32(232,212,95,255);
-            gdl->PushClipRect(p0c, ImVec2(p1c.x-svs.x-12,p1c.y), true);
-            gdl->AddText(ImVec2(p0c.x+9,p0c.y+4), tc | (255u<<24), l1);
-            gdl->PopClipRect();
-            gdl->AddText(ImVec2(p1c.x-svs.x-8,p0c.y+4), svc, sv);
-            // 하단: 짧은 상황. 위조의심(typ4)은 "추정 선박: 이름(없으면 MMSI)"
-            char m2buf[80]; const char* mline=a.msg;
-            if(a.typ==4){ char lb[32]; label(a.mmsi2, lb, sizeof(lb));
-                          snprintf(m2buf,sizeof(m2buf),"추정 선박: %s", lb); mline=m2buf; }
-            gdl->PushClipRect(ImVec2(p0c.x+9,p0c.y+20), ImVec2(p1c.x-6,p1c.y-1), true);
-            gdl->AddText(ImVec2(p0c.x+9,p0c.y+20), IM_COL32(198,208,222,230), mline);
-            gdl->PopClipRect();
-            if(hov){
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14,12));
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8,7));
-                ImGui::BeginTooltip();
-                ImGui::TextColored(ImVec4(0.95f,0.75f,0.35f,1.f), "%s", guard_typ_name(a.typ));
-                ImGui::SameLine(); ImGui::TextColored(
-                    a.sev>=3?ImVec4(1,0.37f,0.33f,1):a.sev==2?ImVec4(1,0.67f,0.28f,1):ImVec4(0.9f,0.83f,0.37f,1),
-                    " %s", sv);
-                { char lb[48]; label(a.mmsi,lb,sizeof(lb)); ImGui::Text("선박  %s", lb); }
-                if(a.mmsi2){ char lb[48]; label(a.mmsi2,lb,sizeof(lb));
-                             ImGui::Text("%s  %s", a.typ==4? "추정 선박":"상대  ", lb); }
-                if(a.typ!=4 && a.msg[0]) ImGui::TextUnformatted(a.msg);
-                if(a.reco[0]){
-                    ImGui::Dummy(ImVec2(0,1));
-                    ImGui::PushTextWrapPos(300.f);
-                    ImGui::TextColored(ImVec4(0.55f,0.90f,0.58f,1.f), "%s", a.reco);   // 초록 권고
-                    ImGui::PopTextWrapPos();
-                }
-                ImGui::EndTooltip();
-                ImGui::PopStyleVar(2);
-                if(ImGui::IsMouseClicked(ImGuiMouseButton_Left) && a.mmsi){
-                    sel_mmsi=a.mmsi; map_pin=a.mmsi;            // 카드 클릭 → 그 선박 선택 (지도클릭 덮음)
-                    { std::lock_guard<std::mutex> lk(mtx);
-                      for(const AisRecord& m : log) if(m.mmsi==a.mmsi && m.has_pos) focus=m; }
-                    has_focus=true; nav_go(a.mmsi);
-                }
-            }
-            cy += CH+GAP; shown++;
-        }
-    }
-#endif
 
     // 선택 배 focus 를 최신 수신 레코드로 갱신 — log_gen 세대 게이트
     // (log 가 안 바뀐 프레임엔 결과도 동일하므로 10만 레코드 역스캔 생략)
@@ -1076,7 +608,6 @@ void draw_content(FFTViewer& v, bool just_opened){
             if(!nm.dest[0]&&r.dest[0]) strncpy(nm.dest,r.dest,sizeof(nm.dest)-1);
             if(nm.draught<0&&r.draught>=0) nm.draught=r.draught;
             if(!nm.eta_mon&&r.eta_mon){ nm.eta_mon=r.eta_mon; nm.eta_day=r.eta_day; nm.eta_hour=r.eta_hour; nm.eta_min=r.eta_min; }
-            if(!nm.ai_status&&r.ai_status){ nm.ai_status=r.ai_status; nm.ai_mmsi=r.ai_mmsi; nm.ai_conf=r.ai_conf; }  // Match_AI sticky
             if(nm.name[0]&&nm.imo&&nm.dest[0]&&nm.draught>=0&&nm.eta_mon) break;   // 다 채우면 조기 종료
         }
         if(got) focus=nm;
@@ -1104,41 +635,6 @@ void draw_content(FFTViewer& v, bool just_opened){
         if(focus.dest[0]) row("Dest", focus.dest, ImVec4(0.82f,0.76f,0.55f,1.f));
         if(focus.draught>=0){ char s[16]; snprintf(s,sizeof(s),"%.1f m",focus.draught); row("Draught", s, V); }
         if(focus.eta_mon){ char s[24]; snprintf(s,sizeof(s),"%02d-%02d %02d:%02d",focus.eta_mon,focus.eta_day,focus.eta_hour,focus.eta_min); row("ETA", s, V); }
-        // ── RF 진단 (CFO — 버스트 특징) ──
-        if(focus.has_rf){
-            ImGui::Separator();
-            char s[24]; snprintf(s,sizeof(s),"%.0f Hz",focus.cfo_hz); row("CFO", s, V);
-        }
-#ifdef BEWE_MODULE_GUARD
-        // ── GUARD 활성 경보 (이 선박 관련; 상황+상대선박+초록 권고) ──
-        for(const auto& r : galerts){
-            if(!r.active || r.a.typ>=5 || (r.a.mmsi!=focus.mmsi && r.a.mmsi2!=focus.mmsi)) continue;
-            ImGui::Separator();
-            ImGui::TextColored(ImVec4(0.95f,0.62f,0.45f,1.f), "%s", guard_typ_name(r.a.typ));
-            ImGui::SameLine();
-            ImGui::TextColored(r.a.sev>=3?ImVec4(1,0.37f,0.33f,1):r.a.sev==2?ImVec4(1,0.67f,0.28f,1):ImVec4(0.9f,0.83f,0.37f,1),
-                               " %s", guard_sev_name(r.a.sev));
-            if(r.a.msg[0]) ImGui::TextColored(V, "%s", r.a.msg);
-            if(r.a.mmsi2){                                   // 상대선박 MMSI (이름)
-                uint32_t om=(r.a.mmsi2==focus.mmsi)? r.a.mmsi : r.a.mmsi2;
-                char onm[24]={0}; { std::lock_guard<std::mutex> lk(mtx);
-                    for(auto it=log.rbegin(); it!=log.rend(); ++it) if(it->mmsi==om && it->name[0]){ strncpy(onm,it->name,23); break; } }
-                char s[48]; if(onm[0]) snprintf(s,sizeof(s),"%s",onm); else snprintf(s,sizeof(s),"%u",om);
-                row("상대", s, V);
-            }
-            if(r.a.reco[0]){
-                ImGui::PushTextWrapPos(ImGui::GetCursorPosX()+ImGui::GetContentRegionAvail().x);
-                ImGui::TextColored(ImVec4(0.55f,0.90f,0.58f,1.f), "%s", r.a.reco);
-                ImGui::PopTextWrapPos();
-            }
-        }
-#endif
-#ifdef BEWE_MODULE_AIS_AI
-        // ── Match_AI (DL 지문; has_rf 와 독립) ──
-        if(focus.ai_status==2){ char s[32]; snprintf(s,sizeof(s),"%u (%.1f%%)",focus.ai_mmsi,focus.ai_conf/10.0);
-            row("Match_AI", s, focus.ai_mmsi==focus.mmsi? ImVec4(0.55f,0.8f,0.55f,1.f):ImVec4(1.f,0.5f,0.4f,1.f)); }
-        else if(focus.ai_status==1) row("Match_AI","UNKNOWN", ImVec4(0.75f,0.72f,0.5f,1.f));
-#endif
     };
     if(has_focus && mv.big){
         // 전체화면: 지도 우상단 박스 카드. 상단은 헤더바(30) 아래 + 여백, 우측 여백 동일.

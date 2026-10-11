@@ -70,7 +70,6 @@ static void fit_to_points(MapView& v, const std::vector<MapPoint>& pts, float W,
 // scanline 이 "시야 아래에서 시작해 시야에 닿지도 못하는 엣지"를 이분탐색으로 통째 건너뛰려면
 // 높이 상한이 필요한데, 소수의 긴 엣지(실측 419개)가 그 상한을 3.36° 까지 끌어올려 무력화한다.
 // 그래서 긴 것만 떼어 뒤에 두고 전수검사한다 (419개는 공짜).
-// point_on_land/land_bands 는 이 배열을 순회해 자기 인덱스를 새로 만들 뿐이라 순서 변경 무영향.
 static const float FILL_TALL_H = 0.005f;
 static size_t fill_nshort = 0;       // short 구간 길이
 static float  fill_maxh_short = 0;   // short 구간 최대 위도높이 (이분탐색 마진)
@@ -133,54 +132,6 @@ static const std::vector<CoastChunk>& coast_chunks(){
         close(KR_OSM_COAST_COUNT&~1);
     }
     return C;
-}
-
-// ── 육지 판정 (GUARD 충돌: 두 배 사이 육지면 물리적으로 충돌 불가 → 배제) ──
-// fill_edges(해안선 닫힌 링) 위 even-odd 레이캐스팅. lat 밴드 인덱스로 해당 밴드만 검사.
-// lat 0.05° 밴드별 엣지 인덱스 (point_on_land 가속; fill_edges 결과 동일, 1회 캐시).
-// 밴드 범위(lb0/nlb)는 데이터의 lat min/max 에서 유도 — OSM 데이터 교체 시 자동 추종.
-static const float LBSTEP=0.05f;
-struct LandBands { double lb0=0; int nlb=0; std::vector<int32_t> idx; std::vector<int32_t> off; };
-static const LandBands& land_bands(){
-    static LandBands L; static bool done=false;
-    if(!done){ done=true;
-        const auto& E=fill_edges();
-        double lmin=90, lmax=-90;
-        for(const auto& e:E){ if(e.latlo<lmin)lmin=e.latlo; if(e.lathi>lmax)lmax=e.lathi; }
-        if(E.empty()||lmin>lmax){ L.lb0=0; L.nlb=0; L.off.assign(1,0); return L; }
-        L.lb0=std::floor(lmin/LBSTEP)*LBSTEP;
-        L.nlb=(int)std::ceil((lmax-L.lb0)/LBSTEP)+1;
-        std::vector<int> cnt(L.nlb,0);
-        auto band=[&](double la){ int b=(int)((la-L.lb0)/LBSTEP); return b<0?0:(b>=L.nlb?L.nlb-1:b); };  // double: point_on_land 쿼리와 동일 연산 → 밴드 경계 불일치 방지
-        for(const auto& e:E) for(int b=band(e.latlo);b<=band(e.lathi);b++) cnt[b]++;
-        L.off.assign(L.nlb+1,0);
-        for(int b=0;b<L.nlb;b++) L.off[b+1]=L.off[b]+cnt[b];
-        L.idx.resize(L.off[L.nlb]); std::vector<int32_t> w(L.off.begin(),L.off.end()-1);
-        for(int32_t i=0;i<(int32_t)E.size();i++)
-            for(int b=band(E[i].latlo);b<=band(E[i].lathi);b++) L.idx[w[b]++]=i;
-    }
-    return L;
-}
-bool point_on_land(double lat, double lon){
-    const auto& E=fill_edges(); const auto& L=land_bands();
-    if(L.nlb==0 || lat<L.lb0 || lat>=L.lb0+(double)L.nlb*LBSTEP) return false;  // 데이터 밖 = 바다 (기존 cross=0 과 동일)
-    int b=(int)((lat-L.lb0)/LBSTEP), cross=0;
-    for(int32_t k=L.off[b];k<L.off[b+1];k++){
-        const FillEdge& e=E[L.idx[k]];
-        if(lat<e.latlo || lat>=e.lathi) continue;
-        double lon_at=e.lonlo+(double)e.slope*(lat-e.latlo);
-        if(lon_at>lon) cross++;
-    }
-    return cross&1;
-}
-bool seg_crosses_land(double la1,double lo1,double la2,double lo2){
-    double d=std::max(std::fabs(la2-la1), std::fabs(lo2-lo1));
-    int n=std::max(4,(int)(d/0.0015)+1);         // ~150m 간격 표본
-    for(int i=1;i<n;i++){                          // 양끝(선박 위치)은 물이므로 내부만
-        double t=(double)i/n;
-        if(point_on_land(la1+(la2-la1)*t, lo1+(lo2-lo1)*t)) return true;
-    }
-    return false;
 }
 
 // epoch ms → "HH:MM:SS" (KST, UTC+9) — 항적 점 hover 수신시각 툴팁용

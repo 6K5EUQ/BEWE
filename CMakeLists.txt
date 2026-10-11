@@ -16,24 +16,11 @@ if(BEWE_MODULE_VIEW_SRCS)
     list(REMOVE_ITEM BEWE_MODULE_SRCS_CLI ${BEWE_MODULE_VIEW_SRCS})
 endif()
 
-# ── BEAE AIS AI (Match_AI) — 독립 판매/제거 가능 모듈 ─────────────────────────
-# ais_ai.cpp 있을 때만 컴파일 define 주입. 파일 삭제 = Match_AI 열·기능·링크 전부
-# 자동 제외(host_ai/ai_enabled 호출부가 #ifdef 로 빠짐) → 코어 운용 무영향.
-if(EXISTS ${CMAKE_SOURCE_DIR}/src/modules/ais/ais_ai.cpp)
-    add_compile_definitions(BEWE_MODULE_AIS_AI)
-endif()
-
 # ── BEAE AMC AI (자동 변조분류) — 독립 판매/제거 가능 ────────────────────────
 # amc_ai.cpp 있을 때만 define 주입. 파일 삭제 = 추론 호출부가 #ifdef 로 빠지고
 # 모듈은 캡처만 하는 껍데기가 된다 (폴더째 지우면 흔적 zero).
 if(EXISTS ${CMAKE_SOURCE_DIR}/src/modules/amc/amc_ai.cpp)
     add_compile_definitions(BEWE_MODULE_AMC_AI)
-endif()
-
-# ── GUARD (차세대 해양관제 플랫폼: 경보/의사결정지원) — 모듈 존재 시만 define ──
-# ais_view 오버레이·ais_module 데몬 연결부가 #ifdef 로 빠짐 → 폴더 제거 = 무영향.
-if(EXISTS ${CMAKE_SOURCE_DIR}/src/modules/guard/guard_module.cpp)
-    add_compile_definitions(BEWE_MODULE_GUARD)
 endif()
 
 # ── mbelib (DMR AMBE+2 음성 보코더, ISC) — DMR 모듈 있을 때만 컴파일 ──────────

@@ -2,9 +2,6 @@
 //
 // 왜 C++ 이 직접 추론하지 않나: 모델이 PyTorch 체크포인트다. 프로세스를 분리하면
 // 재학습·모델교체가 BEWE 재컴파일 없이 되고, torch 가 죽어도 기지는 안 죽는다.
-//
-// src/modules/ais/ais_ai.cpp 의 구조를 그대로 따른다 (검증된 경로). 다른 점은
-// 요청/응답 페이로드뿐 — MMSI 대신 클래스 인덱스 2개를 받는다.
 #ifdef BEWE_MODULE_AMC_AI
 
 #include "amc_ai.hpp"

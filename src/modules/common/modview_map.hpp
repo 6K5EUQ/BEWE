@@ -72,8 +72,4 @@ MapResult draw_map(const char* id, MapView& view, const std::vector<MapPoint>& p
                    const std::vector<MapStation>* stations = nullptr,
                    const std::vector<MapLink>* links = nullptr);
 
-// 육지 판정 (해안선 KR_OSM_COAST 기반) — GUARD 충돌 오탐(육지 낀 쌍) 배제용
-bool point_on_land(double lat, double lon);
-bool seg_crosses_land(double la1, double lo1, double la2, double lo2);
-
 } // namespace modview_map
