@@ -52,6 +52,7 @@ static bool host_start(FFTViewer& v, int ch){
     w.thr = std::thread(worker, std::ref(v), ch);
     return true;
 }
+static void dmr_dedup_reset(int ch);   // 정의는 g_last 선언 뒤
 static void host_stop(FFTViewer& v, int ch){
     (void)v;
     if(ch<0 || ch>=MAX_CHANNELS) return;
@@ -62,6 +63,7 @@ static void host_stop(FFTViewer& v, int ch){
         if(w.thr.joinable()) w.thr.join();
         w.on.store(false);
     } else if(w.thr.joinable()) w.thr.join();
+    dmr_dedup_reset(ch);   // 재시작 워커가 stale 키 상속 → 첫 레코드 억제 방지
 }
 static void on_ch_stop(FFTViewer& v, int ch){
     if((bewe_mod_host_mask("dmr")>>ch)&1){
@@ -197,15 +199,20 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<DmrRecord>& out){
 static constexpr int64_t DEDUP_REFRESH_MS = 10000;
 struct LastKey { uint64_t key=~0ull; int64_t t=0; };
 static LastKey g_last[MAX_CHANNELS];
+static void dmr_dedup_reset(int ch){ if(ch>=0 && ch<MAX_CHANNELS) g_last[ch]=LastKey{}; }
 void host_emit(FFTViewer& v, DmrRecord m){
     if(m.ch>=0 && m.ch<MAX_CHANNELS && v.channels[m.ch].filter_active)
         m.freq = (v.channels[m.ch].s + v.channels[m.ch].e)/2.0f;
     m.t_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                  std::chrono::system_clock::now().time_since_epoch()).count();
-    // 콜병합: 같은 {dt,cc,csbko,flco,src,dst} 반복은 10초마다 1회만
-    uint64_t key = ((uint64_t)(uint32_t)m.src_id) ^ ((uint64_t)(uint32_t)m.dst_id<<20)
-                 ^ ((uint64_t)(m.csbko&0x3F)<<40) ^ ((uint64_t)(m.flco&0x3F)<<46)
-                 ^ ((uint64_t)(m.color_code&0xF)<<52) ^ ((uint64_t)(m.data_type&0xF)<<56);
+    // 콜병합: 같은 {dt,cc,csbko,flco,src,dst} 반복은 10초마다 1회만.
+    // 6필드(src24+dst24+csbko6+flco6+cc4+dt4=68bit)를 64bit 비트자리에 담으면 겹쳐
+    // 충돌하므로(실레코드 억제 버그) hash-combine 으로 섞는다.
+    auto mix=[](uint64_t h, uint64_t x){ return h ^ (x + 0x9e3779b97f4a7c15ULL + (h<<6) + (h>>2)); };
+    uint64_t key=0;
+    key=mix(key,(uint32_t)m.src_id);     key=mix(key,(uint32_t)m.dst_id);
+    key=mix(key,m.csbko&0x3F);           key=mix(key,m.flco&0x3F);
+    key=mix(key,m.color_code&0xF);       key=mix(key,m.data_type&0xF);
     if(m.ch>=0 && m.ch<MAX_CHANNELS && m.vframes==0){   // 통화 종료 요약은 통화당 1건 → dedup 제외
         LastKey& lk=g_last[m.ch];
         if(lk.key==key && (m.t_ms-lk.t)<DEDUP_REFRESH_MS) return;

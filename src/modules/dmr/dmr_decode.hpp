@@ -18,7 +18,6 @@ public:
     std::function<void(const DmrRecord&)> on_record;
     // 음성 자체(AMBE)는 DmrVoice(dmr_voice.hpp) 가 디코드. 여기선 음성버스트를 통화 활동(Dur/빈도)으로만 센다.
 
-    long dbgDet=0, dbgExtract=0, dbgVoice=0, dbgData=0;   // 진단 카운터
     void configure(double out_sr){ omega_ = omegaNom_ = out_sr/4800.0; reset(); buildPats(); }
     void reset(){
         buf_.clear(); base_=0; strobe_=0; inited_=false;
@@ -52,7 +51,7 @@ public:
                 if(sc>=22){
                     double syncStart = syms_[n-dmr::SYNC_SYMS];   // 버스트-sym 54 위치
                     if(syncStart - lastSyncSmp_ > 20*omega_){       // 근접 중복 억제
-                        pend_.push_back(syncStart); lastSyncSmp_=syncStart; dbgDet++;
+                        pend_.push_back(syncStart); lastSyncSmp_=syncStart;
                     }
                 }
             }
@@ -116,7 +115,7 @@ private:
     }
 
     // 버스트 추출: approxS0 = sync 심볼0(=버스트-sym 54) 근사 샘플위치
-    void extractBurst(double approxS0){ dbgExtract++;
+    void extractBurst(double approxS0){
         // 2D 타이밍: 위상 dl × 국소 omega ol, burst-sym 0..131 Σ|d| 최대
         double S0=approxS0, ol=omega_, bsc=-1;
         for(double col=omega_-0.10; col<=omega_+0.10+1e-9; col+=0.01)
@@ -181,7 +180,7 @@ private:
         uint32_t cw=0; for(int i=0;i<10;i++)cw=(cw<<1)|ab[i]; for(int i=0;i<10;i++)cw=(cw<<1)|bb[i];
         uint8_t d8; int gerr=dmr::golay20_8_decode(cw,d8);
 
-        if(!voiceSync && gerr<=2){ dbgData++;         // ── DATA 버스트 (data-sync) ──
+        if(!voiceSync && gerr<=2){                    // ── DATA 버스트 (data-sync) ──
             m.color_code=(d8>>4)&0xF; m.data_type=d8&0xF;
             if(m.data_type==0){ pendingEnc_=true; pendingEncSmp_=S0; pendingAlg_=pendingKey_=-1; }   // PI Header → 암호화 콜 표식
             bool emit=false;
@@ -232,7 +231,7 @@ private:
                 }
             }
             if(emit && on_record) on_record(m);
-        } else if(voiceSync){ dbgVoice++;              // ── VOICE 버스트 (voice-sync, 슈퍼프레임 A) ──
+        } else if(voiceSync){                          // ── VOICE 버스트 (voice-sync, 슈퍼프레임 A) ──
             bool new_call = (S0 - lastVoiceSmp_) > 4.0*VBURST*ol;
             lastVoiceSmp_ = S0;
             // ── 음성 활동을 메타에 흘림 (스로틀 ~360ms; src/dst 는 직전 Voice LC Hdr 에서 물려받음).

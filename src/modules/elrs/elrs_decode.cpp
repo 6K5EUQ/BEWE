@@ -31,7 +31,6 @@ static int64_t now_ms(){
 static constexpr double BW = 812500.0;
 static constexpr int    OSAMP = 4;
 static constexpr double FS_BB = BW*OSAMP;        // 3.25 MHz baseband (전 레이트 공통)
-static constexpr double SLOT_BASE = 0.003003;    // 333Hz 슬롯 (de-hop 홉 타이밍 기준)
 static constexpr int    OTA_VER = 4;
 
 // 레이트별 복조 파라미터
@@ -433,7 +432,7 @@ void worker(FFTViewer& v, int ch_idx){
         for(auto& p : pkts){
             for(int s=0;s<R.npay;s++){ int g=elrs_dsp::gray_decode((p.sym[s]+CH.N-1)%CH.N);
                 for(int k=0;k<R.sf;k++) O[s*R.sf+k]=(g>>k)&1; }
-            bool par_ok=false; if(!CR.decode(O.data(),payload,&par_ok)) continue;
+            if(!CR.decode(O.data(),payload)) continue;
             int rx=payload[R.ota-2]|(payload[R.ota-1]<<8), typ=payload[0]&3;
             bool crc_ok=false; int u4=0,u5=0;
             if(typ==2){ int isync=((payload[5]<<8)|payload[6])^(OTA_VER<<8);

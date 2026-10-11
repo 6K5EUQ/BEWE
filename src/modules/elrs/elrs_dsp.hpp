@@ -91,8 +91,8 @@ struct Chirp {
 };
 
 // ── CR_LI 대수적 맵 (GF(2)) ─────────────────────────────────────────────────
-// bit 행렬은 uint8(0/1) 로. build → (c, G, H, P). decode: payload = H·(O⊕c),
-// parity_ok = (P·(O⊕c) == 0). SF5/6/7/8, CR_LI_4_8 / 4_6.
+// bit 행렬은 uint8(0/1) 로. build → (c, G, H). decode: payload = H·(O⊕c).
+// 수락은 OTA CRC16 가 판정(parity 검사 미사용). SF5/6/7/8, CR_LI_4_8 / 4_6.
 struct BitMat { int rows=0, cols=0; std::vector<uint8_t> d;   // row-major
     void init(int r,int c){ rows=r; cols=c; d.assign((size_t)r*c,0); }
     uint8_t& at(int r,int c){ return d[(size_t)r*cols+c]; }
@@ -107,7 +107,7 @@ struct CrLi {
     int sf=0, cr_den=0, plen=0;
     int nb=0, nO=0, nsym=0;
     std::vector<uint8_t> c;    // nO
-    BitMat G, H, P;            // G: nO×nb, H: nb×nO, P: (nO-nb)×nO
+    BitMat G, H;               // G: nO×nb, H: nb×nO (좌역행렬)
     bool ready=false;
 
     // GF(2) n×n 역행렬 (Gauss-Jordan). 특이면 false.
@@ -178,11 +178,11 @@ struct CrLi {
             if((ELRS_P0_SEQ[by]>>bit)&1){ int col=by*8+bit;
                 for(int r=0;r<nO;r++) c[r]^=G.at(r,col); }
         }
-        // 좌역행렬 H + parity P (G^T 에서 pivot 열 nb 개 선택 → Sinv)
-        return left_inverse_parity(G);
+        // 좌역행렬 H (G^T 에서 pivot 열 nb 개 선택 → Sinv)
+        return left_inverse(G);
     }
 
-    bool left_inverse_parity(const BitMat& G){
+    bool left_inverse(const BitMat& G){
         BitMat M; M.init(nO,nb);   // M = G^T (nb×nO) 를 행연산 — 여기선 G 복사 후 열선택
         // G^T = (nb×nO). pivot 열(원래 G 의 행) 추적.
         BitMat Gt; Gt.init(nb,nO);
@@ -204,29 +204,15 @@ struct CrLi {
         // H (nb×nO): H[:,piv] = Sinv
         H.init(nb,nO);
         for(int i=0;i<nb;i++) for(int k=0;k<nb;k++) H.at(i,piv[k])=Sinv.at(i,k);
-        // P: 비피벗 열 j 마다 한 행 — prow[j]=1, prow[piv] ^= G[j]·Sinv
-        std::vector<char> ispiv(nO,0); for(int p:piv) ispiv[p]=1;
-        std::vector<std::vector<uint8_t>> prows;
-        for(int j=0;j<nO;j++){ if(ispiv[j]) continue;
-            std::vector<uint8_t> coef(nb,0);
-            for(int k=0;k<nb;k++){ uint8_t a=0; for(int i=0;i<nb;i++) a^=G.at(j,i)&Sinv.at(i,k); coef[k]=a; }
-            std::vector<uint8_t> prow(nO,0); prow[j]=1;
-            for(int k=0;k<nb;k++) if(coef[k]) prow[piv[k]]^=1;
-            prows.push_back(std::move(prow));
-        }
-        P.init((int)prows.size(),nO);
-        for(int i=0;i<(int)prows.size();i++) for(int j=0;j<nO;j++) P.at(i,j)=prows[i][j];
         ready=true; return true;
     }
 
-    // O(nO bits) → payload bytes(plen). parity_ok 반환.
-    bool decode(const uint8_t* O, uint8_t* payload, bool* parity_ok) const {
+    // O(nO bits) → payload bytes(plen). 수락 판정은 호출부 OTA CRC16.
+    bool decode(const uint8_t* O, uint8_t* payload) const {
         if(!ready) return false;
-        std::vector<uint8_t> e(nO);
+        static thread_local std::vector<uint8_t> e;
+        if((int)e.size()<nO) e.resize(nO);
         for(int i=0;i<nO;i++) e[i]=O[i]^c[i];
-        bool pok=true;
-        for(int i=0;i<P.rows && pok;i++){ uint8_t a=0; for(int j=0;j<nO;j++) a^=P.at(i,j)&e[j]; if(a) pok=false; }
-        if(parity_ok) *parity_ok=pok;
         memset(payload,0,plen);
         for(int i=0;i<nb;i++){ uint8_t a=0; for(int j=0;j<nO;j++) a^=H.at(i,j)&e[j];
             if(a) payload[i>>3] |= (uint8_t)(1u<<(i&7)); }   // little-endian per byte

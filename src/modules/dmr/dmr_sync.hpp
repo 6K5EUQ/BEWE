@@ -58,29 +58,6 @@ inline void sync_to_syms(uint64_t bits48, int8_t out[SYNC_SYMS]){
     }
 }
 
-// 심볼 24개 윈도우(하드 ±3/±1) 를 모든 SYNC 패턴과 정상/반전 양쪽 비교.
-// 반환: 최소 불일치 심볼 수. best 에 매칭 타입, inverted 에 극성반전 여부.
-// win[i] 는 슬라이스된 정수 심볼(+3/+1/-1/-3).
-inline int sync_correlate(const int8_t* win, SyncType& best, bool& inverted){
-    int best_dist = SYNC_SYMS+1; best = SyncType::NONE; inverted=false;
-    int8_t ref[SYNC_SYMS];
-    for(int p=0;p<N_SYNC;p++){
-        sync_to_syms(SYNC_PATTERNS[p].bits48, ref);
-        int d0=0, d1=0;
-        for(int k=0;k<SYNC_SYMS;k++){
-            if(win[k]!=ref[k])  d0++;     // 정상
-            if(win[k]!=-ref[k]) d1++;     // 극성반전
-        }
-        if(d0<best_dist){ best_dist=d0; best=SYNC_PATTERNS[p].type; inverted=false; }
-        if(d1<best_dist){ best_dist=d1; best=SYNC_PATTERNS[p].type; inverted=true; }
-    }
-    return best_dist;
-}
-
-inline const char* sync_name(SyncType t){
-    for(int p=0;p<N_SYNC;p++) if(SYNC_PATTERNS[p].type==t) return SYNC_PATTERNS[p].name;
-    return "NONE";
-}
 inline bool sync_is_voice(SyncType t){
     return t==SyncType::BS_VOICE||t==SyncType::MS_VOICE||
            t==SyncType::DIRECT_VOICE_TS1||t==SyncType::DIRECT_VOICE_TS2;
