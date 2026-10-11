@@ -207,4 +207,19 @@ inline bool rs12_9_check(const uint8_t data9[9], const uint8_t par3[3], const ui
     return true;
 }
 
+// Full LC 12바이트(LC 9 + RS 패리티 3) 검사 — g(x) 계수 {64,56,14,1} (MMDVMHost RS129 와 동일).
+// mask: Voice LC Hdr 0x96, Term LC 0x99 (패리티 3바이트 각각에 XOR). 실신호로 검증됨.
+inline bool rs12_9_ok(const uint8_t b[12], uint8_t mask){
+    static const GF256 gf;
+    static const uint8_t POLY[3]={64,56,14};
+    uint8_t p[3]={0,0,0};
+    for(int i=0;i<9;i++){
+        uint8_t fb=b[i]^p[2];
+        p[2]=p[1]^gf.mul(POLY[2],fb);
+        p[1]=p[0]^gf.mul(POLY[1],fb);
+        p[0]=gf.mul(POLY[0],fb);
+    }
+    return (uint8_t)(b[9]^mask)==p[2] && (uint8_t)(b[10]^mask)==p[1] && (uint8_t)(b[11]^mask)==p[0];
+}
+
 } // namespace dmr

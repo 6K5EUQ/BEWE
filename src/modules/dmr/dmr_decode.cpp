@@ -86,9 +86,18 @@ void worker(FFTViewer& v, int ch_idx){
         }
 #endif
     };
+    // 통화 품질 누적 (dsd 음성 프레임 단위) → 통화 종료 시 요약 레코드 1건
+    uint32_t q_src=0, q_dst=0; int q_frames=0; double q_err=0, q_sig=0;
     // 녹음 종료(헤더 frames 갱신 후 닫기) / 시작(통화별 새 WAV)
     auto rec_close = [&](){
         if(rec_fp){ fseek(rec_fp,0,SEEK_SET); ch.audio_rec_write_wav_hdr(rec_fp,8000,rec_frames); fclose(rec_fp); rec_fp=nullptr; }
+        if(cur_rec_id && q_frames>0){
+            DmrRecord s{}; s.ch=ch_idx; s.is_voice=true; s.rec_id=cur_rec_id;
+            s.src_id=q_src; s.dst_id=q_dst;
+            s.vframes=q_frames; s.ambe_err=(float)(q_err/q_frames); s.sig_db=(float)(q_sig/q_frames);
+            host_emit(v, s);
+        }
+        q_frames=0; q_err=q_sig=0;
         rec_frames=0; cur_rec_id=0;
     };
     auto rec_open = [&](){
@@ -102,6 +111,7 @@ void worker(FFTViewer& v, int ch_idx){
             (unsigned long long)cur_rec_id, pend_src, pend_dst, pend_slot);
         rec_fp=fopen(fn,"wb"); rec_frames=0;
         if(rec_fp) ch.audio_rec_write_wav_hdr(rec_fp,8000,0);   // 자리표시 헤더
+        q_src=pend_src; q_dst=pend_dst;
     };
     // DmrDecoder 의 음성버스트 처리는 콜 활동 레코드(Dur/빈도)용으로만 유지 — 음성은 dsd.
     dec.on_voice = [](const uint8_t*, int, bool){};
@@ -113,6 +123,7 @@ void worker(FFTViewer& v, int ch_idx){
         last_voice_ms[sl] = t;
         if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; }   // 새 통화 → 새 WAV
         else if(sl != act_slot) return;
+        q_frames++; q_err += r.errs2; q_sig += ch.sq_sig.load(std::memory_order_relaxed);
         if(r.muted) return;                                           // 암호화 → 무음
         float e2 = 0.f;
         for(int i=0;i<160;i++){ float a = r.pcm[i] * (1.f/32768.f); e2 += a*a; }

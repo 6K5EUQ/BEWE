@@ -25,6 +25,7 @@ void hms(int64_t ms, char* o){
 // Type 컬럼 문자열
 void type_str(const DmrRecord& m, char* o, size_t n){
     if(m.csbko>=0) snprintf(o,n,"CSBK %d",m.csbko);
+    else if(m.data_type==6){ const char* a=m.sap>=0?dmr_sap_name(m.sap):dmr_dpf_name(m.dpf); snprintf(o,n,"Data%s%s",a[0]?" ":"",a); }
     else if(m.flco>=0){ const char* fn=dmr_flco_name(m.flco); snprintf(o,n,"%s",fn[0]?fn:"LC"); }
     else if(m.data_type>=0) snprintf(o,n,"%s",dmr_datatype_name(m.data_type));
     else if(m.is_voice) snprintf(o,n,"Voice");
@@ -47,6 +48,10 @@ struct Sess {
     int      flco=-1, csbko=-1, dtype=-1;  // 대표(최신) 타입
     bool     voice=false, enc=false;
     uint64_t rec_id=0;                     // 통화 녹음 식별자 (WAV 페치 키)
+    bool     no_fetch=false;               // 과거 아카이브 → Play 불가
+    int      fid=-1, svc=-1, alg=-1, key=-1, dpf=-1, sap=-1, blocks=-1;
+    bool     has_raw=false; uint8_t raw[10]={};   // 최신 CSBK 원본
+    int      vframes=0; float ambe_err=-1.f, sig_db=-999.f;   // 통화 종료 요약
     char     station[24]={}; int ch=0;     // 녹음 기지 full id + 채널 (페치 라우팅용)
 };
 // ── TG 그룹 (A): 세션을 dst(TG/상대) 별로 묶음 ──
@@ -54,7 +59,7 @@ struct Tg {
     uint32_t tg; int ctype;
     int      calls;              // 세션 수
     int64_t  up, down;
-    uint32_t last_src; int cc, slot; bool voice, enc;
+    uint32_t last_src; int cc, slot; bool voice, enc, emg;
 };
 // 컬럼: 0 Up 1 Down 2 TG 3 Calls 4 Src 5 CC 6 Slot
 int tg_cmp(int c, const Tg& a, const Tg& b){
@@ -80,10 +85,18 @@ static void sess_type_from(Sess& s, const DmrRecord& m){
     if(m.csbko>=0)     s.csbko=m.csbko;
     if(m.data_type>=0) s.dtype=m.data_type;
     if(m.is_voice)     s.voice=true;
+    if(m.fid>=0)       s.fid=m.fid;
+    if(m.svc>=0)       s.svc=m.svc;
+    if(m.alg>=0)       s.alg=m.alg;
+    if(m.key>=0)       s.key=m.key;
+    if(m.dpf>=0)       s.dpf=m.dpf;
+    if(m.sap>=0)       s.sap=m.sap;
+    if(m.blocks>=0)    s.blocks=m.blocks;
+    if(m.has_raw){     s.has_raw=true; memcpy(s.raw,m.raw,sizeof(s.raw)); }
 }
 // 세션 → Type 문자열 (type_str 재사용 위해 임시 레코드 구성)
 static void sess_type_str(const Sess& s, char* o, size_t n){
-    DmrRecord t{}; t.flco=s.flco; t.csbko=s.csbko; t.data_type=s.dtype; t.is_voice=s.voice;
+    DmrRecord t{}; t.flco=s.flco; t.csbko=s.csbko; t.data_type=s.dtype; t.is_voice=s.voice; t.sap=s.sap; t.dpf=s.dpf;
     type_str(t,o,n);
 }
 } // anonymous
@@ -114,7 +127,7 @@ void draw_content(FFTViewer& v, bool just_opened){
     int total; { std::lock_guard<std::mutex> lk(mtx); total=(int)log.size(); }
     modview::header_bar(v, "dmr", filter, sizeof(filter), total, remote, focus_filter, on_clear);
 
-    float detail_h = has_focus ? 100.f : 0.f;
+    float detail_h = has_focus ? 122.f : 0.f;
     float upper_h = H - 30 - detail_h - 16; if(upper_h<80) upper_h=80;
 
     static float split=0.46f;
@@ -140,6 +153,12 @@ void draw_content(FFTViewer& v, bool just_opened){
             std::unordered_map<uint64_t,int> open; open.reserve(512);
             for(size_t i=0;i<n_now;i++){
                 const DmrRecord& m=log[i];
+                if(m.vframes>0){                          // 통화 종료 요약 → 같은 녹음(rec_id) 세션에 품질만 부착
+                    if(!m.rec_id) continue;
+                    for(int k=(int)sv.size()-1; k>=0 && k>=(int)sv.size()-64; k--)
+                        if(sv[k].rec_id==m.rec_id){ sv[k].vframes=m.vframes; sv[k].ambe_err=m.ambe_err; sv[k].sig_db=m.sig_db; break; }
+                    continue;
+                }
                 if(m.dst_id==0) continue;                 // TG/상대주소 없으면 그룹 불가 → 제외
                 if(!match(m,filter)) continue;
                 uint64_t key=((uint64_t)m.dst_id<<32) ^ ((uint64_t)m.src_id<<8) ^ (uint64_t)(m.slot&0xFF);
@@ -157,7 +176,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(m.slot>0) S.slot=m.slot;
                 if(m.call_type>=0) S.ctype=m.call_type;
                 if(m.enc) S.enc=true;
-                if(m.rec_id) S.rec_id=m.rec_id;
+                if(m.rec_id){ S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; }
                 sess_type_from(S, m);
             }
             for(auto& S : sv) if(S.down<=S.up) S.voice=false;  // 0초(단일 버스트) 통화는 실제 음성 없음 → voice 미인식
@@ -168,6 +187,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(it==tidx.end()){ Tg T{}; T.tg=S.tg; T.ctype=S.ctype; T.up=S.up; T.down=-1; gi=(int)tv.size(); tidx[S.tg]=gi; tv.push_back(T); }
                 else gi=it->second;
                 Tg& T=tv[gi]; T.calls++; T.voice = T.voice || S.voice; T.enc = T.enc || S.enc;
+                T.emg = T.emg || (S.svc>=0 && (S.svc&0x80));
                 if(S.up<T.up) T.up=S.up;
                 if(S.down>=T.down){ T.down=S.down; T.last_src=S.src; T.cc=S.cc; T.slot=S.slot; T.ctype=S.ctype; }
             }
@@ -210,7 +230,8 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::TableSetColumnIndex(5); if(T.cc>=0){ snprintf(b,sizeof(b),"%d",T.cc); modview::cell(b); }
             ImGui::TableSetColumnIndex(6); if(T.slot>0){ snprintf(b,sizeof(b),"%d",T.slot); modview::cell(b); }
             ImGui::TableSetColumnIndex(7);
-            if(T.enc)        modview::cell("ENC", ImVec4(0.95f,0.55f,0.30f,1.f));
+            if(T.emg)        modview::cell("EMG", ImVec4(1.00f,0.35f,0.35f,1.f));
+            else if(T.enc)   modview::cell("ENC", ImVec4(0.95f,0.55f,0.30f,1.f));
             else if(T.voice) modview::cell("YES", ImVec4(0.40f,0.90f,0.50f,1.f));
         }
         ImGui::EndTable();
@@ -259,11 +280,12 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::TableSetColumnIndex(3); if(S.src){ snprintf(b,sizeof(b),"%u",S.src); modview::cell(b); }
             ImGui::TableSetColumnIndex(4); if(S.slot>0){ snprintf(b,sizeof(b),"%d",S.slot); modview::cell(b); }
             ImGui::TableSetColumnIndex(5);
-            if(S.enc)        modview::cell("ENC", ImVec4(0.95f,0.55f,0.30f,1.f));
+            if(S.svc>=0 && (S.svc&0x80)) modview::cell("EMG", ImVec4(1.00f,0.35f,0.35f,1.f));
+            else if(S.enc)   modview::cell("ENC", ImVec4(0.95f,0.55f,0.30f,1.f));
             else if(S.voice) modview::cell("YES", ImVec4(0.40f,0.90f,0.50f,1.f));
             ImGui::TableSetColumnIndex(6); { char ty[24]; sess_type_str(S,ty,sizeof(ty)); if(ty[0]) ImGui::TextUnformatted(ty); }
             ImGui::TableSetColumnIndex(7);
-            if(S.rec_id){                                  // 녹음 있음 → 인라인 재생기
+            if(S.rec_id && !S.no_fetch){                   // 녹음 있음 → 인라인 재생기
                 std::string rp; int rst = dmr_rec_state(S.rec_id, rp);
                 bool playing = rst==2 && !rp.empty() && v.audio_player &&
                                v.audio_player->active() && v.audio_player->path()==rp;
@@ -333,6 +355,30 @@ void draw_content(FFTViewer& v, bool just_opened){
         modview::kv("Voice:", focus.voice?"YES":"-", focus.voice?ImVec4(0.40f,0.90f,0.50f,1.f):ImVec4(0.6f,0.6f,0.6f,1.f));
         modview::kv("Enc:", focus.enc?"YES":"-", focus.enc?ImVec4(0.95f,0.55f,0.30f,1.f):ImVec4(0.6f,0.6f,0.6f,1.f));
         if(focus.flco>=0) modview::kv("FLCO:", dmr_flco_name(focus.flco), V);
+        // 확장: 제조사 / 서비스옵션 / 암호 방식·키 / 데이터 / 통화 품질 / CSBK 원본 — 값 있는 것만
+        bool first=true;
+        auto kv2=[&](const char* k,const char* val,const ImVec4& c){ modview::kv(k,val,c,!first); first=false; };
+        ImGui::Separator();
+        if(focus.fid>=0){ const char* fn=dmr_fid_name(focus.fid); char b[24];
+            if(fn[0]) snprintf(b,sizeof(b),"%s",fn); else snprintf(b,sizeof(b),"0x%02X",focus.fid);
+            kv2("Vendor:", b, V); }
+        if(focus.svc>0){ char b[32]; dmr_svc_str(focus.svc,b,sizeof(b));
+            if(b[0]) kv2("Opts:", b, (focus.svc&0x80)?ImVec4(1.00f,0.35f,0.35f,1.f):V); }
+        if(focus.alg>=0){ const char* an=dmr_alg_name(focus.alg); char b[24];
+            if(an[0]) snprintf(b,sizeof(b),"%s",an); else snprintf(b,sizeof(b),"0x%02X",focus.alg);
+            kv2("Alg:", b, ImVec4(0.95f,0.55f,0.30f,1.f)); }
+        if(focus.key>=0){ char b[8]; snprintf(b,sizeof(b),"%d",focus.key); kv2("Key:", b, V); }
+        if(focus.dpf>=0){ const char* dn=dmr_dpf_name(focus.dpf); char b[24];
+            if(dn[0]) snprintf(b,sizeof(b),"%s",dn); else snprintf(b,sizeof(b),"%d",focus.dpf);
+            kv2("DPF:", b, V); }
+        if(focus.sap>=0){ const char* sn=dmr_sap_name(focus.sap); char b[24];
+            if(sn[0]) snprintf(b,sizeof(b),"%s",sn); else snprintf(b,sizeof(b),"%d",focus.sap);
+            kv2("SAP:", b, V); }
+        if(focus.blocks>=0){ char b[8]; snprintf(b,sizeof(b),"%d",focus.blocks); kv2("Blocks:", b, V); }
+        if(focus.vframes>0){ char b[16];
+            snprintf(b,sizeof(b),"%.1f",focus.ambe_err); kv2("AMBE err:", b, V);
+            snprintf(b,sizeof(b),"%.1f dB",focus.sig_db); kv2("Sig:", b, V); }
+        if(focus.has_raw){ char b[24]; for(int i=0;i<10;i++) snprintf(b+2*i,3,"%02X",focus.raw[i]); kv2("Raw:", b, V); }
         modview::detail_end();
     }
 }

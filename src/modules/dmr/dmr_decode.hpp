@@ -30,10 +30,11 @@ public:
         voicePend_.clear();
         curSrc_=curDst_=0; curSlot_=0; curCC_=curFlco_=curCall_=-1; lastVoiceEmit_=-1e18;
         curEnc_=pendingEnc_=false; pendingEncSmp_=-1e18;
+        curFid_=curSvc_=curAlg_=curKey_=pendingAlg_=pendingKey_=-1;
     }
     // 스컬치 닫힘 시: 예약된 음성 슈퍼프레임(B–F) 폐기 → 잔향 음성 차단.
     //   polLock_/omega_ 는 유지(동일 RF 경로 재키업 시 빠른 재획득).
-    void clear_voice(){ voicePend_.clear(); lastVoiceSmp_=-1e18; curDst_=0; curEnc_=pendingEnc_=false; }   // 콜 종료
+    void clear_voice(){ voicePend_.clear(); lastVoiceSmp_=-1e18; curDst_=0; curEnc_=pendingEnc_=false; curFid_=curSvc_=curAlg_=curKey_=-1; }   // 콜 종료
 
     void feed(float s){
         buf_.push_back(s);
@@ -83,6 +84,8 @@ private:
     uint32_t curSrc_=0, curDst_=0; int curSlot_=0, curCC_=-1, curFlco_=-1, curCall_=-1;
     double   lastVoiceEmit_=-1e18;
     bool     curEnc_=false, pendingEnc_=false; double pendingEncSmp_=-1e18;   // PI Hdr 암호화
+    int      curFid_=-1, curSvc_=-1, curAlg_=-1, curKey_=-1;   // 현재콜 FID/Service Options/암호 방식·키
+    int      pendingAlg_=-1, pendingKey_=-1;                    // 직전 PI Hdr (CRC 통과 시)
     std::vector<float> buf_;
     std::deque<float> symv_; std::deque<double> syms_;
     std::deque<double> pend_;
@@ -184,26 +187,51 @@ private:
 
         if(!voiceSync && gerr<=2){ dbgData++;         // ── DATA 버스트 (data-sync) ──
             m.color_code=(d8>>4)&0xF; m.data_type=d8&0xF;
-            if(m.data_type==0){ pendingEnc_=true; pendingEncSmp_=S0; }   // PI Header → 암호화 콜 표식
+            if(m.data_type==0){ pendingEnc_=true; pendingEncSmp_=S0; pendingAlg_=pendingKey_=-1; }   // PI Header → 암호화 콜 표식
             bool emit=false;
-            if(m.data_type==1||m.data_type==2||m.data_type==3){     // LC/Term/CSBK
+            if(m.data_type<=3||m.data_type==6){      // PI/LC/Term/CSBK/Data Header — 전부 BPTC(196,96)
                 uint8_t info[196]; bitsAt(0,49,pol,info); bitsAt(83,49,pol,info+98);
                 uint8_t p96[96]; dmr::bptc196_96(info,p96);
-                if(m.data_type==3){                  // CSBK
-                    m.csbko=(int)dmr::bits_to_uint(p96+2,6);
+                // 16비트 CRC 블록: 우리 crc16_ccitt 는 비반전 → comp^stored == ~mask
+                auto crc_ok16=[&](uint16_t mask){
                     uint16_t comp=dmr::crc16_ccitt(p96,80), stored=(uint16_t)dmr::bits_to_uint(p96+80,16);
-                    m.crc_ok=((comp^stored)==0x5A5A);
+                    return (uint16_t)(comp^stored)==(uint16_t)~mask; };
+                if(m.data_type==0){                  // PI Header: ALG(8) FID(8) KEY(8) MI(32) TGT(24)
+                    if(crc_ok16(dmr::CRCM_PI)){
+                        pendingAlg_=(int)dmr::bits_to_uint(p96,8); pendingKey_=(int)dmr::bits_to_uint(p96+16,8);
+                    }
+                } else if(m.data_type==3){           // CSBK: LB PF CSBKO(6) FID(8) DATA(64) CRC(16)
+                    m.csbko=(int)dmr::bits_to_uint(p96+2,6);
+                    m.crc_ok=crc_ok16(dmr::CRCM_CSBK);
                     m.dst_id=dmr::bits_to_uint(p96+16,24); m.src_id=dmr::bits_to_uint(p96+40,24);
+                    m.fid=(int)dmr::bits_to_uint(p96+8,8);
+                    for(int i=0;i<10;i++) m.raw[i]=(uint8_t)dmr::bits_to_uint(p96+8*i,8);
+                    m.has_raw=true;
                     emit=m.crc_ok;
-                } else {                             // Voice LC Hdr / Term LC
+                } else if(m.data_type==6){           // Data Header: G/I A HC POC' DPF(4) SAP(4) POC(4) DST(24) SRC(24) …
+                    m.crc_ok=crc_ok16(dmr::CRCM_DATAHDR);
+                    m.dpf=(int)dmr::bits_to_uint(p96+4,4);
+                    if(m.dpf==15) m.fid=(int)dmr::bits_to_uint(p96+8,8);   // Proprietary: SAP 자리부터 MFID
+                    else          m.sap=(int)dmr::bits_to_uint(p96+8,4);
+                    m.call_type=p96[0]?0:1;          // G/I: 1=group
+                    m.dst_id=dmr::bits_to_uint(p96+16,24); m.src_id=dmr::bits_to_uint(p96+40,24);
+                    if(m.dpf==2||m.dpf==3) m.blocks=(int)dmr::bits_to_uint(p96+65,7);   // BF (Blocks to Follow)
+                    emit=m.crc_ok;
+                } else {                             // Voice LC Hdr / Term LC: PF R FLCO(6) FID(8) SVC(8) DST(24) SRC(24)
                     m.flco=(int)dmr::bits_to_uint(p96+2,6); m.call_type=dmr_flco_calltype(m.flco);
                     m.dst_id=dmr::bits_to_uint(p96+24,24); m.src_id=dmr::bits_to_uint(p96+48,24);
+                    uint8_t lc12[12]; for(int i=0;i<12;i++) lc12[i]=(uint8_t)dmr::bits_to_uint(p96+8*i,8);
+                    if(dmr::rs12_9_ok(lc12, m.data_type==1?0x96:0x99)){   // FID/SVC 는 RS 통과분만 (기존 필드 판정은 그대로)
+                        m.fid=lc12[1]; m.svc=lc12[2]; }
                     m.crc_ok=false; m.is_voice=true; emit=(m.flco==0x00||m.flco==0x03);
                     if(emit){                        // 현재콜 컨텍스트 기억(음성버스트 활동레코드용)
                         bool enc = pendingEnc_ && (S0 - pendingEncSmp_ < 8.0*VBURST*ol);  // 직전 PI Hdr
                         curEnc_=enc; pendingEnc_=false; m.enc=enc;
+                        curAlg_=enc?pendingAlg_:-1; curKey_=enc?pendingKey_:-1;
+                        m.alg=curAlg_; m.key=curKey_;
                         curSrc_=m.src_id; curDst_=m.dst_id; curSlot_=m.slot;
                         curCC_=m.color_code; curFlco_=m.flco; curCall_=m.call_type; lastVoiceEmit_=S0;
+                        if(m.fid>=0){ curFid_=m.fid; curSvc_=m.svc; }
                     }
                 }
             }
@@ -226,6 +254,7 @@ private:
                 vm.slot=m.slot>0?m.slot:curSlot_; vm.color_code=curCC_;
                 vm.src_id=curSrc_; vm.dst_id=curDst_; vm.flco=curFlco_; vm.call_type=curCall_;
                 vm.is_voice=true; vm.crc_ok=false; vm.enc=curEnc_;
+                vm.fid=curFid_; vm.svc=curSvc_; vm.alg=curAlg_; vm.key=curKey_;
                 on_record(vm); lastVoiceEmit_=S0;
             }
             // 슈퍼프레임 B–F 예약 (A 의 레벨/극성 물려줌; B–F 는 EMB 라 sync 없음)

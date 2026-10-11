@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <dirent.h>
+#include <cctype>
 #include <map>
 #include <algorithm>
 #include <vector>
@@ -124,10 +125,21 @@ void store_append(const DmrRecord& m){
     if(!f) return;
     fprintf(f,
         "{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"crc\":%d,\"sl\":%d,\"cc\":%d,"
-        "\"dt\":%d,\"flco\":%d,\"csbko\":%d,\"src\":%u,\"dst\":%u,\"ct\":%d,\"v\":%d,\"e\":%d,\"rid\":%llu}\n",
+        "\"dt\":%d,\"flco\":%d,\"csbko\":%d,\"src\":%u,\"dst\":%u,\"ct\":%d,\"v\":%d,\"e\":%d,\"rid\":%llu",
         (long long)m.t_ms, m.ch, m.freq, m.crc_ok?1:0, m.slot, m.color_code,
         m.data_type, m.flco, m.csbko, m.src_id, m.dst_id, m.call_type, m.is_voice?1:0, m.enc?1:0,
         (unsigned long long)m.rec_id);
+    // 확장 필드: 값 있을 때만 (구 파일·구 파서와 호환)
+    if(m.fid>=0)    fprintf(f,",\"fid\":%d",m.fid);
+    if(m.svc>=0)    fprintf(f,",\"so\":%d",m.svc);
+    if(m.alg>=0)    fprintf(f,",\"alg\":%d",m.alg);
+    if(m.key>=0)    fprintf(f,",\"key\":%d",m.key);
+    if(m.dpf>=0)    fprintf(f,",\"dpf\":%d",m.dpf);
+    if(m.sap>=0)    fprintf(f,",\"sap\":%d",m.sap);
+    if(m.blocks>=0) fprintf(f,",\"bf\":%d",m.blocks);
+    if(m.has_raw){  fprintf(f,",\"raw\":\""); for(int i=0;i<10;i++) fprintf(f,"%02X",m.raw[i]); fprintf(f,"\""); }
+    if(m.vframes>0) fprintf(f,",\"vf\":%d,\"q\":%.2f,\"sig\":%.1f",m.vframes,m.ambe_err,m.sig_db);
+    fprintf(f,"}\n");
     fclose(f);
 }
 bool store_read_today(std::string& out){
@@ -162,6 +174,20 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<DmrRecord>& out){
         if(jget_ll(l,"\"v\":",t)) m.is_voice=t!=0;
         if(jget_ll(l,"\"e\":",t)) m.enc=t!=0;
         if(jget_ll(l,"\"rid\":",t)) m.rec_id=(uint64_t)t;
+        if(jget_ll(l,"\"fid\":",t)) m.fid=(int)t;
+        if(jget_ll(l,"\"so\":",t))  m.svc=(int)t;
+        if(jget_ll(l,"\"alg\":",t)) m.alg=(int)t;
+        if(jget_ll(l,"\"key\":",t)) m.key=(int)t;
+        if(jget_ll(l,"\"dpf\":",t)) m.dpf=(int)t;
+        if(jget_ll(l,"\"sap\":",t)) m.sap=(int)t;
+        if(jget_ll(l,"\"bf\":",t))  m.blocks=(int)t;
+        if(const char* p=strstr(l,"\"raw\":\"")){ p+=7;
+            int i=0; for(; i<10 && isxdigit((unsigned char)p[2*i]) && isxdigit((unsigned char)p[2*i+1]); i++){
+                char hx[3]={p[2*i],p[2*i+1],0}; m.raw[i]=(uint8_t)strtoul(hx,nullptr,16); }
+            m.has_raw = i==10; }
+        if(jget_ll(l,"\"vf\":",t))  m.vframes=(int)t;
+        { const char* p=strstr(l,"\"q\":");   if(p) m.ambe_err=(float)atof(p+4); }
+        { const char* p=strstr(l,"\"sig\":"); if(p) m.sig_db=(float)atof(p+6); }
         out.push_back(m);
     }
 }
@@ -180,21 +206,21 @@ void host_emit(FFTViewer& v, DmrRecord m){
     uint64_t key = ((uint64_t)(uint32_t)m.src_id) ^ ((uint64_t)(uint32_t)m.dst_id<<20)
                  ^ ((uint64_t)(m.csbko&0x3F)<<40) ^ ((uint64_t)(m.flco&0x3F)<<46)
                  ^ ((uint64_t)(m.color_code&0xF)<<52) ^ ((uint64_t)(m.data_type&0xF)<<56);
-    if(m.ch>=0 && m.ch<MAX_CHANNELS){
+    if(m.ch>=0 && m.ch<MAX_CHANNELS && m.vframes==0){   // 통화 종료 요약은 통화당 1건 → dedup 제외
         LastKey& lk=g_last[m.ch];
         if(lk.key==key && (m.t_ms-lk.t)<DEDUP_REFRESH_MS) return;
         lk.key=key; lk.t=m.t_ms;
     }
     store_append(m);
-    DmrWireMsg w; dmr_msg_to_wire(m, w);
+    DmrWireMsg2 w; dmr_msg_to_wire(m, w);
     bewe_mod_emit(v, "dmr", &w, sizeof(w));
 }
 
 // ── framework 데이터 수신 (라이브 + 히스토리 공용) ──────────────────────────
 static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t n){
     (void)v;
-    if(n < sizeof(DmrWireMsg)) return;
-    DmrRecord m; dmr_wire_to_msg(*reinterpret_cast<const DmrWireMsg*>(d), m);
+    if(n < sizeof(DmrWireMsg)) return;   // 구 HOST(확장부 없음)도 수용
+    DmrRecord m; dmr_wire_to_msg(d, n, m);
     bewe_mod_stat_bump("dmr", station, m.ch, m.t_ms);   // DEMOD 패널 Rate 갱신 (ais/acars/wifi 동일)
     station_disp(station, m.station, sizeof(m.station));
     strncpy(m.station_id, station, sizeof(m.station_id)-1);   // raw id (WAV 페치 라우팅)
@@ -217,7 +243,7 @@ static void on_hist_file(const char* station, const char* data, size_t n){
     store_parse_jsonl(data, n, parsed);
     for(auto& m : parsed){
         strncpy(m.station, station, sizeof(m.station)-1); m.station[sizeof(m.station)-1]=0;
-        m.rec_id = 0;   // 과거 아카이브: station_id 없어 WAV 페치 불가 → Play 숨김(무한 loading 방지)
+        m.no_fetch = true;   // 과거 아카이브: station_id 없어 WAV 페치 불가 → Play 숨김(무한 loading 방지). rec_id 는 품질 요약 연결용으로 유지
     }
     std::lock_guard<std::mutex> lk(mtx);
     log.insert(log.end(), parsed.begin(), parsed.end());
