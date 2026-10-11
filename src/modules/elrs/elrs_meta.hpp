@@ -22,6 +22,10 @@ struct ElrsRecord {
     uint8_t  has_pos=0;  double lat=0, lon=0;  float alt=0;
     uint8_t  has_att=0;  float roll=0, pitch=0, yaw=0;
     uint8_t  has_bat=0;  float volt=0, cur=0;
+    // ── 조종신호(RC, 상행 typ=0). 수신 전용 표시: 채널값·arm 상태 ──
+    uint8_t  has_rc=0;   uint16_t rc_cnt=0;    // RC 버스트 수(이 창)
+    uint16_t rc[4]={};   // AETR 아날로그 4채널 raw (0..2047 추정, hybrid8 언팩; 표시용)
+    uint8_t  rc_arm=0;   // AUX1(arm) 추정
     // ── 메타 ──
     char     station[16] = {};   // 복조 기지 표시명
 };
@@ -48,6 +52,7 @@ struct __attribute__((packed)) ElrsWireMsg {
     uint8_t  has_pos; double lat, lon; float alt;
     uint8_t  has_att; float roll, pitch, yaw;
     uint8_t  has_bat; float volt, cur;
+    uint8_t  has_rc; uint16_t rc_cnt; uint16_t rc[4]; uint8_t rc_arm;
 };
 
 inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
@@ -59,6 +64,7 @@ inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
     w.has_pos=m.has_pos; w.lat=m.lat; w.lon=m.lon; w.alt=m.alt;
     w.has_att=m.has_att; w.roll=m.roll; w.pitch=m.pitch; w.yaw=m.yaw;
     w.has_bat=m.has_bat; w.volt=m.volt; w.cur=m.cur;
+    w.has_rc=m.has_rc; w.rc_cnt=m.rc_cnt; for(int i=0;i<4;i++) w.rc[i]=m.rc[i]; w.rc_arm=m.rc_arm;
 }
 inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m = ElrsRecord{};
@@ -69,4 +75,5 @@ inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m.has_pos=w.has_pos; m.lat=w.lat; m.lon=w.lon; m.alt=w.alt;
     m.has_att=w.has_att; m.roll=w.roll; m.pitch=w.pitch; m.yaw=w.yaw;
     m.has_bat=w.has_bat; m.volt=w.volt; m.cur=w.cur;
+    m.has_rc=w.has_rc; m.rc_cnt=w.rc_cnt; for(int i=0;i<4;i++) m.rc[i]=w.rc[i]; m.rc_arm=w.rc_arm;
 }

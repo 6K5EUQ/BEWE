@@ -114,9 +114,10 @@ void draw_content(FFTViewer& v, bool just_opened){
             if(L.crc_n){ snprintf(b,sizeof(b),"%d/%d",L.crc_ok,L.crc_n); modview::cell(b); } else modview::cell("-");
             ImGui::TableSetColumnIndex(6); modview::cell(L.station[0]?L.station:"LOCAL");
             ImGui::TableSetColumnIndex(7);
-            const ElrsRecord& m=L.latest; char tl[96]; tl[0]=0; size_t o=0;
+            const ElrsRecord& m=L.latest; char tl[120]; tl[0]=0; size_t o=0;
             if(m.has_pos) o+=snprintf(tl+o,sizeof(tl)-o,"%.5f,%.5f %.0fm ",m.lat,m.lon,m.alt);
             if(m.has_bat && o<sizeof(tl)) o+=snprintf(tl+o,sizeof(tl)-o,"%.1fV ",m.volt);
+            if(m.has_rc && o<sizeof(tl)) o+=snprintf(tl+o,sizeof(tl)-o,"RC%s ",m.rc_arm?"[ARM]":"");
             if(tl[0]) ImGui::TextUnformatted(tl);
         }
         ImGui::EndTable();
@@ -142,6 +143,10 @@ void draw_content(FFTViewer& v, bool just_opened){
                 snprintf(s,sizeof(s),"%.1f m",m.alt); row("Alt",s,V); }
             if(m.has_att){ snprintf(s,sizeof(s),"roll %.1f  pitch %.1f  yaw %.1f deg",m.roll*57.3f,m.pitch*57.3f,m.yaw*57.3f); row("Attitude",s,V); }
             if(m.has_bat){ snprintf(s,sizeof(s),"%.2f V  %.2f A",m.volt,m.cur); row("Battery",s,V); }
+            if(m.has_rc){ ImGui::Separator();
+                snprintf(s,sizeof(s),"A %d  E %d  T %d  R %d  (%s)",m.rc[0],m.rc[1],m.rc[2],m.rc[3],m.rc_arm?"ARM":"disarm");
+                row("RC(approx)", s, m.rc_arm?ImVec4(1.f,0.6f,0.4f,1.f):V);
+                snprintf(s,sizeof(s),"%d pkt/s", m.rc_cnt); row("Control link", s, V); }
         }
     }
 }

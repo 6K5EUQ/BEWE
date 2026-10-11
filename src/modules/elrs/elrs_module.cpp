@@ -109,6 +109,8 @@ void store_append(const ElrsRecord& m){
     if(m.has_pos) fprintf(f,",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f",m.lat,m.lon,m.alt);
     if(m.has_att) fprintf(f,",\"ro\":%.3f,\"pi\":%.3f,\"ya\":%.3f",m.roll,m.pitch,m.yaw);
     if(m.has_bat) fprintf(f,",\"vo\":%.2f,\"cu\":%.2f",m.volt,m.cur);
+    if(m.has_rc)  fprintf(f,",\"rcn\":%d,\"rc0\":%d,\"rc1\":%d,\"rc2\":%d,\"rc3\":%d,\"arm\":%d",
+                          m.rc_cnt,m.rc[0],m.rc[1],m.rc[2],m.rc[3],m.rc_arm);
     fprintf(f,"}\n");
     fclose(f);
 }
@@ -139,6 +141,9 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<ElrsRecord>& out)
         if(strstr(l,"\"lat\":")){ m.has_pos=1; m.lat=jf(l,"\"lat\":"); m.lon=jf(l,"\"lon\":"); m.alt=(float)jf(l,"\"alt\":"); }
         if(strstr(l,"\"ro\":")){ m.has_att=1; m.roll=(float)jf(l,"\"ro\":"); m.pitch=(float)jf(l,"\"pi\":"); m.yaw=(float)jf(l,"\"ya\":"); }
         if(strstr(l,"\"vo\":")){ m.has_bat=1; m.volt=(float)jf(l,"\"vo\":"); m.cur=(float)jf(l,"\"cu\":"); }
+        if(strstr(l,"\"rcn\":")){ m.has_rc=1; m.rc_cnt=(uint16_t)jll(l,"\"rcn\":");
+            m.rc[0]=(uint16_t)jll(l,"\"rc0\":"); m.rc[1]=(uint16_t)jll(l,"\"rc1\":");
+            m.rc[2]=(uint16_t)jll(l,"\"rc2\":"); m.rc[3]=(uint16_t)jll(l,"\"rc3\":"); m.rc_arm=(uint8_t)jll(l,"\"arm\":"); }
         out.push_back(m);
     }
 }
