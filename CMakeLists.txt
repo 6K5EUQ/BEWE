@@ -43,29 +43,6 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/src/modules/dmr)
     file(GLOB MBELIB_SRCS ${CMAKE_SOURCE_DIR}/libs/mbelib/*.c)
 endif()
 
-# ── dsd-fme (DMR 복조·음성 디코더, 벤더링) — DMR 모듈 있을 때만 ────────────────
-# libs/dsdfme: 업스트림 소스 + BEWE 입출력 훅. 외부 라이브러리(sndfile/pulse/ncurses)는
-# stub/ 로 대체 → 추가 -dev 패키지 불요. mbelib 는 위 MBELIB_SRCS 를 공유.
-set(DSDFME_LIB "")
-if(CLI AND EXISTS ${CMAKE_SOURCE_DIR}/src/modules/dmr)   # 디코드는 HOST 만
-    file(GLOB DSDFME_SRCS ${CMAKE_SOURCE_DIR}/libs/dsdfme/src/*.c ${CMAKE_SOURCE_DIR}/libs/dsdfme/src/*.cpp)
-    add_library(dsdfme STATIC ${DSDFME_SRCS})
-    target_include_directories(dsdfme PRIVATE
-        ${CMAKE_SOURCE_DIR}/libs/dsdfme/stub
-        ${CMAKE_SOURCE_DIR}/libs/dsdfme/include
-        ${CMAKE_SOURCE_DIR}/libs/dsdfme/src
-        ${CMAKE_SOURCE_DIR}/libs/dsdfme/bewe
-        ${CMAKE_SOURCE_DIR}/libs/mbelib)
-    target_compile_options(dsdfme PRIVATE -O2 -w
-        "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${CMAKE_SOURCE_DIR}/libs/dsdfme/bewe/bewe_dsd_quiet.h>")
-    target_compile_definitions(dsdfme PRIVATE
-        "$<$<COMPILE_LANGUAGE:C>:BEWE_TLS=_Thread_local>"
-        "$<$<COMPILE_LANGUAGE:CXX>:BEWE_TLS=thread_local>")
-    set_source_files_properties(${CMAKE_SOURCE_DIR}/libs/dsdfme/src/dsd_main.c
-        PROPERTIES COMPILE_DEFINITIONS main=dsd_fme_main)
-    set(DSDFME_LIB dsdfme)
-endif()
-
 find_package(PkgConfig REQUIRED)
 find_package(ZLIB REQUIRED)              # 모듈 히스토리 스트림 압축
 pkg_check_modules(FFTW    REQUIRED fftw3f)
@@ -143,7 +120,6 @@ if(CLI)
     target_include_directories(BEWE PRIVATE
         src
         ${CMAKE_SOURCE_DIR}/libs/mbelib
-        ${CMAKE_SOURCE_DIR}/libs/dsdfme/bewe
         ${BLADERF_INCLUDE_DIRS}
         ${FFTW_INCLUDE_DIRS}
         ${ALSA_INCLUDE_DIRS}
@@ -158,7 +134,6 @@ if(CLI)
     )
 
     target_link_libraries(BEWE PRIVATE
-        ${DSDFME_LIB}
         ${BLADERF_LIBRARIES}
         ${FFTW_LIBRARIES}
         ${ALSA_LIBRARIES}

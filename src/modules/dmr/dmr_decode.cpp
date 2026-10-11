@@ -1,11 +1,11 @@
 // ── DMR HOST 워커: IQ ring 독립 read-ptr 탭 → 채널 DDC → FM 판별기 →
 //    · 메타: RRC 정합필터 → DmrDecoder(sync/Slot Type Golay/BPTC/CSBK·LC) → host_emit()
-//    · 음성: 판별기 원시출력 → dsd-fme 디코더 스레드(dmr_dsd) → PCM → 채널 오디오·녹음
+//    · 음성: 판별기 원시출력 → DmrVoice(자체 SYNC 추적·AMBE 소프트 FEC, dmr_voice.hpp) → PCM → 채널 오디오·녹음
 #include "fft_viewer.hpp"
 #include "module_api.hpp"
 #include "dmr_module.hpp"
 #include "dmr_decode.hpp"
-#include "dmr_dsd.hpp"
+#include "dmr_voice.hpp"
 #include "bewe_paths.hpp"
 #include <cmath>
 #include <algorithm>
@@ -53,22 +53,23 @@ void worker(FFTViewer& v, int ch_idx){
     // ── 통화별 음성 녹음 (8kHz mono int16 WAV; rec_id = 파일명 키 = 음성레코드에 부착) ──
     FILE*    rec_fp=nullptr; uint64_t rec_frames=0, cur_rec_id=0;
     uint32_t pend_src=0, pend_dst=0; int pend_slot=0;
+    bool meta_enc=false;   // 메타 디코더의 현재 통화 암호 판정 (음성 헤더 못 본 늦은 진입용)
     dec.on_record = [&](const DmrRecord& r){
         frames++; DmrRecord m=r; m.ch=ch_idx;
         if(m.is_voice){                                   // 콜 컨텍스트 캡처 + 녹음키 부착
             if(m.src_id) pend_src=m.src_id;
             if(m.dst_id) pend_dst=m.dst_id;
             if(m.slot>0) pend_slot=m.slot;
+            meta_enc = m.enc || (m.svc>=0 && (m.svc&0x40));
             m.rec_id = cur_rec_id;                        // rec_open 전이면 0
         }
         host_emit(v, m);
     };
 
-    // ── 음성: dsd-fme(디코더 스레드) → 8 kHz PCM → 8k→out_sr 리샘플 → 채널 오디오 ring ──
+    // ── 음성: DmrVoice(워커 스레드 안에서 동기 처리) → 8 kHz PCM → 8k→out_sr 리샘플 → 채널 오디오 ring ──
     // 음성 프레임 올 때만 push → 음성 없으면 무음(스컬치). FM 오디오는 ext_audio 로 억제.
-    DsdProc dsd; dsd.configure((double)out_sr);
-    if(!dsd.start()) bewe_log_push(0,"DMR[%d] voice decoder unavailable\n", ch_idx);
-    // 음성 AGC: dsd 합성 PCM 레벨이 송신기·수신세기마다 크게 다름(실측 피크 1.5k~30k).
+    dmr::DmrVoice vdec; vdec.configure((double)out_sr);
+    // 음성 AGC: 합성 PCM 레벨이 송신기·수신세기마다 크게 다름(실측 피크 1.5k~30k).
     // 프레임 RMS 엔벨로프(attack 0.3, ~2.8 s 반감 decay) 를 0.3 으로 맞추고 tanh 로 스파이크 제한. 최대 ×30.
     float agc_env = 0.f;
     const int up = std::max(1, (int)llround((double)out_sr/8000.0));   // 8k→out_sr 정수배
@@ -86,7 +87,7 @@ void worker(FFTViewer& v, int ch_idx){
         }
 #endif
     };
-    // 통화 품질 누적 (dsd 음성 프레임 단위) → 통화 종료 시 요약 레코드 1건
+    // 통화 품질 누적 (음성 프레임 단위) → 통화 종료 시 요약 레코드 1건
     uint32_t q_src=0, q_dst=0; int q_frames=0; double q_err=0, q_sig=0;
     // 녹음 종료(헤더 frames 갱신 후 닫기) / 시작(통화별 새 WAV)
     auto rec_close = [&](){
@@ -113,18 +114,19 @@ void worker(FFTViewer& v, int ch_idx){
         if(rec_fp) ch.audio_rec_write_wav_hdr(rec_fp,8000,0);   // 자리표시 헤더
         q_src=pend_src; q_dst=pend_dst;
     };
-    // DmrDecoder 의 음성버스트 처리는 콜 활동 레코드(Dur/빈도)용으로만 유지 — 음성은 dsd.
+    // DmrDecoder 의 음성버스트 처리는 콜 활동 레코드(Dur/빈도)용으로만 유지 — 음성은 DmrVoice.
     dec.on_voice = [](const uint8_t*, int, bool){};
-    // 통화 경계 = dsd 음성 프레임 공백(>500 ms). 두 슬롯 동시 통화면 먼저 시작한 슬롯만 재생.
+    // 통화 경계 = 음성 프레임 공백(>500 ms). 두 슬롯 동시 통화면 먼저 시작한 슬롯만 재생.
     int act_slot = -1; int64_t last_voice_ms[2] = {0, 0};
-    auto on_dsd = [&](const DsdVoiceRec& r){
+    vdec.on_frame = [&](const dmr::DmrVoice::Frame& r){
         int64_t t = now_ms(); int sl = r.slot & 1;
         bool active = act_slot >= 0 && t - last_voice_ms[act_slot] <= 500;
         last_voice_ms[sl] = t;
         if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; }   // 새 통화 → 새 WAV
         else if(sl != act_slot) return;
         q_frames++; q_err += r.errs2; q_sig += ch.sq_sig.load(std::memory_order_relaxed);
-        if(r.muted) return;                                           // 암호화 → 무음
+        bool muted = r.enc==1 || (r.enc<0 && meta_enc);               // 헤더 못 본 통화(늦은 진입)는 메타 판정
+        if(muted) return;                                             // 암호화 → 무음
         float e2 = 0.f;
         for(int i=0;i<160;i++){ float a = r.pcm[i] * (1.f/32768.f); e2 += a*a; }
         float rms = sqrtf(e2/160.f);
@@ -163,7 +165,7 @@ void worker(FFTViewer& v, int ch_idx){
         if(hold){
             my_rp.store(v.ring_wp.load(std::memory_order_acquire), std::memory_order_release);
             if(gate_prev){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_prev=false; }
-            dec.reset();
+            dec.reset(); vdec.reset(); meta_enc=false;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
@@ -189,7 +191,6 @@ void worker(FFTViewer& v, int ch_idx){
             size_t keep = ring_keep_after_lag(msr, v.hw.burst_samples);
             my_rp.store((wp0-keep)&IQ_RING_MASK, std::memory_order_release);
             idle_skip=true;
-            dsd.pump(on_dsd);                                         // 꼬리 프레임 수거
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
@@ -198,6 +199,7 @@ void worker(FFTViewer& v, int ch_idx){
             for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
             dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
             std::fill(rhist,rhist+61,0.f); rpos=0;
+            vdec.reset();          // 입력 공백 → 타임슬롯 추적 무효 (재포착)
             idle_skip=false;
         }
 
@@ -210,7 +212,7 @@ void worker(FFTViewer& v, int ch_idx){
             for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
             dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
             std::fill(rhist,rhist+61,0.f); rpos=0;
-            dec.reset();
+            dec.reset(); vdec.reset();
             lag=(wp-rp)&IQ_RING_MASK;
         }
         if(lag==0){ std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
@@ -227,10 +229,10 @@ void worker(FFTViewer& v, int ch_idx){
             float oi=(float)(dec_i/dec_cnt), oq=(float)(dec_q/dec_cnt);
             dec_i=dec_q=0; dec_cnt=0;
 
-            // FM 판별 (순시주파수) → 음성: dsd(원시) / 메타: RRC 정합필터(β=0.7, 61탭 FIR) → 디코더
+            // FM 판별 (순시주파수) → 음성: DmrVoice(자체 정합필터) / 메타: RRC 정합필터(β=0.7, 61탭 FIR) → 디코더
             float dft = atan2f(oq*prev_i - oi*prev_q, oi*prev_i + oq*prev_q + 1e-20f);
             prev_i=oi; prev_q=oq;
-            dsd.push(dft);
+            vdec.feed(dft);
             rhist[rpos]=dft;
             float acc=0; int j=rpos;
             for(int k=0;k<61;k++){ acc+=RRC[k]*rhist[j]; j=(j==0)?60:j-1; }
@@ -238,7 +240,6 @@ void worker(FFTViewer& v, int ch_idx){
             dec.feed(acc/RRC_G);            // 스컬치 열림 구간만 복조 (gate 닫힘은 위에서 continue)
         }
         my_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release);
-        dsd.pump(on_dsd);
 
         int64_t t=now_ms();
         if(t-last_diag>=10000){
