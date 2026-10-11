@@ -127,6 +127,35 @@ void sess_from(Sess& s, const DmrRecord& m){
 void tg_text(const char* fmt_prefix, uint32_t tg, int ctype){
     ImGui::TextColored(ctype==1?C_PRIV:C_TG, "%s%s%u", fmt_prefix, ctype==1?"->":"", tg);
 }
+// 선택 통화 세부 패널 (draw_content 바닥 — 입력이 F+레이아웃뿐이라 분리)
+void draw_call_detail(const Sess& F, float x0, float W, float detail_h){
+    modview::detail_begin("dmr", x0, W, detail_h);
+    char b[48];
+    snprintf(b,sizeof(b),"%u",F.src); modview::kv("Src:", b, src_col(F.src), false);
+    snprintf(b,sizeof(b),"%s%u",F.ctype==1?"->":"",F.tg); modview::kv("TG:", b, F.ctype==1?C_PRIV:C_TG);
+    { char u[12],dn[12]; hms(F.up,u); hms(F.down,dn); snprintf(b,sizeof(b),"%s - %s",u,dn); modview::kv("Time:", b, C_TEXT); }
+    snprintf(b,sizeof(b),"%.1fs",(F.down-F.up)/1000.0); modview::kv("Dur:", b, C_TEXT);
+    { const char* ct=dmr_calltype_name(F.ctype); if(ct[0]) modview::kv("Call:", ct, C_TEXT); }
+    if(F.fid>=0){ const char* fn=dmr_fid_name(F.fid); if(fn[0]) snprintf(b,sizeof(b),"%s",fn); else snprintf(b,sizeof(b),"0x%02X",F.fid);
+        modview::kv("Vendor:", b, C_TEXT); }
+    if(F.enc){
+        const char* an = F.alg>=0 ? dmr_alg_name(F.alg) : "";
+        if(an[0]) snprintf(b,sizeof(b),"%s",an); else if(F.alg>=0) snprintf(b,sizeof(b),"0x%02X",F.alg); else snprintf(b,sizeof(b),"yes");
+        if(F.key>=0){ size_t l=strlen(b); snprintf(b+l,sizeof(b)-l,"  key %d",F.key); }
+        modview::kv("Enc:", b, C_ENC, false);
+    } else modview::kv("Enc:", "clear", C_TEXT, false);
+    { char o[32]; dmr_svc_str(F.svc,o,sizeof(o)); if(o[0]) modview::kv("Opts:", o, F.emg()?C_EMG:C_TEXT); }
+    if(F.q>=0.f) modview::kv("Quality:", q_word(F.q), q_col(F.q));
+    if(F.slot>0){ snprintf(b,sizeof(b),"TS%d",F.slot); modview::kv("Slot:", b, C_TEXT); }
+    if(F.cc>=0){ snprintf(b,sizeof(b),"%d",F.cc); modview::kv("CC:", b, C_TEXT); }
+    if(F.data()){
+        const char* sn = F.sap>=0 ? dmr_sap_name(F.sap) : dmr_dpf_name(F.dpf);
+        if(sn[0]) snprintf(b,sizeof(b),"%s",sn); else snprintf(b,sizeof(b),"%d",F.sap>=0?F.sap:F.dpf);
+        if(F.blocks>=0){ size_t l=strlen(b); snprintf(b+l,sizeof(b)-l,"  %d blocks",F.blocks); }
+        modview::kv("Data:", b, C_DATA);
+    }
+    modview::detail_end();
+}
 } // anonymous
 
 void draw_content(FFTViewer& v, bool just_opened){
@@ -163,15 +192,23 @@ void draw_content(FFTViewer& v, bool just_opened){
     static int64_t last_rec_t=0;
     bool hist = remote && bewe_mod_hist_mode("dmr", nullptr);
     {
-        std::lock_guard<std::mutex> lk(mtx);
         static size_t c_n=(size_t)-1; static int64_t c_last=-1; static char c_filter[64]={'\xff'};
-        static int c_sc=-99; static bool c_asc=false, c_all=false;
-        size_t n_now=log.size(); int64_t last_t=n_now?log.back().t_ms:0;
-        if(n_now!=c_n||last_t!=c_last||strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=gsort_col||c_asc!=gsort_asc||c_all!=show_all){
+        static int c_sc=-99; static bool c_asc=false, c_all=false; static double c_ms=0;
+        double vnow=ImGui::GetTime()*1000.0;
+        static std::vector<DmrRecord> snap; bool do_agg=false; int64_t last_t=0;
+        // 데이터락은 log 스냅샷 복사까지만 + 250ms 스로틀 (매 프레임 전로그 재집계 방지)
+        { std::lock_guard<std::mutex> lk(mtx);
+          size_t n_now=log.size(); last_t=n_now?log.back().t_ms:0;
+          bool sigchg=n_now!=c_n||last_t!=c_last||strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=gsort_col||c_asc!=gsort_asc||c_all!=show_all;
+          if(sigchg && vnow-c_ms>=250){ snap.assign(log.begin(),log.end()); do_agg=true;
+              c_n=n_now; c_last=last_t; strncpy(c_filter,filter,sizeof(c_filter)-1); c_filter[63]=0;
+              c_sc=gsort_col; c_asc=gsort_asc; c_all=show_all; c_ms=vnow; } }
+        if(do_agg){
+            size_t N=snap.size();
             std::vector<Sess> sv; sv.reserve(256);
             std::unordered_map<uint64_t,int> open; open.reserve(512);
-            for(size_t i=0;i<n_now;i++){
-                const DmrRecord& m=log[i];
+            for(size_t i=0;i<N;i++){
+                const DmrRecord& m=snap[i];
                 if(m.vframes>0){                          // 통화 종료 요약 → 같은 녹음 세션에 품질 부착
                     if(!m.rec_id) continue;
                     for(int k=(int)sv.size()-1; k>=0 && k>=(int)sv.size()-64; k--)
@@ -226,8 +263,6 @@ void draw_content(FFTViewer& v, bool just_opened){
             focus_idx=-1;
             if(!focus_key.empty()) for(int i=(int)sess.size()-1;i>=0;i--) if(sess_key(sess[i])==focus_key){ focus_idx=i; break; }
             last_rec_t=last_t;
-            c_n=n_now; c_last=last_t; strncpy(c_filter,filter,sizeof(c_filter)-1); c_filter[63]=0;
-            c_sc=gsort_col; c_asc=gsort_asc; c_all=show_all;
         }
     }
     // 기준 시각: 라이브 = 현재 시각, 과거조회 = 그 날 마지막 레코드
@@ -517,33 +552,7 @@ void draw_content(FFTViewer& v, bool just_opened){
 
     // ── 세부: 선택 통화 ──
     if(focus_idx>=0 && focus_idx<(int)sess.size()){
-        const Sess& F=sess[focus_idx];
-        modview::detail_begin("dmr", x0, W, detail_h);
-        char b[48];
-        snprintf(b,sizeof(b),"%u",F.src); modview::kv("Src:", b, src_col(F.src), false);
-        snprintf(b,sizeof(b),"%s%u",F.ctype==1?"->":"",F.tg); modview::kv("TG:", b, F.ctype==1?C_PRIV:C_TG);
-        { char u[12],dn[12]; hms(F.up,u); hms(F.down,dn); snprintf(b,sizeof(b),"%s - %s",u,dn); modview::kv("Time:", b, C_TEXT); }
-        snprintf(b,sizeof(b),"%.1fs",(F.down-F.up)/1000.0); modview::kv("Dur:", b, C_TEXT);
-        { const char* ct=dmr_calltype_name(F.ctype); if(ct[0]) modview::kv("Call:", ct, C_TEXT); }
-        if(F.fid>=0){ const char* fn=dmr_fid_name(F.fid); if(fn[0]) snprintf(b,sizeof(b),"%s",fn); else snprintf(b,sizeof(b),"0x%02X",F.fid);
-            modview::kv("Vendor:", b, C_TEXT); }
-        if(F.enc){
-            const char* an = F.alg>=0 ? dmr_alg_name(F.alg) : "";
-            if(an[0]) snprintf(b,sizeof(b),"%s",an); else if(F.alg>=0) snprintf(b,sizeof(b),"0x%02X",F.alg); else snprintf(b,sizeof(b),"yes");
-            if(F.key>=0){ size_t l=strlen(b); snprintf(b+l,sizeof(b)-l,"  key %d",F.key); }
-            modview::kv("Enc:", b, C_ENC, false);
-        } else modview::kv("Enc:", "clear", C_TEXT, false);
-        { char o[32]; dmr_svc_str(F.svc,o,sizeof(o)); if(o[0]) modview::kv("Opts:", o, F.emg()?C_EMG:C_TEXT); }
-        if(F.q>=0.f) modview::kv("Quality:", q_word(F.q), q_col(F.q));
-        if(F.slot>0){ snprintf(b,sizeof(b),"TS%d",F.slot); modview::kv("Slot:", b, C_TEXT); }
-        if(F.cc>=0){ snprintf(b,sizeof(b),"%d",F.cc); modview::kv("CC:", b, C_TEXT); }
-        if(F.data()){
-            const char* sn = F.sap>=0 ? dmr_sap_name(F.sap) : dmr_dpf_name(F.dpf);
-            if(sn[0]) snprintf(b,sizeof(b),"%s",sn); else snprintf(b,sizeof(b),"%d",F.sap>=0?F.sap:F.dpf);
-            if(F.blocks>=0){ size_t l=strlen(b); snprintf(b+l,sizeof(b)-l,"  %d blocks",F.blocks); }
-            modview::kv("Data:", b, C_DATA);
-        }
-        modview::detail_end();
+        draw_call_detail(sess[focus_idx], x0, W, detail_h);
     }
 }
 

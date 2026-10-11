@@ -55,10 +55,13 @@ void draw_content(FFTViewer& v, bool just_opened){
     static uint64_t c_gen=~0ull; static double c_ms=0;
     double vnow=ImGui::GetTime()*1000.0;
     {
-        std::lock_guard<std::mutex> lk(mtx);
-        if(log_gen!=c_gen && vnow-c_ms>=250){
+        // 데이터락은 log 스냅샷 복사까지만 잡는다 — 집계(해시맵)는 락 밖에서 (on_data 경합 최소화).
+        static std::vector<ElrsRecord> snap; bool do_agg=false;
+        { std::lock_guard<std::mutex> lk(mtx);
+          if(log_gen!=c_gen && vnow-c_ms>=250){ snap.assign(log.begin(),log.end()); c_gen=log_gen; c_ms=vnow; do_agg=true; } }
+        if(do_agg){
             std::unordered_map<uint32_t,int> idx; std::vector<Link> g;
-            for(const ElrsRecord& m : log){
+            for(const ElrsRecord& m : snap){
                 if(!m.uid4 && !m.uid5 && !m.locked) continue;   // 미식별 레코드는 묶을 키 없음
                 uint32_t k=lkey(m.uid4,m.uid5);
                 auto it=idx.find(k); int gi;
@@ -70,7 +73,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 L.rate_idx=m.rate_idx; L.nhop=m.nhop; L.crc_n+=m.crc_n; L.crc_ok+=m.crc_ok;
                 if(m.locked){ L.locked=1; L.u2=m.uid2; L.u3=m.uid3; L.lock_q=m.lock_q; }
             }
-            links.swap(g); c_gen=log_gen; c_ms=vnow;
+            links.swap(g);
         }
     }
 
