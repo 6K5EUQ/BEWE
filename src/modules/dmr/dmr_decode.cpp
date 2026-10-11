@@ -157,15 +157,27 @@ void worker(FFTViewer& v, int ch_idx){
     bool hold_prev=false;   // Holding 이전상태 (전환 edge 에서만 runtime freeze/resume)
     bool idle_skip=false;   // 무신호 스킵 상태 — 복귀 시 워커 DSP 리셋 (demod.cpp 와 동형)
 
+    // 프런트엔드(혼합/IIR/decimator/RRC) 상태 clear — idle→active, MAX_LAG 점프에서 공용.
+    auto reset_frontend=[&](){
+        for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
+        dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
+        std::fill(rhist,rhist+61,0.f); rpos=0;
+    };
+
     while(!worker_stop_req(ch_idx) && !v.sdr_stream_error.load() && ch.filter_active){
         // ── Holding(CF 범위 밖): 복조 불가 → 무거운 DDC 루프 건너뛰고 연산 정지.
         //    runtime 누적도 freeze. read-ptr 만 wp 로 당겨 복귀 시 lag 폭주/스테일 방지.
         bool hold = ch.dem_paused.load(std::memory_order_relaxed);
-        if(hold != hold_prev){ bewe_mod_host_ch_hold(ch_idx, hold); hold_prev=hold; }
+        if(hold != hold_prev){
+            bewe_mod_host_ch_hold(ch_idx, hold);
+            if(hold){   // 진입 엣지 1회만 리셋 — hold 중엔 feed() 없고 reset 멱등이라 매 20ms 반복 불필요
+                if(gate_prev){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_prev=false; }
+                dec.reset(); vdec.reset(); meta_enc=false;
+            }
+            hold_prev=hold;
+        }
         if(hold){
             my_rp.store(v.ring_wp.load(std::memory_order_acquire), std::memory_order_release);
-            if(gate_prev){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_prev=false; }
-            dec.reset(); vdec.reset(); meta_enc=false;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
@@ -194,11 +206,9 @@ void worker(FFTViewer& v, int ch_idx){
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
-        if(idle_skip){   // idle→active: 워커 DSP 상태만 리셋. dec.reset() 은 호출하지 않음
+        if(idle_skip){   // idle→active: 프런트엔드만 리셋. dec.reset() 은 호출하지 않음
                          // (polLock_/omega_ 적응 유지 — 약신호 재획득 성능 보존).
-            for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
-            dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
-            std::fill(rhist,rhist+61,0.f); rpos=0;
+            reset_frontend();
             vdec.reset();          // 입력 공백 → 타임슬롯 추적 무효 (재포착)
             idle_skip=false;
         }
@@ -209,9 +219,7 @@ void worker(FFTViewer& v, int ch_idx){
         if(lag>MAX_LAG){
             size_t keep = ring_keep_after_lag(msr, v.hw.burst_samples);
             rp=(wp-keep)&IQ_RING_MASK; my_rp.store(rp,std::memory_order_release);
-            for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
-            dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
-            std::fill(rhist,rhist+61,0.f); rpos=0;
+            reset_frontend();
             dec.reset(); vdec.reset();
             lag=(wp-rp)&IQ_RING_MASK;
         }

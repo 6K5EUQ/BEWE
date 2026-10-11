@@ -143,10 +143,12 @@ private:
         uint32_t patHi[dmr::N_SYNC];
         for(int p=0;p<dmr::N_SYNC;p++){ uint32_t ph=0; uint64_t pb=dmr::SYNC_PATTERNS[p].bits48;
             for(int k=0;k<24;k++) ph=(ph<<1)|(uint32_t)((pb>>(47-2*k))&1); patHi[p]=ph; }
+        // sync 24심볼의 부호비트(hi) 재구성 — 극성 scan·고정극성 재판별에서 공용.
+        auto sync_hi=[&](int p)->uint32_t{ uint32_t got=0;
+            for(int k=0;k<24;k++){ double vv=interpAbs(S0+k*ol); if(p)vv=2*sdc-vv;
+                got=(got<<1)|((vv-sdc<0)?1u:0u); } return got; };
         for(int pp=0;pp<2;pp++){
-            uint32_t got=0;
-            for(int k=0;k<24;k++){ double vv=interpAbs(S0+k*ol); if(pp)vv=2*sdc-vv;
-                got=(got<<1)|((vv-sdc<0)?1u:0u); }
+            uint32_t got=sync_hi(pp);
             for(int p=0;p<dmr::N_SYNC;p++){
                 int e=__builtin_popcount(got^patHi[p]);
                 if(e<syncErr){syncErr=e;pol=pp;stype=dmr::SYNC_PATTERNS[p].type;}
@@ -159,8 +161,7 @@ private:
         if(polLock_>=0) pol=polLock_;
         // 고정극성서 stype 재결정: BS_VOICE 와 BS_DATA 는 부호 보수관계 → 두 극성서
         // 동점 → lock 된 극성으로만 판별해야 voice/data 정확.
-        { uint32_t got=0; for(int k=0;k<24;k++){ double vv=interpAbs(S0+k*ol); if(pol)vv=2*sdc-vv;
-            got=(got<<1)|((vv-sdc<0)?1u:0u); }
+        { uint32_t got=sync_hi(pol);
           syncErr=99; for(int p=0;p<dmr::N_SYNC;p++){ int e=__builtin_popcount(got^patHi[p]);
             if(e<syncErr){syncErr=e;stype=dmr::SYNC_PATTERNS[p].type;} } }
         // 심볼클럭 트래킹: 확신 버스트의 국소 omega 로 strobe omega 보정.
