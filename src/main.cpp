@@ -27,10 +27,6 @@ static void install_signal_handlers(){
 
 #ifdef BEWE_HOST_BUILD
 #include "df/df_selftest.hpp"   // --df-selftest
-#ifdef BEWE_MODULE_DMR
-#include "modules/dmr/dmr_dsd.hpp"   // --dmr-dsd
-#include <unistd.h>
-#endif
 #endif
 
 SessionArgs g_session_args;
@@ -54,10 +50,6 @@ static void parse_args(int argc, char** argv){
             if(eq) verb = std::atoi(eq + 1);
             std::exit(df::run_selftest(verb));
         }
-#ifdef BEWE_MODULE_DMR
-        // DMR 워커가 띄우는 dsd-fme 디코더 자식. stdin/stdout = 부모 소켓 (dmr_dsd.cpp).
-        if(std::strcmp(a, "--dmr-dsd") == 0) _exit(dmr_mod::dsd_child_main());
-#endif
         if(std::strcmp(a, "--sdr") == 0 && i+1 < argc){
             std::string v = argv[i+1];
             if(v == "bladerf" || v == "rtlsdr" || v == "pluto" || v == "kraken"){

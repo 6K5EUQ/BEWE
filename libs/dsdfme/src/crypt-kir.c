@@ -2,9 +2,9 @@
 #include "pc4.h"
 
 /* === Global MD2II buffers === */
-int x1, x2, i, n1global;
-unsigned char h2[n1];
-unsigned char h1[n1*3];
+BEWE_TLS int x1, x2, i, n1global;
+BEWE_TLS unsigned char h2[n1];
+BEWE_TLS unsigned char h1[n1*3];
 
 /* === MD2II functions === */
 void MD2II_init()

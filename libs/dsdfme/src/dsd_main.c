@@ -33,7 +33,7 @@
  #include <rtl-sdr.h>
  #endif
  
- volatile uint8_t exitflag; //fix for issue #136
+ BEWE_TLS volatile uint8_t exitflag; //fix for issue #136
 
  void handler(int sgnl)
  {
@@ -86,12 +86,12 @@
  
  
  //struct for checking existence of directory to write to
- struct stat st = {0};
- char wav_file_directory[1024] = {0};
- char dsp_filename[1024] = {0};
- unsigned long long int p2vars = 0;
+ BEWE_TLS struct stat st = {0};
+ BEWE_TLS char wav_file_directory[1024] = {0};
+ BEWE_TLS char dsp_filename[1024] = {0};
+ BEWE_TLS unsigned long long int p2vars = 0;
  
- char * pEnd; //bugfix
+ BEWE_TLS char * pEnd; //bugfix
  
  int slotson = 3;
  
@@ -1863,7 +1863,6 @@
    fprintf (stderr,"Total header errors: %i\n", state->debug_header_errors);
    fprintf (stderr,"Total irrecoverable header errors: %i\n", state->debug_header_critical_errors);
    fprintf (stderr,"Exiting.\n");
-   if (opts->audio_in_type == 99) bewe_dsd_exit (); //BEWE: 호스트가 종료 방식 결정 (자식 = _exit)
    exit (0);
  }
  

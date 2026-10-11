@@ -22,7 +22,7 @@ void
 mbe_checkGolayBlock (long int *block)
 {
 
-  static int i, syndrome, eccexpected, eccbits, databits;
+  int i, syndrome, eccexpected, eccbits, databits;   /* BEWE: static 제거 — 디코더 스레드 간 공유 방지 */
   long int mask, block_l;
 
   block_l = *block;

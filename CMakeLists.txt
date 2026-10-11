@@ -47,9 +47,6 @@ endif()
 # libs/dsdfme: 업스트림 소스 + BEWE 입출력 훅. 외부 라이브러리(sndfile/pulse/ncurses)는
 # stub/ 로 대체 → 추가 -dev 패키지 불요. mbelib 는 위 MBELIB_SRCS 를 공유.
 set(DSDFME_LIB "")
-if(EXISTS ${CMAKE_SOURCE_DIR}/src/modules/dmr)
-    add_compile_definitions(BEWE_MODULE_DMR)          # main.cpp --dmr-dsd 진입 (모듈 부재 시 흔적 없음)
-endif()
 if(CLI AND EXISTS ${CMAKE_SOURCE_DIR}/src/modules/dmr)   # 디코드는 HOST 만
     file(GLOB DSDFME_SRCS ${CMAKE_SOURCE_DIR}/libs/dsdfme/src/*.c ${CMAKE_SOURCE_DIR}/libs/dsdfme/src/*.cpp)
     add_library(dsdfme STATIC ${DSDFME_SRCS})
@@ -59,7 +56,11 @@ if(CLI AND EXISTS ${CMAKE_SOURCE_DIR}/src/modules/dmr)   # 디코드는 HOST 만
         ${CMAKE_SOURCE_DIR}/libs/dsdfme/src
         ${CMAKE_SOURCE_DIR}/libs/dsdfme/bewe
         ${CMAKE_SOURCE_DIR}/libs/mbelib)
-    target_compile_options(dsdfme PRIVATE -O2 -w)
+    target_compile_options(dsdfme PRIVATE -O2 -w
+        "$<$<COMPILE_LANGUAGE:C>:SHELL:-include ${CMAKE_SOURCE_DIR}/libs/dsdfme/bewe/bewe_dsd_quiet.h>")
+    target_compile_definitions(dsdfme PRIVATE
+        "$<$<COMPILE_LANGUAGE:C>:BEWE_TLS=_Thread_local>"
+        "$<$<COMPILE_LANGUAGE:CXX>:BEWE_TLS=thread_local>")
     set_source_files_properties(${CMAKE_SOURCE_DIR}/libs/dsdfme/src/dsd_main.c
         PROPERTIES COMPILE_DEFINITIONS main=dsd_fme_main)
     set(DSDFME_LIB dsdfme)

@@ -87,7 +87,7 @@
 #include <codec2/codec2.h>
 #endif
 
-extern volatile uint8_t exitflag; //fix for issue #136
+extern BEWE_TLS volatile uint8_t exitflag; //fix for issue #136
 
 //event history (each item)
 typedef struct {

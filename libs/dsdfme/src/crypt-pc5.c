@@ -4,7 +4,7 @@
 #include <ctype.h>
 
 /* Global PC5 context instance */
-PC5Context ctxpc5;
+BEWE_TLS PC5Context ctxpc5;
 
 /* ---------------------------------
    Internal utility functions

@@ -42,9 +42,9 @@
 #include "bp.h"
 
 #define AES_BLOCKLEN 16
-unsigned Nb = 4;
-unsigned Nk = 8;
-unsigned Nr = 14;
+BEWE_TLS unsigned Nb = 4;
+BEWE_TLS unsigned Nk = 8;
+BEWE_TLS unsigned Nr = 14;
 
 struct AES_ctx
 {

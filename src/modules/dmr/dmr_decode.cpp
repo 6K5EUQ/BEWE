@@ -1,6 +1,6 @@
 // ── DMR HOST 워커: IQ ring 독립 read-ptr 탭 → 채널 DDC → FM 판별기 →
 //    · 메타: RRC 정합필터 → DmrDecoder(sync/Slot Type Golay/BPTC/CSBK·LC) → host_emit()
-//    · 음성: 판별기 원시출력 → dsd-fme 자식 프로세스(dmr_dsd) → PCM → 채널 오디오·녹음
+//    · 음성: 판별기 원시출력 → dsd-fme 디코더 스레드(dmr_dsd) → PCM → 채널 오디오·녹음
 #include "fft_viewer.hpp"
 #include "module_api.hpp"
 #include "dmr_module.hpp"
@@ -64,7 +64,7 @@ void worker(FFTViewer& v, int ch_idx){
         host_emit(v, m);
     };
 
-    // ── 음성: dsd-fme(자식) → 8 kHz PCM → 8k→out_sr 리샘플 → 채널 오디오 ring ──
+    // ── 음성: dsd-fme(디코더 스레드) → 8 kHz PCM → 8k→out_sr 리샘플 → 채널 오디오 ring ──
     // 음성 프레임 올 때만 push → 음성 없으면 무음(스컬치). FM 오디오는 ext_audio 로 억제.
     DsdProc dsd; dsd.configure((double)out_sr);
     if(!dsd.start()) bewe_log_push(0,"DMR[%d] voice decoder unavailable\n", ch_idx);

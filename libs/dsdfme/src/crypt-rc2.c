@@ -365,7 +365,7 @@ void retevis_rc2_keystream_creation(dsd_state *state, char *input) {
         // fprintf (stderr, "\n");
 
         // Initialize RC2 context
-        static CryptoContext rc2_ctx;
+        static BEWE_TLS CryptoContext rc2_ctx;
         create_keys_rc2(&rc2_ctx, key1, 64);
         
         // Store context in DSD state
@@ -389,7 +389,7 @@ void retevis_rc2_keystream_creation(dsd_state *state, char *input) {
             key2[i] = key1[15-i];
         
         // Initialize RC2 context
-        static CryptoContext rc2_ctx;
+        static BEWE_TLS CryptoContext rc2_ctx;
         create_keys_rc2(&rc2_ctx, key2, 16);
         
         // Store context in DSD state

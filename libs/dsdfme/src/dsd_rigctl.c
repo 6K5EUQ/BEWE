@@ -30,8 +30,8 @@ void error(char *msg) {
     exit(0);
 }
 
-struct sockaddr_in address;
-struct sockaddr_in addressA;
+BEWE_TLS struct sockaddr_in address;
+BEWE_TLS struct sockaddr_in addressA;
 
 //
 // Connect

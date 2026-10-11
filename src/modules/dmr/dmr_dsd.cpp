@@ -1,23 +1,13 @@
-// ── DMR 음성 디코드: dsd-fme 자식 프로세스 (부모 DsdProc / 자식 dsd_child_main) ──
+// ── DMR 음성 디코드: dsd-fme 디코더 스레드 (워커 쪽 DsdProc / 스레드 쪽 bewe_dsd_* 훅) ──
 #include "config.hpp"
 #include "dmr_dsd.hpp"
-#include <cerrno>
-#include <cmath>
-#include <cstring>
 #include <chrono>
-#include <spawn.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
+#include <pthread.h>
 
 #ifdef BEWE_HOST_BUILD
 #include "bewe_dsd.h"
 #endif
 
-extern char** environ;
 extern void bewe_log_push(int col, const char* fmt, ...);
 
 namespace dmr_mod {
@@ -27,24 +17,23 @@ static int64_t mono_ms(){
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+static const size_t IN_CAP = 48000 * 4;   // 4 s 넘게 밀리면 오래된 입력부터 버림
+
 #ifdef BEWE_HOST_BUILD
-// ─────────────────────────── 자식 ───────────────────────────
-static uint8_t g_ibuf[65536];
-static size_t  g_ipos = 0, g_ilen = 0;
+// ─────────────────────────── 디코더 스레드 ───────────────────────────
+static thread_local DsdShared*           tl_sh  = nullptr;
+static thread_local std::vector<int16_t> tl_buf;
+static thread_local size_t               tl_pos = 0;
 
 extern "C" int bewe_dsd_read_sample(short* out){
-    if(g_ilen - g_ipos < 2){
-        size_t rem = g_ilen - g_ipos;
-        memmove(g_ibuf, g_ibuf + g_ipos, rem);
-        g_ipos = 0; g_ilen = rem;
-        while(g_ilen < 2){
-            ssize_t r = read(0, g_ibuf + g_ilen, sizeof(g_ibuf) - g_ilen);
-            if(r < 0 && errno == EINTR) continue;
-            if(r <= 0) return 0;                       // 부모 종료 → 디코드 루프 끝
-            g_ilen += (size_t)r;
-        }
+    if(tl_pos >= tl_buf.size()){
+        tl_buf.clear(); tl_pos = 0;
+        std::unique_lock<std::mutex> lk(tl_sh->m);
+        tl_sh->cv.wait(lk, []{ return tl_sh->stop || !tl_sh->in.empty(); });
+        if(tl_sh->stop) return 0;                     // 입력 끝 → dsd 종료 경로
+        tl_buf.swap(tl_sh->in);
     }
-    memcpy(out, g_ibuf + g_ipos, 2); g_ipos += 2;
+    *out = tl_buf[tl_pos++];
     return 1;
 }
 
@@ -57,81 +46,47 @@ extern "C" void bewe_dsd_voice(int slot, const float* pcm, int errs2, int muted)
         float v = pcm[i];
         r.pcm[i] = (int16_t)(v > 32767.f ? 32767 : v < -32768.f ? -32768 : v);
     }
-    const uint8_t* p = (const uint8_t*)&r; size_t left = sizeof(r);
-    while(left){
-        ssize_t w = write(1, p, left);
-        if(w < 0 && errno == EINTR) continue;
-        if(w <= 0) _exit(0);                           // 부모 소켓 닫힘
-        p += w; left -= (size_t)w;
-    }
+    std::lock_guard<std::mutex> lk(tl_sh->m);
+    tl_sh->out.push_back(r);
 }
 
-extern "C" void bewe_dsd_exit(void){ _exit(0); }     // BEWE 전역 소멸자 실행 안 함
-
-int dsd_child_main(){
-    // 부모에서 상속된 fd(소켓·SDR 등) 정리 — 0/1/2 만 남김
-#ifdef SYS_close_range
-    if(syscall(SYS_close_range, 3u, ~0u, 0u) != 0)
-#endif
-    { long mx = sysconf(_SC_OPEN_MAX); for(long fd = 3; fd < (mx > 0 ? mx : 1024); fd++) close((int)fd); }
-    signal(SIGINT, SIG_IGN);                           // Ctrl+C 는 부모가 처리 후 소켓 닫음
+static void decoder_main(std::shared_ptr<DsdShared> sh){
+    pthread_setname_np(pthread_self(), "dmr-dsd");
+    tl_sh = sh.get(); tl_buf.clear(); tl_pos = 0;
     bewe_dsd_run();
-    return 0;
+    std::lock_guard<std::mutex> lk(sh->m);
+    sh->done = true;
 }
-#else
-int dsd_child_main(){ return 1; }
 #endif
 
-// ─────────────────────────── 부모 ───────────────────────────
+// ─────────────────────────── 워커 쪽 ───────────────────────────
 bool DsdProc::start(){
     stop();
     last_spawn_ms_ = mono_ms();
-    int sv[2];
-    if(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0){
-        bewe_log_push(0, "DMR dsd: socketpair failed: %s\n", strerror(errno));
-        return false;
-    }
-
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, sv[1], 0);
-    posix_spawn_file_actions_adddup2(&fa, sv[1], 1);
-    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-    // 경로 대신 /proc/self/exe — 재빌드로 실행파일이 교체돼도(재시작 전) 현재 이미지로 기동
-    char* argv[] = { (char*)"BEWE", (char*)"--dmr-dsd", nullptr };
-    pid_t pid = -1;
-    int rc = posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(sv[1]);
-    if(rc != 0){
-        close(sv[0]);
-        bewe_log_push(0, "DMR dsd: spawn failed: %s\n", strerror(rc));
-        return false;
-    }
-    fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
-    pid_ = pid; fd_ = sv[0];
     tx_.clear(); rx_.clear(); ph_ = 0.0; prev_ = 0.f;
+#ifdef BEWE_HOST_BUILD
+    sh_ = std::make_shared<DsdShared>();
+    th_ = std::thread(decoder_main, sh_);
     return true;
+#else
+    return false;
+#endif
 }
 
 void DsdProc::stop(){
-    if(fd_ >= 0){ close(fd_); fd_ = -1; }             // 자식 stdin EOF → 스스로 종료
-    if(pid_ > 0){
-        for(int i = 0; i < 50; i++){                   // 최대 0.5 s 대기 후 강제 종료
-            pid_t r = waitpid(pid_, nullptr, WNOHANG);
-            if(r == pid_ || (r < 0 && errno == ECHILD)) { pid_ = -1; break; }
-            usleep(10000);
-        }
-        if(pid_ > 0){ kill(pid_, SIGKILL); waitpid(pid_, nullptr, 0); pid_ = -1; }
+    if(sh_){
+        { std::lock_guard<std::mutex> lk(sh_->m); sh_->stop = true; sh_->in.clear(); }
+        sh_->cv.notify_all();
     }
+    if(th_.joinable()) th_.join();
+    sh_.reset();
 }
 
 void DsdProc::push(float x){
-    if(fd_ < 0) return;
+    if(!sh_) return;
     auto put = [&](float v){
         float s = v * (32767.f / 3.14159265f);
-        int16_t q = (int16_t)(s > 32767.f ? 32767 : s < -32768.f ? -32768 : s);
-        tx_.push_back((uint8_t)(q & 0xff)); tx_.push_back((uint8_t)((uint16_t)q >> 8));
+        tx_.push_back((int16_t)(s > 32767.f ? 32767 : s < -32768.f ? -32768 : s));
     };
     if(step_ == 1.0){ put(x); return; }
     while(ph_ < 1.0){ put(prev_ + (x - prev_) * (float)ph_); ph_ += step_; }
@@ -139,36 +94,22 @@ void DsdProc::push(float x){
 }
 
 void DsdProc::pump(const std::function<void(const DsdVoiceRec&)>& on_rec){
-    bool dead = (fd_ < 0);
-    if(!dead && !tx_.empty()){
-        size_t off = 0;
-        while(off < tx_.size()){
-            ssize_t w = send(fd_, tx_.data() + off, tx_.size() - off, MSG_DONTWAIT | MSG_NOSIGNAL);
-            if(w > 0){ off += (size_t)w; continue; }
-            if(w < 0 && errno == EINTR) continue;
-            if(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            dead = true; break;
+    if(!sh_) return;
+    bool done;
+    {
+        std::lock_guard<std::mutex> lk(sh_->m);
+        if(!tx_.empty()){
+            sh_->in.insert(sh_->in.end(), tx_.begin(), tx_.end());
+            if(sh_->in.size() > IN_CAP) sh_->in.erase(sh_->in.begin(), sh_->in.end() - (long)IN_CAP);
         }
-        tx_.erase(tx_.begin(), tx_.begin() + (long)off);
-        const size_t CAP = 48000 * 2 * 4;              // 4 s 넘게 밀리면 오래된 것부터 버림
-        if(tx_.size() > CAP){ size_t drop = (tx_.size() - CAP) & ~(size_t)1; tx_.erase(tx_.begin(), tx_.begin() + (long)drop); }
+        rx_.swap(sh_->out);
+        done = sh_->done;
     }
-    while(!dead){
-        uint8_t b[8192];
-        ssize_t r = recv(fd_, b, sizeof(b), MSG_DONTWAIT);
-        if(r > 0){ rx_.insert(rx_.end(), b, b + r); continue; }
-        if(r < 0 && errno == EINTR) continue;
-        if(r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-        dead = true;
-    }
-    size_t off = 0;
-    while(rx_.size() - off >= sizeof(DsdVoiceRec)){
-        DsdVoiceRec rec; memcpy(&rec, rx_.data() + off, sizeof(rec)); off += sizeof(rec);
-        on_rec(rec);
-    }
-    rx_.erase(rx_.begin(), rx_.begin() + (long)off);
-    if(dead && mono_ms() - last_spawn_ms_ > 2000){      // 자식 사망 → 재기동 (2 s 간격 제한)
-        bewe_log_push(0, "DMR dsd: decoder process restart\n");
+    if(!tx_.empty()){ tx_.clear(); sh_->cv.notify_one(); }
+    for(const DsdVoiceRec& r : rx_) on_rec(r);
+    rx_.clear();
+    if(done && mono_ms() - last_spawn_ms_ > 2000){       // 디코더 스레드 종료 → 재기동 (2 s 간격 제한)
+        bewe_log_push(0, "DMR dsd: decoder thread restart\n");
         start();
     }
 }

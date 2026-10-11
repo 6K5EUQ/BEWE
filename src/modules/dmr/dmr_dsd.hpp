@@ -1,12 +1,15 @@
 #pragma once
-// ── DMR 음성: 벤더링된 dsd-fme(libs/dsdfme) 를 자식 프로세스로 구동 ──────────────
-// dsd-fme 는 전역 상태·exit()·블로킹 루프를 쓰므로 채널마다 `BEWE --dmr-dsd` 자식 1개.
-//   부모 → 자식: FM 판별기 출력 48 kHz s16 (원시, dsd 가 자체 RRC 적용)
-//   자식 → 부모: DsdVoiceRec (AMBE 1프레임 = 20 ms 합성 PCM)
+// ── DMR 음성: 벤더링된 dsd-fme(libs/dsdfme) 를 채널마다 디코더 스레드 1개로 구동 ──────
+// dsd-fme 는 블로킹 루프라 워커와 분리된 스레드에서 돈다. 상태는 스레드별이라 채널끼리 독립.
+//   워커 → 디코더: FM 판별기 출력 48 kHz s16 (원시, dsd 가 자체 RRC 적용)
+//   디코더 → 워커: DsdVoiceRec (AMBE 1프레임 = 20 ms 합성 PCM)
 #include <cstdint>
-#include <vector>
+#include <condition_variable>
 #include <functional>
-#include <sys/types.h>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace dmr_mod {
 
@@ -17,10 +20,16 @@ struct DsdVoiceRec {
     uint8_t rsv;
     int16_t pcm[160];    // 8 kHz
 };
-static_assert(sizeof(DsdVoiceRec) == 324, "DsdVoiceRec wire size");
 
-// 자식 진입점 (main.cpp 의 --dmr-dsd). stdin/stdout = 부모 소켓. 반환 = 종료코드.
-int dsd_child_main();
+// 워커 ↔ 디코더 스레드 공유 큐
+struct DsdShared {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<int16_t>     in;    // 디코더가 아직 안 가져간 입력
+    std::vector<DsdVoiceRec> out;   // 워커가 아직 안 가져간 음성 프레임
+    bool stop = false;              // 워커 → 디코더: 입력 끝
+    bool done = false;              // 디코더 → 워커: 스레드 종료
+};
 
 class DsdProc {
 public:
@@ -29,14 +38,15 @@ public:
     bool start();
     void stop();
     void push(float disc_rad);   // 판별기 출력(rad) 1샘플
-    // 송신 큐 비우기 + 수신 레코드 전달. 자식이 죽었으면 재기동.
+    // 입력 넘기기 + 음성 프레임 전달. 디코더 스레드가 끝나 있으면 재기동.
     void pump(const std::function<void(const DsdVoiceRec&)>& on_rec);
 private:
-    pid_t pid_ = -1;
-    int   fd_  = -1;
+    std::shared_ptr<DsdShared> sh_;
+    std::thread th_;
     double step_ = 1.0, ph_ = 0.0;      // in_sr → 48 kHz 선형보간
     float  prev_ = 0.f;
-    std::vector<uint8_t> tx_, rx_;
+    std::vector<int16_t> tx_;
+    std::vector<DsdVoiceRec> rx_;
     int64_t last_spawn_ms_ = 0;
 };
 

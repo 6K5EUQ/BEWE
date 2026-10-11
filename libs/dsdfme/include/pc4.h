@@ -41,7 +41,7 @@ typedef struct {
 } PC4Context;
 
 /* Global context accessible from all .c files */
-extern PC4Context ctx;
+extern BEWE_TLS PC4Context ctx;
 
 /* Public API */
 void create_keys(PC4Context *ctx, unsigned char key1[], size_t size1);

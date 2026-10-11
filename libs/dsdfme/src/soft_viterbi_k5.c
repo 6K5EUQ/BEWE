@@ -15,11 +15,11 @@
 #define K	5                       //constraint length
 #define NUM_STATES (1 << (K - 1)) //number of states
 
-static uint32_t prevMetrics[NUM_STATES];
-static uint32_t currMetrics[NUM_STATES];
-static uint32_t prevMetricsData[NUM_STATES];
-static uint32_t currMetricsData[NUM_STATES];
-static uint16_t viterbi_history[600*2];
+static BEWE_TLS uint32_t prevMetrics[NUM_STATES];
+static BEWE_TLS uint32_t currMetrics[NUM_STATES];
+static BEWE_TLS uint32_t prevMetricsData[NUM_STATES];
+static BEWE_TLS uint32_t currMetricsData[NUM_STATES];
+static BEWE_TLS uint16_t viterbi_history[600*2];
 
 /**
 * @brief Decode unpunctured convolutionally encoded data.

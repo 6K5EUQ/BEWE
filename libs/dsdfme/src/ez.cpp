@@ -12,13 +12,13 @@
 #include "ezpwd/rs"
 #include <map>
 
-std::vector<uint8_t> ESS_A(28,0); // ESS_A and ESS_B are hexbits vectors
-std::vector<uint8_t> ESS_B(16,0);
-ezpwd::RS<63,35> rs28;
-std::vector<uint8_t> HB(63,0);
-std::vector<uint8_t> HBS(63,0);
-std::vector<uint8_t> HBL(63,0);
-std::vector<int> Erasures;
+BEWE_TLS std::vector<uint8_t> ESS_A(28,0); // ESS_A and ESS_B are hexbits vectors
+BEWE_TLS std::vector<uint8_t> ESS_B(16,0);
+BEWE_TLS ezpwd::RS<63,35> rs28;
+BEWE_TLS std::vector<uint8_t> HB(63,0);
+BEWE_TLS std::vector<uint8_t> HBS(63,0);
+BEWE_TLS std::vector<uint8_t> HBL(63,0);
+BEWE_TLS std::vector<int> Erasures;
 
 //Reed-Solomon Correction of ESS section
 int ez_rs28_ess (int payload[96], int parity[168])

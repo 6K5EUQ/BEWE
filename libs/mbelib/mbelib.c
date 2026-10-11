@@ -15,8 +15,10 @@
  * PERFORMANCE OF THIS SOFTWARE.
  */
 
+#define _DEFAULT_SOURCE           /* BEWE: random_r */
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <math.h>
 
 #include "mbelib.h"
@@ -26,10 +28,23 @@
  * \return A pseudo-random float between [0.0, 1.0].
  * See http://www.azillionmonkeys.com/qed/random.html for further improvements
  */
+/* BEWE: rand() 대신 스레드별 상태 — 한 프로세스의 디코더 스레드끼리 수열을 공유하지 않는다.
+ * glibc rand() 와 같은 생성기(TYPE_3, 128B, 시드 1)라 디코더 1개 기준 출력은 종전과 같다. */
+static _Thread_local struct random_data mbe_rd;
+static _Thread_local char mbe_rs[128];
+static _Thread_local int mbe_rinit;
+
 static float
 mbe_rand()
 {
-  return ((float) rand () / (float) RAND_MAX);
+  int32_t r;
+  if (!mbe_rinit)
+    {
+      initstate_r (1, mbe_rs, sizeof (mbe_rs), &mbe_rd);
+      mbe_rinit = 1;
+    }
+  random_r (&mbe_rd, &r);
+  return ((float) r / (float) RAND_MAX);
 }
 
 /**

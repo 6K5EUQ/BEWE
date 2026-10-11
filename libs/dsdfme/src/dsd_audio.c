@@ -17,14 +17,14 @@
 
 #include "dsd.h"
 
-pa_sample_spec ss;
-pa_sample_spec tt;
-pa_sample_spec zz;
-pa_sample_spec cc;
-pa_sample_spec ff; //float
+BEWE_TLS pa_sample_spec ss;
+BEWE_TLS pa_sample_spec tt;
+BEWE_TLS pa_sample_spec zz;
+BEWE_TLS pa_sample_spec cc;
+BEWE_TLS pa_sample_spec ff; //float
 
 //pulse audio buffer attributes (input latency)
-pa_buffer_attr lt;
+BEWE_TLS pa_buffer_attr lt;
 
 void closePulseOutput (dsd_opts * opts)
 {

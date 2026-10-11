@@ -1,7 +1,7 @@
 #include "pc4.h"
 
 /* Global PC4 context instance */
-PC4Context ctx;
+BEWE_TLS PC4Context ctx;
 
 /* ---------------------------------
    Internal utility functions

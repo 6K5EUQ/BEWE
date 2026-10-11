@@ -42,7 +42,7 @@ typedef struct {
 } PC5Context;
 
 /* Global context accessible from all .c files */
-extern PC5Context ctxpc5;
+extern BEWE_TLS PC5Context ctxpc5;
 
 /* Public API */
 void create_keys_pc5(PC5Context *ctxpc5, unsigned char key1[], size_t size1);

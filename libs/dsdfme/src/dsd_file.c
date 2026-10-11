@@ -965,8 +965,8 @@ uint16_t parse_raw_user_string (char * input, uint8_t * output)
 }
 
 //DMRA late entry items
-static int ambe2_counter;
-static int dmra_le;
+static BEWE_TLS int ambe2_counter;
+static BEWE_TLS int dmra_le;
 
 uint16_t ambe2_str_to_decode(dsd_opts * opts, dsd_state * state, char * ambe_str, uint8_t * ks, uint16_t ks_idx, uint8_t dmra, uint8_t is_enc, uint8_t ks_available)
 {

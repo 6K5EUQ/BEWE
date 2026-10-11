@@ -16,7 +16,7 @@
 
 #include "dsd.h"
 
-unsigned char Hamming_7_4_m_corr[8]; //!< single bit error correction by syndrome index
+BEWE_TLS unsigned char Hamming_7_4_m_corr[8]; //!< single bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Hamming_7_4_m_G[7*4] = {
@@ -38,7 +38,7 @@ const unsigned char Hamming_7_4_m_H[7*3] = {
 // ========================================================================================
 
 
-unsigned char Hamming_12_8_m_corr[16]; //!< single bit error correction by syndrome index
+BEWE_TLS unsigned char Hamming_12_8_m_corr[16]; //!< single bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Hamming_12_8_m_G[12*8] = {
@@ -65,7 +65,7 @@ const unsigned char Hamming_12_8_m_H[12*4] = {
 // ========================================================================================
 
 
-unsigned char Hamming_13_9_m_corr[16]; //!< single bit error correction by syndrome index
+BEWE_TLS unsigned char Hamming_13_9_m_corr[16]; //!< single bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Hamming_13_9_m_G[13*9] = {
@@ -93,7 +93,7 @@ const unsigned char Hamming_13_9_m_H[13*4] = {
 // ========================================================================================
 
 
-unsigned char Hamming_15_11_m_corr[16]; //!< single bit error correction by syndrome index
+BEWE_TLS unsigned char Hamming_15_11_m_corr[16]; //!< single bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Hamming_15_11_m_G[15*11] = {
@@ -123,7 +123,7 @@ const unsigned char Hamming_15_11_m_H[15*4] = {
 // ========================================================================================
 
 
-unsigned char Hamming_16_11_4_m_corr[32]; //!< single bit error correction by syndrome index
+BEWE_TLS unsigned char Hamming_16_11_4_m_corr[32]; //!< single bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Hamming_16_11_4_m_G[16*11] = {
@@ -153,7 +153,7 @@ const unsigned char Hamming_16_11_4_m_H[16*5] = {
 // ========================================================================================
 
 
-unsigned char Golay_20_8_m_corr[4096][3]; //!< up to 3 bit error correction by syndrome index
+BEWE_TLS unsigned char Golay_20_8_m_corr[4096][3]; //!< up to 3 bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Golay_20_8_m_G[20*8] = {
@@ -187,7 +187,7 @@ const unsigned char Golay_20_8_m_H[20*12] = {
 // ========================================================================================
 
 
-unsigned char Golay_23_12_m_corr[2048][3]; //!< up to 3 bit error correction by syndrome index
+BEWE_TLS unsigned char Golay_23_12_m_corr[2048][3]; //!< up to 3 bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Golay_23_12_m_G[23*12] = {
@@ -224,7 +224,7 @@ const unsigned char Golay_23_12_m_H[23*11] = {
 // ========================================================================================
 
 
-unsigned char Golay_24_12_m_corr[4096][3]; //!< up to 3 bit error correction by syndrome index
+BEWE_TLS unsigned char Golay_24_12_m_corr[4096][3]; //!< up to 3 bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char Golay_24_12_m_G[24*12] = {
@@ -262,7 +262,7 @@ const unsigned char Golay_24_12_m_H[24*12] = {
 // ========================================================================================
 
 
-unsigned char QR_16_7_6_m_corr[512][2]; //!< up to 2 bit error correction by syndrome index
+BEWE_TLS unsigned char QR_16_7_6_m_corr[512][2]; //!< up to 2 bit error correction by syndrome index
 
 //!< Generator matrix of bits
 const unsigned char QR_16_7_6_m_G[16*7] = {
