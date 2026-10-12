@@ -101,7 +101,8 @@ inline void header_bar(FFTViewer& v, const char* id, char* filter, size_t cap,
                        const std::function<void()>& on_clear,
                        bool nav_show=false, bool can_back=false,
                        bool* nav_back=nullptr,
-                       bool pb_show=false, bool pb_active=false, bool* pb_toggle=nullptr){
+                       bool pb_show=false, bool pb_active=false, bool* pb_toggle=nullptr,
+                       bool show_filter=true){
     float W = ImGui::GetContentRegionAvail().x;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f,0.12f,0.16f,1.f));
     char cid[40]; snprintf(cid,sizeof(cid),"##%s_hdr",id);
@@ -111,12 +112,17 @@ inline void header_bar(FFTViewer& v, const char* id, char* filter, size_t cap,
     // 비어 보인다. 콘텐츠 시각중심을 살짝 내려 위/아래 여백을 광학적으로 맞춤 (VCEN 으로 미세조정).
     const float VCEN=16.5f;
     float tcy=VCEN-th*0.5f, fy=VCEN-fh*0.5f;
-    ImGui::SetCursorPos(ImVec2(12, fy));
-    if(focus_filter) ImGui::SetKeyboardFocusHere();
-    ImGui::SetNextItemWidth(220);
-    char fid[40]; snprintf(fid,sizeof(fid),"##%s_flt",id);
-    ImGui::InputText(fid, filter, cap);                       // 힌트 없음
-    ImGui::SameLine(0,16); ImGui::SetCursorPosY(tcy); ImGui::Text("%d msg", count);
+    if(show_filter){
+        ImGui::SetCursorPos(ImVec2(12, fy));
+        if(focus_filter) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(220);
+        char fid[40]; snprintf(fid,sizeof(fid),"##%s_flt",id);
+        ImGui::InputText(fid, filter, cap);                   // 힌트 없음
+        ImGui::SameLine(0,16); ImGui::SetCursorPosY(tcy);
+    } else {
+        ImGui::SetCursorPos(ImVec2(12, tcy));
+    }
+    ImGui::Text("%d msg", count);
     // 뒤로가기 버튼 (msg 우측): 선박 상세뷰 → 전체 목록으로 복귀. 비활성이면 회색 비클릭.
     if(nav_show){
         ImGui::SameLine(0,16); ImGui::SetCursorPosY(fy);

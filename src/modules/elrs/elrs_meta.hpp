@@ -28,6 +28,7 @@ struct ElrsRecord {
     uint8_t  rc_arm=0;   // AUX1(arm) 추정
     // ── 비행상태 (HEARTBEAT) / 속도 (VFR_HUD) ──
     uint8_t  has_hb=0;   uint8_t armed=0, ap_type=0; uint32_t custom_mode=0;  // armed·오토파일럿·모드코드
+    uint8_t  link_mode=0;   // 0=미상 1=MAVLink2 2=CRSF (DATA 페이로드 자동판별)
     uint8_t  has_vfr=0;  float gspd=0;   // 대지속도 m/s
     // ── 홈/이륙 지점 (HOME_POSITION) — 조종자 위치 근사 ──
     uint8_t  has_home=0; double home_lat=0, home_lon=0; float home_alt=0;
@@ -91,6 +92,7 @@ struct __attribute__((packed)) ElrsWireMsg {
     uint8_t  has_tgt; double tgt_lat, tgt_lon; float tgt_alt;
     uint8_t  has_nav; int16_t nav_brg; uint16_t wp_dist;
     uint8_t  has_wp; uint8_t wp_n; double wp_lat[8], wp_lon[8];
+    uint8_t  link_mode;
 };
 
 inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
@@ -110,6 +112,7 @@ inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
     w.has_tgt=m.has_tgt; w.tgt_lat=m.tgt_lat; w.tgt_lon=m.tgt_lon; w.tgt_alt=m.tgt_alt;
     w.has_nav=m.has_nav; w.nav_brg=m.nav_brg; w.wp_dist=m.wp_dist;
     w.has_wp=m.has_wp; w.wp_n=m.wp_n; for(int i=0;i<8;i++){ w.wp_lat[i]=m.wp_lat[i]; w.wp_lon[i]=m.wp_lon[i]; }
+    w.link_mode=m.link_mode;
 }
 inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m = ElrsRecord{};
@@ -128,4 +131,5 @@ inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m.has_tgt=w.has_tgt; m.tgt_lat=w.tgt_lat; m.tgt_lon=w.tgt_lon; m.tgt_alt=w.tgt_alt;
     m.has_nav=w.has_nav; m.nav_brg=w.nav_brg; m.wp_dist=w.wp_dist;
     m.has_wp=w.has_wp; m.wp_n=w.wp_n; for(int i=0;i<8;i++){ m.wp_lat[i]=w.wp_lat[i]; m.wp_lon[i]=w.wp_lon[i]; }
+    m.link_mode=w.link_mode;
 }

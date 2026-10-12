@@ -122,7 +122,8 @@ void draw_content(FFTViewer& v, bool just_opened){
     modview::space_toggle_recv(v, "elrs", remote, win_focus, on_clear);
     bool focus_filter = win_focus && !io.WantTextInput &&
         ((io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F,false)) || ImGui::IsKeyPressed(ImGuiKey_Tab,false));
-    modview::header_bar(v, "elrs", filter, sizeof(filter), total, remote, focus_filter, on_clear);
+    modview::header_bar(v, "elrs", filter, sizeof(filter), total, remote, focus_filter, on_clear,
+                        false, false, nullptr, false, false, nullptr, /*show_filter=*/false);
 
     // ── 링크 집계 (UID4,5 묶음; 최신 레코드 + 누계) ──
     static std::vector<Link> links;
@@ -281,9 +282,7 @@ void draw_content(FFTViewer& v, bool just_opened){
         float px=ImGui::GetCursorScreenPos().x+PAD, pr=ImGui::GetCursorScreenPos().x+ImGui::GetContentRegionAvail().x-PAD;
         float y=ImGui::GetCursorScreenPos().y;
         ImU32 kc=IM_COL32(120,132,150,255), vc=IM_COL32(225,225,232,255);
-        char ts[12]; hms(L.last,ts);
-        // ── 상단: 수신시각(좌) + 모드(우) ──  (상태는 카드 배지로 표시 — 중복 제거)
-        dl->AddText(ImVec2(px,y),kc,ts);
+        // ── 상단: 비행모드(우). 수신시각은 생략 (카드 now 배지로 충분) ──
         const char* md=mode_str(L);
         float bigf=ImGui::GetFontSize()*2.0f; const char* hero = md?md:(L.locked?"LOCKED":"ACQUIRING");
         float hw=fnt->CalcTextSizeA(bigf,FLT_MAX,0,hero).x;
@@ -336,9 +335,13 @@ void draw_content(FFTViewer& v, bool just_opened){
         auto frow=[&](const char* k,const char* val){ ImGui::TextColored(K,"%s",k); ImGui::SameLine(56+PAD); ImGui::TextColored(D,"%s",val); };
         const ElrsRecord& m=L.latest;
         int crcp = m.crc_n? (int)(100.0*m.crc_ok/m.crc_n+0.5) : -1;
-        if(crcp>=0) snprintf(s,sizeof(s),"%s   hop %d/80   CRC %d%%",elrs_rate_name((uint8_t)L.rate_idx),L.nhop,crcp);
-        else        snprintf(s,sizeof(s),"%s   hop %d/80",elrs_rate_name((uint8_t)L.rate_idx),L.nhop);
-        if(L.rc.has_rc){ size_t o2=strlen(s); snprintf(s+o2,sizeof(s)-o2,"   %d/s",L.rc.rc_cnt); }
+        const char* lm = m.link_mode==2?"CRSF" : m.link_mode==1?"MAV2" : "--";
+        if(crcp>=0) snprintf(s,sizeof(s),"%s   %s   CRC %d%%",elrs_rate_name((uint8_t)L.rate_idx),lm,crcp);
+        else        snprintf(s,sizeof(s),"%s   %s",elrs_rate_name((uint8_t)L.rate_idx),lm);
+        { double iv = (L.rate_idx<6)? ELRS_RATES[L.rate_idx].iv_ms : 0.0;
+          if(iv>0 && m.crc_n>0){ int exp=(int)(1000.0/iv+0.5);
+              int pct=(int)(100.0*m.crc_ok/ (exp>0?exp:1) +0.5); if(pct>100)pct=100;
+              size_t o2=strlen(s); snprintf(s+o2,sizeof(s)-o2,"   %d%%/s",pct); } }
         frow("Link",s);
         const Phrase* ph = L.locked ? phrase_match(L.u2,L.u3,L.u4,L.u5) : nullptr;
         if(ph) snprintf(s,sizeof(s),"%s   %d,%d,%d,%d,%d,%d   lock %.0f%%",ph->name,

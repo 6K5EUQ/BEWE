@@ -372,6 +372,55 @@ struct MavReasm {
             for(auto& kv:mission){ if(k>=8) break; r.wp_lat[k]=kv.second.first; r.wp_lon[k]=kv.second.second; k++; } r.wp_n=(uint8_t)k; }
     }
 };
+// ── CRSF 링크 모드 하행: stubborn 재조립 → CRSF 프레임(CRC8 0xD5) → 콕핏 필드 ──
+// MAVLink 모드와 달리 DATA 페이로드가 CRSF 텔레메트리 프레임 스트림이다. 구조는 같고
+// (조각 idx 1,2,…,0=끝) 파서만 다르다. 프레임 CRC8 로 오프레임을 거른다 → 자동판별 신뢰.
+struct CrsfReasm {
+    static constexpr int64_t TTL_MS=10000;
+    int cur=1; std::vector<uint8_t> pkg, buf;
+    double lat=0,lon=0; float alt=0, roll=0,pitch=0,yaw=0, volt=0,cur_a=0, gspd=0;
+    int64_t pos_ms=0, att_ms=0, bat_ms=0, vfr_ms=0;
+    long frames_ok=0;
+    static uint8_t crc8(const uint8_t* d, int n){ uint8_t c=0;
+        for(int i=0;i<n;i++){ c^=d[i]; for(int k=0;k<8;k++) c=(c&0x80)?((c<<1)^0xD5):(c<<1); } return c; }
+    void chunk(int idx, const uint8_t* d, int n, int64_t now){
+        if(idx==31){ cur=1; pkg.clear(); return; }
+        if(idx==0 && cur>1){ pkg.insert(pkg.end(),d,d+n);
+            if(pkg.size()>=2 && pkg[0]==0x10 && (size_t)pkg[1]+2<=pkg.size()) stream(&pkg[2],pkg[1],now);
+            cur=1; pkg.clear(); return; }
+        if(idx==cur){ pkg.insert(pkg.end(),d,d+n); cur++; }
+        else if(idx==1){ pkg.assign(d,d+n); cur=2; }
+    }
+    void stream(const uint8_t* d, int n, int64_t now){
+        buf.insert(buf.end(),d,d+n);
+        size_t pos=0;
+        while(pos+4<=buf.size()){
+            uint8_t addr=buf[pos];
+            if(addr!=0xC8 && addr!=0xEA && addr!=0xEE && addr!=0x00){ pos++; continue; }
+            int ln=buf[pos+1]; if(ln<2 || ln>62){ pos++; continue; }
+            size_t end=pos+2+ln; if(end>buf.size()) break;
+            if(crc8(&buf[pos+2], ln-1)!=buf[end-1]){ pos++; continue; }
+            int ft=buf[pos+2]; const uint8_t* pl=&buf[pos+3]; int pn=ln-2;
+            auto be_i32=[&](int o){ return (int32_t)((pl[o]<<24)|(pl[o+1]<<16)|(pl[o+2]<<8)|pl[o+3]); };
+            auto be_u16=[&](int o){ return (uint16_t)((pl[o]<<8)|pl[o+1]); };
+            auto be_i16=[&](int o){ return (int16_t)((pl[o]<<8)|pl[o+1]); };
+            frames_ok++;
+            if(ft==0x02 && pn>=14){ lat=be_i32(0)/1e7; lon=be_i32(4)/1e7; gspd=be_u16(8)/36.f;
+                                    alt=(float)be_u16(12)-1000.f; pos_ms=now; vfr_ms=now; }
+            else if(ft==0x08 && pn>=8){ volt=be_u16(0)/100.f; cur_a=be_u16(2)/100.f; bat_ms=now; }
+            else if(ft==0x1E && pn>=6){ pitch=be_i16(0)/1e4f; roll=be_i16(2)/1e4f; yaw=be_i16(4)/1e4f; att_ms=now; }
+            pos=end;
+        }
+        buf.erase(buf.begin(),buf.begin()+pos);
+        if(buf.size()>1024) buf.erase(buf.begin(),buf.end()-280);
+    }
+    void fill(ElrsRecord& r, int64_t now) const {
+        if(pos_ms && now-pos_ms<TTL_MS){ r.has_pos=1; r.lat=lat; r.lon=lon; r.alt=alt; }
+        if(att_ms && now-att_ms<TTL_MS){ r.has_att=1; r.roll=roll; r.pitch=pitch; r.yaw=yaw; }
+        if(bat_ms && now-bat_ms<TTL_MS){ r.has_bat=1; r.volt=volt; r.cur=cur_a; }
+        if(vfr_ms && now-vfr_ms<TTL_MS){ r.has_vfr=1; r.gspd=gspd; }
+    }
+};
 // RC 언팩 (OTA8 상행): byte0[type2|ack1|pwr3|isHighAux1|isArmed1] + chLow 4×10bit(LSB-first).
 // 16ch 모드에선 isHighAux=1 패킷의 chLow 가 CH9-12 라 CH1-4(AETR)는 isHighAux=0 에서만 읽는다.
 static void rc_unpack(const uint8_t* p, ElrsRecord& rec){
@@ -523,6 +572,8 @@ void worker(FFTViewer& v, int ch_idx){
     std::vector<Boot> boot;
     std::map<uint32_t,std::array<int,9>> tzh;             // 링크 → DATA nonce 끝자리 0 개수 분포 (하행 비율 추정)
     std::unordered_map<uint32_t,MavReasm> mav;            // 링크 → 텔레메트리 재조립 (창 넘어 유지)
+    std::unordered_map<uint32_t,CrsfReasm> crsf;         // 링크 → CRSF 재조립 (자동판별용 병행)
+    std::unordered_map<uint32_t,uint8_t> lmode;          // 링크 → 락된 링크모드 (0=미상 1=MAVLink 2=CRSF)
     std::map<uint32_t,ElrsRecord> acc;                    // 링크 → 1초 누적 레코드
     std::map<uint32_t,std::set<int>> acc_hops;            // 링크 → 1초 고유 홉 채널
     // 추적 모드에선 복조 스레드도 집계를 부르므로 집계·힌트·링크별 누적은 agg_mx 로 묶는다.
@@ -626,9 +677,17 @@ void worker(FFTViewer& v, int ch_idx){
                   double res=p.t/slot-(double)BlindTracker::abs_slot(p.t,nonce,L.c,slot)-L.c;
                   if(fabs(res-H.off_dl)<0.1) H.off_dl+=0.05*(res-H.off_dl); break; } }
             if(R.ota!=13) continue;               // 이하 OTA8(Full) 레이아웃 전용
-            if(dl){ MavReasm& mr=mav[lk];
-                if(typ==1) mr.chunk(payload[0]>>3,payload+1,10,now);       // DATA: 10B
-                else       mr.chunk(payload[0]>>3,payload+5,6,now); }      // LINKSTATS: stats 4B + 6B
+            if(dl){
+                // 링크 모드 자동판별: 미락이면 MAVLink·CRSF 양쪽에 같은 조각을 먹여 보고,
+                // 유효 프레임(MAV CRC_EXTRA / CRSF CRC8)이 LOCK_HITS 넘는 쪽으로 락한다.
+                uint8_t& md=lmode[lk]; MavReasm& mr=mav[lk]; CrsfReasm& cr=crsf[lk];
+                auto feed=[&](int off,int nb){
+                    if(md==0||md==1) mr.chunk(payload[0]>>3,payload+off,nb,now);
+                    if(md==0||md==2) cr.chunk(payload[0]>>3,payload+off,nb,now); };
+                if(typ==1) feed(1,10); else feed(5,6);
+                if(md==0){ const long LOCK_HITS=3;
+                    if(mr.frames_ok>=LOCK_HITS && mr.frames_ok>cr.frames_ok){ md=1; crsf.erase(lk); }
+                    else if(cr.frames_ok>=LOCK_HITS && cr.frames_ok>mr.frames_ok){ md=2; mav.erase(lk); } } }
             else if(typ==0){ rc.rc_cnt++; rc_unpack(payload,rc); }
         }
         bootstrap_uid(slot);
@@ -645,10 +704,14 @@ void worker(FFTViewer& v, int ch_idx){
             for(const auto& L : locked) if(((uint32_t)L.u4<<8|L.u5)==lk) show=true;
             if(!show) continue;
             if(!mav.count(lk) && mav.count(lk^0x80)){ mav[lk]=mav[lk^0x80]; mav.erase(lk^0x80); }
+            if(!crsf.count(lk) && crsf.count(lk^0x80)){ crsf[lk]=crsf[lk^0x80]; crsf.erase(lk^0x80); }
+            if(!lmode.count(lk) && lmode.count(lk^0x80)){ lmode[lk]=lmode[lk^0x80]; lmode.erase(lk^0x80); }
             rc.nhop=(uint16_t)acc_hops[lk].size(); rc.npkt=rc.crc_n;
             int u4=(lk>>8)&0xFF,u5=lk&0xFF;
             for(const auto& L : locked) if(L.u4==u4 && L.u5==u5){ rc.locked=1; rc.uid2=L.u2; rc.uid3=L.u3; rc.lock_q=(uint16_t)(L.q*1000); break; }
-            auto mi=mav.find(lk); if(mi!=mav.end()) mi->second.fill(rc,now);
+            uint8_t md=lmode.count(lk)?lmode[lk]:0; rc.link_mode=md;
+            if(md==2){ auto ci=crsf.find(lk); if(ci!=crsf.end()) ci->second.fill(rc,now); }
+            else { auto mi=mav.find(lk); if(mi!=mav.end()) mi->second.fill(rc,now); }
             host_emit(v, rc);
         }
         acc.clear(); acc_hops.clear();
