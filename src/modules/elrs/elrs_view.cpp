@@ -32,7 +32,8 @@ struct Link {
     ElrsRecord latest; char station[16];
     bool has_pos; double lat, lon; float alt; float yaw_deg;   // 마지막으로 본 위치/방위 (sticky)
     std::vector<float> trail; std::vector<int64_t> trail_t;   // lat,lon 교차 / 수신시각
-    ElrsRecord att, bat, rc, hb, vfr;                         // has_* 가 마지막으로 선 레코드 (sticky)
+    ElrsRecord att, bat, rc, hb, vfr, home, tgt, nav, mc;     // has_* 가 마지막으로 선 레코드 (sticky)
+    std::vector<double> wp_ll;                                // 포착된 경로점 interleaved lat,lon (sticky)
 };
 uint32_t lkey(uint8_t u4,uint8_t u5){ return ((uint32_t)u4<<8)|u5; }
 
@@ -154,6 +155,11 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(m.has_rc)  L.rc=m;
                 if(m.has_hb)  L.hb=m;
                 if(m.has_vfr) L.vfr=m;
+                if(m.has_home) L.home=m;
+                if(m.has_tgt) L.tgt=m;
+                if(m.has_nav) L.nav=m;
+                if(m.has_mc)  L.mc=m;
+                if(m.has_wp){ L.wp_ll.clear(); for(int i=0;i<m.wp_n&&i<8;i++){ L.wp_ll.push_back(m.wp_lat[i]); L.wp_ll.push_back(m.wp_lon[i]); } }
                 if(m.has_att){ float y=m.yaw*57.2958f; y=fmodf(y,360.f); if(y<0) y+=360.f; L.yaw_deg=y; }
                 if(m.locked){ L.locked=1; L.u2=m.uid2; L.u3=m.uid3; L.lock_q=m.lock_q; }
             }
@@ -299,8 +305,12 @@ void draw_content(FFTViewer& v, bool just_opened){
         if(L.att.has_att){ float yw=L.att.yaw*57.2958f; yw=fmodf(yw,360.f); if(yw<0)yw+=360.f;
                            snprintf(s,sizeof(s),"%.0f",yw); bigrow("HDG",s,"\xC2\xB0"); }
         if(L.vfr.has_vfr){ snprintf(s,sizeof(s),"%.1f",L.vfr.gspd); bigrow("SPD",s,"m/s"); }
+        if(L.mc.has_mc){ snprintf(s,sizeof(s),"%d",L.mc.cur_wp); bigrow("WP#",s,""); }
+        if(L.nav.has_nav){ snprintf(s,sizeof(s),"%d",L.nav.wp_dist); bigrow("WPD",s,"m"); }
         if(L.has_pos){ snprintf(s,sizeof(s),"%.5f",L.lat); bigrow("LAT",s,"");
                        snprintf(s,sizeof(s),"%.5f",L.lon); bigrow("LON",s,""); }
+        if(L.home.has_home){ snprintf(s,sizeof(s),"%.5f",L.home.home_lat); bigrow("HLAT",s,"");
+                             snprintf(s,sizeof(s),"%.5f",L.home.home_lon); bigrow("HLON",s,""); }
         // 커서를 값 블록 끝으로
         ImGui::SetCursorScreenPos(ImVec2(px,y)); ImGui::Spacing();
         // ── 스틱 2칸 (중앙) ──
@@ -395,8 +405,24 @@ void draw_content(FFTViewer& v, bool just_opened){
         }
         for(size_t i=0;i<stns.size();i++) stns[i].name=stn_names[i].c_str();
     }
+    // 선택 드론의 의도 오버레이: 홈(242)·타깃(87)·경로점(73) 마커 + 점선 경로
+    static std::vector<modview_map::MapMarker> mk; static std::vector<modview_map::MapPath> mpaths;
+    static std::vector<std::string> wplb; static std::vector<double> tgt_line;
+    mk.clear(); mpaths.clear(); wplb.clear(); tgt_line.clear();
+    if(SL){
+        if(SL->home.has_home) mk.push_back({SL->home.home_lat,SL->home.home_lon,IM_COL32(90,230,120,255),0,"HOME"});
+        int wn=(int)(SL->wp_ll.size()/2);
+        if(wn>=2){ mpaths.push_back({SL->wp_ll.data(),wn,IM_COL32(235,205,70,200),true,1.6f});   // 계획경로(노랑 점선)
+            wplb.reserve(wn);
+            for(int i=0;i<wn;i++) wplb.push_back(std::to_string(i));
+            for(int i=0;i<wn;i++){ bool cur=SL->mc.has_mc && SL->mc.cur_wp==(uint16_t)i;
+                mk.push_back({SL->wp_ll[2*i],SL->wp_ll[2*i+1], cur?IM_COL32(255,170,40,255):IM_COL32(235,205,70,230),2,wplb[i].c_str()}); } }
+        if(SL->tgt.has_tgt){ mk.push_back({SL->tgt.tgt_lat,SL->tgt.tgt_lon,IM_COL32(255,140,60,255),1,"TGT"});
+            if(SL->has_pos){ tgt_line={SL->lat,SL->lon,SL->tgt.tgt_lat,SL->tgt.tgt_lon};   // 기체→타깃(주황 점선)
+                mpaths.push_back({tgt_line.data(),2,IM_COL32(255,140,60,200),true,1.6f}); } }
+    }
     mv.show_all_trails=false;
-    auto mres = modview_map::draw_map("##elrs_map", mv, pts, ImVec2(mapw,H), just_opened, &stns, &mlinks);
+    auto mres = modview_map::draw_map("##elrs_map", mv, pts, ImVec2(mapw,H), just_opened, &stns, &mlinks, &mk, &mpaths);
     if(mres.clicked_id){ uint32_t k=(uint32_t)(mres.clicked_id&0xFFFF); sel=(sel==k)?0:k; }
 }
 

@@ -118,6 +118,12 @@ void store_append(const ElrsRecord& m){
                           m.rc_cnt,m.rc[0],m.rc[1],m.rc[2],m.rc[3],m.rc_arm);
     if(m.has_hb)  fprintf(f,",\"hba\":%d,\"apt\":%d,\"cm\":%u",m.armed,m.ap_type,m.custom_mode);
     if(m.has_vfr) fprintf(f,",\"gs\":%.1f",m.gspd);
+    if(m.has_home) fprintf(f,",\"hlat\":%.6f,\"hlon\":%.6f,\"halt\":%.1f",m.home_lat,m.home_lon,m.home_alt);
+    if(m.has_mc) fprintf(f,",\"mw\":%d",m.cur_wp);
+    if(m.has_tgt) fprintf(f,",\"tla\":%.6f,\"tlo\":%.6f,\"tal\":%.1f",m.tgt_lat,m.tgt_lon,m.tgt_alt);
+    if(m.has_nav) fprintf(f,",\"nbr\":%d,\"nwd\":%d",m.nav_brg,m.wp_dist);
+    if(m.has_wp){ fprintf(f,",\"wpn\":%d",m.wp_n);
+        for(int i=0;i<m.wp_n&&i<8;i++) fprintf(f,",\"wa%d\":%.6f,\"wo%d\":%.6f",i,m.wp_lat[i],i,m.wp_lon[i]); }
     fprintf(f,"}\n");
     fflush(f);
 }
@@ -153,6 +159,13 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<ElrsRecord>& out)
             m.rc[2]=(uint16_t)jll(l,"\"rc2\":"); m.rc[3]=(uint16_t)jll(l,"\"rc3\":"); m.rc_arm=(uint8_t)jll(l,"\"arm\":"); }
         if(strstr(l,"\"apt\":")){ m.has_hb=1; m.armed=(uint8_t)jll(l,"\"hba\":"); m.ap_type=(uint8_t)jll(l,"\"apt\":"); m.custom_mode=(uint32_t)jll(l,"\"cm\":"); }
         if(strstr(l,"\"gs\":")){ m.has_vfr=1; m.gspd=(float)jf(l,"\"gs\":"); }
+        if(strstr(l,"\"hlat\":")){ m.has_home=1; m.home_lat=jf(l,"\"hlat\":"); m.home_lon=jf(l,"\"hlon\":"); m.home_alt=(float)jf(l,"\"halt\":"); }
+        if(strstr(l,"\"mw\":")){ m.has_mc=1; m.cur_wp=(uint16_t)jll(l,"\"mw\":"); }
+        if(strstr(l,"\"tla\":")){ m.has_tgt=1; m.tgt_lat=jf(l,"\"tla\":"); m.tgt_lon=jf(l,"\"tlo\":"); m.tgt_alt=(float)jf(l,"\"tal\":"); }
+        if(strstr(l,"\"nbr\":")){ m.has_nav=1; m.nav_brg=(int16_t)jll(l,"\"nbr\":"); m.wp_dist=(uint16_t)jll(l,"\"nwd\":"); }
+        if(strstr(l,"\"wpn\":")){ m.has_wp=1; m.wp_n=(uint8_t)jll(l,"\"wpn\":"); char kb[8];
+            for(int i=0;i<m.wp_n&&i<8;i++){ snprintf(kb,sizeof(kb),"\"wa%d\":",i); m.wp_lat[i]=jf(l,kb);
+                                            snprintf(kb,sizeof(kb),"\"wo%d\":",i); m.wp_lon[i]=jf(l,kb); } }
         out.push_back(m);
     }
 }

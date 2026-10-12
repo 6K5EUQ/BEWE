@@ -29,6 +29,13 @@ struct ElrsRecord {
     // ── 비행상태 (HEARTBEAT) / 속도 (VFR_HUD) ──
     uint8_t  has_hb=0;   uint8_t armed=0, ap_type=0; uint32_t custom_mode=0;  // armed·오토파일럿·모드코드
     uint8_t  has_vfr=0;  float gspd=0;   // 대지속도 m/s
+    // ── 홈/이륙 지점 (HOME_POSITION) — 조종자 위치 근사 ──
+    uint8_t  has_home=0; double home_lat=0, home_lon=0; float home_alt=0;
+    // ── 의도(비행계획·목적지) ──
+    uint8_t  has_mc=0;   uint16_t cur_wp=0;                       // MISSION_CURRENT: 현재 WP seq
+    uint8_t  has_tgt=0;  double tgt_lat=0, tgt_lon=0; float tgt_alt=0;  // POSITION_TARGET_GLOBAL_INT: 명령 목적지
+    uint8_t  has_nav=0;  int16_t nav_brg=0; uint16_t wp_dist=0;   // NAV_CONTROLLER_OUTPUT: 목표방위·거리
+    uint8_t  has_wp=0;   uint8_t wp_n=0; double wp_lat[8]={}, wp_lon[8]={};  // MISSION_ITEM_INT: 경로점(앞 8개)
     // ── 메타 ──
     char     station[16] = {};   // 복조 기지 표시명
 };
@@ -79,6 +86,11 @@ struct __attribute__((packed)) ElrsWireMsg {
     uint8_t  has_rc; uint16_t rc_cnt; uint16_t rc[4]; uint8_t rc_arm;
     uint8_t  has_hb; uint8_t armed, ap_type; uint32_t custom_mode;
     uint8_t  has_vfr; float gspd;
+    uint8_t  has_home; double home_lat, home_lon; float home_alt;
+    uint8_t  has_mc; uint16_t cur_wp;
+    uint8_t  has_tgt; double tgt_lat, tgt_lon; float tgt_alt;
+    uint8_t  has_nav; int16_t nav_brg; uint16_t wp_dist;
+    uint8_t  has_wp; uint8_t wp_n; double wp_lat[8], wp_lon[8];
 };
 
 inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
@@ -93,6 +105,11 @@ inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
     w.has_rc=m.has_rc; w.rc_cnt=m.rc_cnt; for(int i=0;i<4;i++) w.rc[i]=m.rc[i]; w.rc_arm=m.rc_arm;
     w.has_hb=m.has_hb; w.armed=m.armed; w.ap_type=m.ap_type; w.custom_mode=m.custom_mode;
     w.has_vfr=m.has_vfr; w.gspd=m.gspd;
+    w.has_home=m.has_home; w.home_lat=m.home_lat; w.home_lon=m.home_lon; w.home_alt=m.home_alt;
+    w.has_mc=m.has_mc; w.cur_wp=m.cur_wp;
+    w.has_tgt=m.has_tgt; w.tgt_lat=m.tgt_lat; w.tgt_lon=m.tgt_lon; w.tgt_alt=m.tgt_alt;
+    w.has_nav=m.has_nav; w.nav_brg=m.nav_brg; w.wp_dist=m.wp_dist;
+    w.has_wp=m.has_wp; w.wp_n=m.wp_n; for(int i=0;i<8;i++){ w.wp_lat[i]=m.wp_lat[i]; w.wp_lon[i]=m.wp_lon[i]; }
 }
 inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m = ElrsRecord{};
@@ -106,4 +123,9 @@ inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m.has_rc=w.has_rc; m.rc_cnt=w.rc_cnt; for(int i=0;i<4;i++) m.rc[i]=w.rc[i]; m.rc_arm=w.rc_arm;
     m.has_hb=w.has_hb; m.armed=w.armed; m.ap_type=w.ap_type; m.custom_mode=w.custom_mode;
     m.has_vfr=w.has_vfr; m.gspd=w.gspd;
+    m.has_home=w.has_home; m.home_lat=w.home_lat; m.home_lon=w.home_lon; m.home_alt=w.home_alt;
+    m.has_mc=w.has_mc; m.cur_wp=w.cur_wp;
+    m.has_tgt=w.has_tgt; m.tgt_lat=w.tgt_lat; m.tgt_lon=w.tgt_lon; m.tgt_alt=w.tgt_alt;
+    m.has_nav=w.has_nav; m.nav_brg=w.nav_brg; m.wp_dist=w.wp_dist;
+    m.has_wp=w.has_wp; m.wp_n=w.wp_n; for(int i=0;i<8;i++){ m.wp_lat[i]=w.wp_lat[i]; m.wp_lon[i]=w.wp_lon[i]; }
 }

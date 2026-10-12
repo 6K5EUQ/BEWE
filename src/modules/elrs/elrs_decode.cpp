@@ -291,10 +291,14 @@ static bool link_uses_channel(const BlindTracker::Link& L, double t, double slot
 // 조각 하나라도 놓친 패키지는 통째 폐기 — 스트림 구멍은 MAVLink CRC 가 걸러낸다. OTA8 전용.
 struct MavReasm {
     static constexpr int64_t TTL_MS=10000;           // 이보다 오래된 값은 레코드에 싣지 않는다
+    static constexpr int64_t HOME_TTL_MS=60000;      // 홈은 정적·저빈도 전송 → 길게 유지
     int cur=1; std::vector<uint8_t> pkg, buf;
     double lat=0,lon=0; float alt=0, roll=0,pitch=0,yaw=0, volt=0,cur_a=0, gspd=0;
+    double hlat=0,hlon=0; float halt=0;
     uint32_t custom_mode=0; uint8_t ap_type=0, armed=0;
-    int64_t pos_ms=0, gpi_ms=0, att_ms=0, bat_ms=0, hb_ms=0, vfr_ms=0;   // gpi=GLOBAL_POSITION_INT(융합 고도 우선)
+    uint16_t cur_wp=0; double tlat=0,tlon=0; float talt=0; int16_t nbrg=0; uint16_t wpdist=0;
+    std::map<uint16_t,std::pair<double,double>> mission;   // seq → (lat,lon), 전송 포착 시 누적
+    int64_t pos_ms=0, gpi_ms=0, att_ms=0, bat_ms=0, hb_ms=0, vfr_ms=0, home_ms=0, mc_ms=0, tgt_ms=0, nav_ms=0, mi_ms=0;   // gpi=GLOBAL_POSITION_INT(융합 고도 우선)
     long frames_ok=0, frames_bad=0;
 
     void chunk(int idx, const uint8_t* d, int n, int64_t now){
@@ -313,6 +317,11 @@ struct MavReasm {
         switch(id){ case 0: ex=50;  full=9;  return true;  case 1: ex=124; full=43; return true;
                     case 24: ex=24; full=52; return true;  case 30: ex=39; full=28; return true;
                     case 33: ex=104; full=28; return true; case 74: ex=20; full=20; return true;
+                    case 242: ex=104; full=52; return true;   // HOME_POSITION
+                    case 42: ex=28; full=18; return true;   // MISSION_CURRENT
+                    case 62: ex=183; full=26; return true;  // NAV_CONTROLLER_OUTPUT
+                    case 73: ex=38; full=38; return true;   // MISSION_ITEM_INT
+                    case 87: ex=150; full=51; return true;  // POSITION_TARGET_GLOBAL_INT
                     default: return false; } }
     void stream(const uint8_t* d, int n, int64_t now){
         buf.insert(buf.end(),d,d+n);
@@ -338,6 +347,12 @@ struct MavReasm {
             else if(id==0){ uint32_t cm; memcpy(&cm,pl,4); custom_mode=cm; ap_type=pl[5];
                             armed=(pl[6]&0x80)?1:0; hb_ms=now; }        // HEARTBEAT: custom_mode·autopilot·base_mode
             else if(id==74){ gspd=f32(4); vfr_ms=now; }                 // VFR_HUD: 대지속도(f32 offset 4)
+            else if(id==242){ if(i32(0)||i32(4)){ hlat=i32(0)/1e7; hlon=i32(4)/1e7; halt=i32(8)/1000.f; home_ms=now; } }  // HOME_POSITION: 이륙점≈조종자
+            else if(id==42){ cur_wp=u16(0); mc_ms=now; }                                  // MISSION_CURRENT: 현재 WP seq
+            else if(id==62){ nbrg=i16(22); wpdist=u16(24); nav_ms=now; }                   // NAV_CONTROLLER_OUTPUT: 목표방위·거리
+            else if(id==87){ if(i32(4)||i32(8)){ tlat=i32(4)/1e7; tlon=i32(8)/1e7; talt=f32(12); tgt_ms=now; } }  // POS_TARGET: 명령 목적지
+            else if(id==73){ if(i32(16)||i32(20)){ uint16_t seq=u16(28);                   // MISSION_ITEM_INT: 경로점(전송 포착 시)
+                                 if(mission.size()<64) mission[seq]={i32(16)/1e7,i32(20)/1e7}; mi_ms=now; } }
             pos=end;
         }
         buf.erase(buf.begin(),buf.begin()+pos);
@@ -349,6 +364,12 @@ struct MavReasm {
         if(bat_ms && now-bat_ms<TTL_MS){ r.has_bat=1; r.volt=volt; r.cur=cur_a; }
         if(hb_ms && now-hb_ms<TTL_MS){ r.has_hb=1; r.armed=armed; r.ap_type=ap_type; r.custom_mode=custom_mode; }
         if(vfr_ms && now-vfr_ms<TTL_MS){ r.has_vfr=1; r.gspd=gspd; }
+        if(home_ms && now-home_ms<HOME_TTL_MS){ r.has_home=1; r.home_lat=hlat; r.home_lon=hlon; r.home_alt=halt; }
+        if(mc_ms && now-mc_ms<TTL_MS){ r.has_mc=1; r.cur_wp=cur_wp; }
+        if(tgt_ms && now-tgt_ms<TTL_MS){ r.has_tgt=1; r.tgt_lat=tlat; r.tgt_lon=tlon; r.tgt_alt=talt; }
+        if(nav_ms && now-nav_ms<TTL_MS){ r.has_nav=1; r.nav_brg=nbrg; r.wp_dist=wpdist; }
+        if(mi_ms && now-mi_ms<HOME_TTL_MS && !mission.empty()){ r.has_wp=1; int k=0;   // seq 오름차 → 앞 8개
+            for(auto& kv:mission){ if(k>=8) break; r.wp_lat[k]=kv.second.first; r.wp_lon[k]=kv.second.second; k++; } r.wp_n=(uint8_t)k; }
     }
 };
 // RC 언팩 (OTA8 상행): byte0[type2|ack1|pwr3|isHighAux1|isArmed1] + chLow 4×10bit(LSB-first).

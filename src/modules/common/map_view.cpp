@@ -142,7 +142,9 @@ static void fmt_hms_kst(int64_t t_ms, char* out, size_t n){
 
 MapResult draw_map(const char* id, MapView& v, const std::vector<MapPoint>& pts,
                    ImVec2 size, bool do_fit, const std::vector<MapStation>* stations,
-                   const std::vector<MapLink>* links){
+                   const std::vector<MapLink>* links,
+                   const std::vector<MapMarker>* markers,
+                   const std::vector<MapPath>* paths){
     MapResult r{};
     ImGuiIO& io = ImGui::GetIO();
     ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -454,6 +456,35 @@ MapResult draw_map(const char* id, MapView& v, const std::vector<MapPoint>& pts,
                 float t2=std::min(t+dash,len);
                 dl->AddLine(ImVec2(a.x+ux*t,a.y+uy*t), ImVec2(a.x+ux*t2,a.y+uy*t2), IM_COL32(255,120,120,140), 1.0f);
             }
+        }
+    }
+
+    // ── 범용 폴리라인 오버레이 (계획경로·타깃선; 마커 아래) ──
+    auto seg=[&](ImVec2 a, ImVec2 b, ImU32 col, bool dashed, float wd){
+        float dx=b.x-a.x, dy=b.y-a.y, len=std::sqrt(dx*dx+dy*dy); if(len<1.f){ return; }
+        if(!dashed){ dl->AddLine(a,b,col,wd); return; }
+        float ux=dx/len, uy=dy/len; const float dash=7.f, gap=5.f;
+        for(float t=0;t<len;t+=dash+gap){ float t2=std::min(t+dash,len);
+            dl->AddLine(ImVec2(a.x+ux*t,a.y+uy*t),ImVec2(a.x+ux*t2,a.y+uy*t2),col,wd); }
+    };
+    if(paths){
+        for(const MapPath& pp : *paths){ if(!pp.ll||pp.n<2) continue;
+            for(int i=0;i+1<pp.n;i++) seg(LL2PX(pp.ll[2*i],pp.ll[2*i+1]),LL2PX(pp.ll[2*i+2],pp.ll[2*i+3]),pp.color,pp.dashed,pp.width); }
+    }
+    // ── 범용 마커 오버레이 (홈/타깃/웨이포인트) ──
+    if(markers){
+        for(const MapMarker& mk : *markers){
+            ImVec2 s=LL2PX(mk.lat,mk.lon);
+            if(s.x<p0.x||s.x>p1.x||s.y<p0.y||s.y>p1.y) continue;
+            const float r=5.f;
+            if(mk.glyph==0){ dl->AddCircle(s,r+1,mk.color,12,2.f);
+                             dl->AddLine(ImVec2(s.x-r-3,s.y),ImVec2(s.x+r+3,s.y),mk.color,2.f);
+                             dl->AddLine(ImVec2(s.x,s.y-r-3),ImVec2(s.x,s.y+r+3),mk.color,2.f); }
+            else if(mk.glyph==1){ dl->AddLine(ImVec2(s.x-r,s.y-r),ImVec2(s.x+r,s.y+r),mk.color,2.5f);
+                                  dl->AddLine(ImVec2(s.x-r,s.y+r),ImVec2(s.x+r,s.y-r),mk.color,2.5f); }
+            else { dl->AddCircle(s,r,mk.color,12,2.f); }
+            if(mk.label && mk.label[0]){ dl->AddText(ImVec2(s.x+r+3+1,s.y-6+1),IM_COL32(0,0,0,150),mk.label);
+                                         dl->AddText(ImVec2(s.x+r+3,s.y-6),mk.color,mk.label); }
         }
     }
 

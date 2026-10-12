@@ -58,6 +58,11 @@ struct MapStation {
 // 기지→선박 점선 (선택 기지가 수신한 선박 연결). 호출자가 좌표쌍으로 빌드.
 struct MapLink { double lat0,lon0, lat1,lon1; };
 
+// 범용 오버레이 마커 (홈/타깃/웨이포인트). glyph: 0=십자, 1=X, 2=원
+struct MapMarker { double lat=0, lon=0; ImU32 color=IM_COL32(255,255,255,255); int glyph=2; const char* label=nullptr; };
+// 범용 폴리라인 (계획경로·타깃선). ll = interleaved lat,lon (길이 2*n).
+struct MapPath { const double* ll=nullptr; int n=0; ImU32 color=IM_COL32(255,255,255,200); bool dashed=true; float width=1.4f; };
+
 struct MapResult {
     uint64_t clicked_id = 0;       // 이번 프레임 클릭된 선박 마커 id (없으면 0)
     uint64_t hovered_id = 0;
@@ -70,6 +75,8 @@ struct MapResult {
 MapResult draw_map(const char* id, MapView& view, const std::vector<MapPoint>& pts,
                    ImVec2 size = ImVec2(0,0), bool do_fit = false,
                    const std::vector<MapStation>* stations = nullptr,
-                   const std::vector<MapLink>* links = nullptr);
+                   const std::vector<MapLink>* links = nullptr,
+                   const std::vector<MapMarker>* markers = nullptr,
+                   const std::vector<MapPath>* paths = nullptr);
 
 } // namespace modview_map
