@@ -284,6 +284,15 @@ static int link_channel(const BlindTracker::Link& L, long hop){
 static bool link_uses_channel(const BlindTracker::Link& L, double t, double slot, int ch){
     return link_channel(L, link_hop(L,t,slot))==ch;
 }
+// 채널 c 의 baseband 오프셋 — 대역밖이면 ADC aliasing 접힘 적용(복소샘플링은 sr 주기라
+// |off|>sr/2 는 ∓sr 접어 1st Nyquist 로 복구, FFT mod-L bin 이 그 위치를 집는다).
+// |off|>=sr(2차 Nyquist 밖)은 접어도 충돌/불가 → false. (elrs_demod_r.c dehop_off 포팅)
+static bool elrs_fold_off(int c, double cf, double sr, double half, double& off_out){
+    double off=(double)elrs_dsp::channel_hz(c)-cf;
+    if(fabs(off)>half){ if(fabs(off)>=sr) return false;
+                        if(fabs(off)>sr/2) off += off>0?-sr:sr; }
+    off_out=off; return true;
+}
 
 // ── 하행 텔레메트리: stubborn 재조립 → MAVLink2 (CRC 검증) → 콕핏 필드 ─────────
 // 수신기는 FC 시리얼 MAVLink 를 패키지([0x10][len][raw…])로 묶어 조각(packageIndex 1,2,…,0=끝)으로
@@ -538,8 +547,8 @@ void worker(FFTViewer& v, int ch_idx){
     double r=sr*M/L; long H=L/2, Hm=M/2; double half=sr/2-BW/2;
     std::vector<int> chs; std::vector<double> offs;
     auto build_ch=[&](){ chs.clear(); offs.clear();
-        for(int c=0;c<elrs_dsp::FC_N;c++){ double off=elrs_dsp::channel_hz(c)-cf;
-            if(fabs(off)>half) continue; chs.push_back(c); offs.push_back(off); } };
+        for(int c=0;c<elrs_dsp::FC_N;c++){ double off;
+            if(elrs_fold_off(c,cf,sr,half,off)){ chs.push_back(c); offs.push_back(off); } } };
     build_ch();
     if(chs.empty()){ bewe_log_push(0,"ELRS[%d] no channel in band (cf=%.3f MHz SR=%u)\n",ch_idx,cf/1e6,msr);
         if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx); return; }
@@ -824,8 +833,8 @@ void worker(FFTViewer& v, int ch_idx){
                 for(size_t i=0;i<lag; ){
                     double t=tA+(double)i/sr; long k=hop_at(t);
                     size_t ie=std::min(lag,(size_t)std::max<double>((double)i+1,ceil((hop_t(k+1)-tA)*sr)));
-                    int c=link_channel(Lk,k); double f=elrs_dsp::channel_hz(c)-cf;
-                    d.set_freq(f, fabs(f)>half);
+                    int c=link_channel(Lk,k); double f; bool ok=elrs_fold_off(c,cf,sr,half,f);
+                    d.set_freq(ok?f:0.0, !ok);   // 접힘 불가(|off|>=sr) 채널만 mute, 아니면 접힌 오프셋 사용
                     d.push(v.ring.data(),(rp+i)&IQ_RING_MASK,ie-i,t); i=ie; }
                 // 다 모인 홉을 잘라 복조 스레드로: [홉 첫 슬롯-0.25, 다음 홉 첫 슬롯) — 슬롯 구간·홉 전체 구간을 다 덮는다
                 auto nh=next_hop.find(lk);
@@ -837,7 +846,7 @@ void worker(FFTViewer& v, int ch_idx){
                     if(d.jbase+(long)d.bb.size()<jb) break;
                     int c=link_channel(Lk,k);
                     TJob J; J.lk=lk; J.k=k; J.ch=c; J.rate=rate; J.c=Lk.c; J.t0=d.t0+(double)ja/FS_BB;
-                    J.inband=fabs(elrs_dsp::channel_hz(c)-cf)<=half;
+                    { double ff; J.inband=elrs_fold_off(c,cf,sr,half,ff); }   // 접힘 포함 "복구 가능" 여부
                     if(J.inband && jb>ja) J.bb.assign(d.bb.begin()+(ja-d.jbase), d.bb.begin()+(jb-d.jbase));
                     if(!J.bb.empty()){ std::lock_guard<std::mutex> lk2(jmx);
                         if(jq.size()>=64){ jq.pop_front(); dg_drop++; }   // 복조가 0.75s 넘게 밀리면 오래된 홉부터 버린다
