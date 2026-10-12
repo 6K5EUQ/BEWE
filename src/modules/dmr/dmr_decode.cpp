@@ -53,6 +53,7 @@ void worker(FFTViewer& v, int ch_idx){
     // ── 통화별 음성 녹음 (8kHz mono int16 WAV; rec_id = 파일명 키 = 음성레코드에 부착) ──
     FILE*    rec_fp=nullptr; uint64_t rec_frames=0, cur_rec_id=0;
     uint32_t pend_src=0, pend_dst=0; int pend_slot=0;
+    int64_t last_audio_ms=0;   // 마지막 음성 프레임 시각 — 녹음 ID 를 통화 경계 안 레코드에만 붙이는 기준
     bool meta_enc=false;   // 메타 디코더의 현재 통화 암호 판정 (음성 헤더 못 본 늦은 진입용)
     dec.on_record = [&](const DmrRecord& r){
         frames++; DmrRecord m=r; m.ch=ch_idx;
@@ -61,7 +62,11 @@ void worker(FFTViewer& v, int ch_idx){
             if(m.dst_id) pend_dst=m.dst_id;
             if(m.slot>0) pend_slot=m.slot;
             meta_enc = m.enc || (m.svc>=0 && (m.svc&0x40));
-            m.rec_id = cur_rec_id;                        // rec_open 전이면 0
+            // 녹음 ID 는 그 통화 안에서 나온 레코드에만: 헤더(data_type 1)는 새 통화 시작이라 아직 ID 없음,
+            // 음성 활동은 최근 음성 프레임이 있을 때만, 종료 LC 는 통화 직후(6s)까지. 묵은 ID 를 붙이면 다음 통화와 섞인다.
+            { int64_t el = now_ms() - last_audio_ms;
+              bool in_call = m.data_type==2 ? el<6000 : (m.data_type==1 ? false : el<1500);
+              m.rec_id = in_call ? cur_rec_id : 0; }
         }
         host_emit(v, m);
     };
@@ -122,6 +127,7 @@ void worker(FFTViewer& v, int ch_idx){
         int64_t t = now_ms(); int sl = r.slot & 1;
         bool active = act_slot >= 0 && t - last_voice_ms[act_slot] <= 500;
         last_voice_ms[sl] = t;
+        last_audio_ms = t;
         if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; }   // 새 통화 → 새 WAV
         else if(sl != act_slot) return;
         q_frames++; q_err += r.errs2; q_sig += ch.sq_sig.load(std::memory_order_relaxed);

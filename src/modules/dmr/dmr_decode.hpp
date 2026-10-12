@@ -217,9 +217,10 @@ private:
                     m.flco=(int)dmr::bits_to_uint(p96+2,6); m.call_type=dmr_flco_calltype(m.flco);
                     m.dst_id=dmr::bits_to_uint(p96+24,24); m.src_id=dmr::bits_to_uint(p96+48,24);
                     uint8_t lc12[12]; for(int i=0;i<12;i++) lc12[i]=(uint8_t)dmr::bits_to_uint(p96+8*i,8);
-                    if(dmr::rs12_9_ok(lc12, m.data_type==1?0x96:0x99)){   // FID/SVC 는 RS 통과분만 (기존 필드 판정은 그대로)
-                        m.fid=lc12[1]; m.svc=lc12[2]; }
-                    m.crc_ok=false; m.is_voice=true; emit=(m.flco==0x00||m.flco==0x03);
+                    const bool rs_ok = dmr::rs12_9_ok(lc12, m.data_type==1?0x96:0x99);
+                    if(rs_ok){ m.fid=lc12[1]; m.svc=lc12[2]; }
+                    // RS 미통과 LC 는 src/dst 가 쓰레기다 (실측: 실패분 1160건 중 1건만 정상 통화와 일치) — 레코드로 내보내지 않는다
+                    m.crc_ok=false; m.is_voice=true; emit=rs_ok && (m.flco==0x00||m.flco==0x03);
                     if(emit){                        // 현재콜 컨텍스트 기억(음성버스트 활동레코드용)
                         bool enc = pendingEnc_ && (S0 - pendingEncSmp_ < 8.0*VBURST*ol);  // 직전 PI Hdr
                         curEnc_=enc; pendingEnc_=false; m.enc=enc;
@@ -228,6 +229,7 @@ private:
                         curSrc_=m.src_id; curDst_=m.dst_id; curSlot_=m.slot;
                         curCC_=m.color_code; curFlco_=m.flco; curCall_=m.call_type; lastVoiceEmit_=S0;
                         if(m.fid>=0){ curFid_=m.fid; curSvc_=m.svc; }
+                        if(m.data_type==2){ curSrc_=0; curDst_=0; }   // 통화 종료 — 다음 통화 헤더 전까지 묵은 ID 를 음성 레코드에 물리지 않는다
                     }
                 }
             }

@@ -92,6 +92,7 @@ struct Sess {
     int      flco=-1, csbko=-1, dtype=-1;
     bool     voice=false, enc=false, ended=false;   // ended = 종료 신호(Term LC) 또는 통화 요약 수신
     uint64_t rec_id=0; bool no_fetch=false;
+    int      vf=0;                                   // 통화 요약의 AMBE 프레임 수 (x20ms = 실제 통화 길이)
     int      fid=-1, svc=-1, alg=-1, key=-1, dpf=-1, sap=-1, blocks=-1;
     float    q=-1.f;                                 // 통화 요약: AMBE 프레임당 오류
     char     station[24]={}; int ch=0;
@@ -207,34 +208,52 @@ void draw_content(FFTViewer& v, bool just_opened){
             size_t N=snap.size();
             std::vector<Sess> sv; sv.reserve(256);
             std::unordered_map<uint64_t,int> open; open.reserve(512);
+            std::unordered_map<uint64_t,int> ridx; ridx.reserve(512);   // 녹음 ID → 세션 (통화 = 녹음 단위)
             for(size_t i=0;i<N;i++){
                 const DmrRecord& m=snap[i];
-                if(m.vframes>0){                          // 통화 종료 요약 → 같은 녹음 세션에 품질 부착
+                if(m.vframes>0){                          // 통화 종료 요약 → 같은 녹음 세션에 품질·길이 부착
                     if(!m.rec_id) continue;
-                    for(int k=(int)sv.size()-1; k>=0 && k>=(int)sv.size()-64; k--)
-                        if(sv[k].rec_id==m.rec_id){ sv[k].q=m.ambe_err; sv[k].ended=true; break; }
+                    auto rr=ridx.find(m.rec_id);
+                    if(rr!=ridx.end()){ Sess& s2=sv[rr->second]; s2.q=m.ambe_err; s2.ended=true; s2.vf=m.vframes;
+                        if(m.dst_id) s2.tg=m.dst_id; if(m.src_id) s2.src=m.src_id; }   // 요약의 ID 는 음성 구간에서 모은 값 — 같은 시간대 다른 무전기의 종료 LC 보다 정확
                     continue;
                 }
                 if(m.dst_id==0) continue;
+                // Voice LC Header / Term LC 는 RS(12,9) 통과분(fid>=0)만 신원을 믿는다 — 실패분은 src/dst 가 쓰레기라 가짜 TG 를 만든다
+                const bool lc_rec = m.is_voice && (m.data_type==1||m.data_type==2);
+                if(lc_rec && m.fid<0) continue;
                 if(!match(m,filter)) continue;
                 uint64_t key=((uint64_t)m.dst_id<<32) ^ ((uint64_t)m.src_id<<8) ^ (uint64_t)(m.slot&0xFF);
-                auto it=open.find(key); int si=-1;
-                if(it!=open.end() && m.t_ms - sv[it->second].down <= GAP_MS) si=it->second;
+                int si=-1;
+                if(m.rec_id){
+                    // 같은 녹음 ID = 같은 통화 (음성 레코드가 드물어 시간 간격이 길어도 한 통화). 다른 ID 는 절대 합치지 않음.
+                    auto rr=ridx.find(m.rec_id);
+                    if(rr!=ridx.end()) si=rr->second;
+                    else { auto it=open.find(key);   // 녹음 ID 없이 먼저 온 헤더 세션이 있으면 그 통화로 이어받는다
+                           if(it!=open.end() && sv[it->second].rec_id==0 && m.t_ms - sv[it->second].down <= GAP_MS) si=it->second; }
+                } else {
+                    auto it=open.find(key);
+                    if(it!=open.end() && m.t_ms - sv[it->second].down <= GAP_MS) si=it->second;
+                }
                 if(si<0){
                     Sess S; S.tg=m.dst_id; S.src=m.src_id; S.slot=m.slot;
                     S.cc=m.color_code; S.ctype=m.call_type; S.up=S.down=m.t_ms;
+                    if(m.rec_id && (int64_t)m.rec_id < m.t_ms) S.up=(int64_t)m.rec_id;   // 통화 시작 = 녹음 시작
                     S.ch=m.ch; strncpy(S.station, m.station_id, sizeof(S.station)-1);
-                    si=(int)sv.size(); sv.push_back(S); open[key]=si;
+                    si=(int)sv.size(); sv.push_back(S);
                 }
-                Sess& S=sv[si]; S.down=m.t_ms;
+                open[key]=si;
+                Sess& S=sv[si]; if(m.t_ms>S.down) S.down=m.t_ms;
                 if(m.station_id[0]) strncpy(S.station, m.station_id, sizeof(S.station)-1);
                 if(m.color_code>=0) S.cc=m.color_code;
                 if(m.slot>0) S.slot=m.slot;
                 if(m.call_type>=0) S.ctype=m.call_type;
                 if(m.enc) S.enc=true;
-                if(m.rec_id){ S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; }
+                if(m.rec_id){ S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; ridx[m.rec_id]=si; }
                 sess_from(S, m);
             }
+            for(auto& S : sv) if(S.vf>0 && S.rec_id){                 // 실제 통화 구간 = 녹음 시작 + 프레임수 x 20ms (재생 길이와 일치)
+                S.up=(int64_t)S.rec_id; S.down=S.up+(int64_t)S.vf*20; }
             for(auto& S : sv) if(S.down<=S.up && S.ended) S.voice=false;   // 0초(단일 버스트) 통화는 음성 아님
             std::vector<Tg> tv; tv.reserve(128);
             std::unordered_map<uint32_t,int> tidx; tidx.reserve(256);
