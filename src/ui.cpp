@@ -3716,6 +3716,8 @@ void run_streaming_viewer(){
         DopplerView::set_tle_requester([](const std::string& fn)->bool{
             return TleCache::request(fn);
         });
+        // 로그인 성공 직후: 로컬 궤도원소가 하루 넘게 낡았으면 Central 것을 자동으로 당겨 온다.
+        TleCache::sync_if_stale();
         cli->on_db_download_data = [&,db_classify,db_dest_dir](const PktDbDownloadData* d, const uint8_t* data, uint32_t data_len){
             std::string key(d->filename);
             if(d->is_first){
@@ -3757,6 +3759,8 @@ void run_streaming_viewer(){
                 db_dl_active.erase(it);
                 bewe_log_push(2,"[DB] Download done: %s\n", done_path.c_str());
                 DopplerView::note_tle_arrived(std::string(d->filename));
+                if(strncmp(d->filename, "all_", 4) == 0 || strncmp(d->filename, "leo_", 4) == 0)
+                    TleCache::note_arrived(d->filename);
                 if(strncmp(d->filename, "all_", 4) == 0) sat_view_reload();
                 // 완료 표시
                 {
@@ -4092,6 +4096,18 @@ void run_streaming_viewer(){
     while(!glfwWindowShouldClose(win) && !do_logout && !do_main_menu){
         // SIGINT/SIGTERM 받으면 윈도우 닫기 트리거 → 루프 탈출 후 cleanup 경로 거침
         if(g_signal_shutdown.load()) glfwSetWindowShouldClose(win, GLFW_TRUE);
+        {   // TLE 수신 완료 알림 (채팅 한 줄)
+            std::string tdone = TleCache::poll_done();
+            if(!tdone.empty() && v.net_cli){
+                std::lock_guard<std::mutex> lk(v.net_cli->chat_mtx);
+                NetClient::ChatMsg lm{}; lm.is_error=false;
+                strncpy(lm.from, "System", 31); strncpy(lm.msg, tdone.c_str(), 255);
+                if((int)v.net_cli->chat_log.size() >= 200)
+                    v.net_cli->chat_log.erase(v.net_cli->chat_log.begin());
+                v.net_cli->chat_log.push_back(lm);
+                chat_scroll_bottom = true;
+            }
+        }
         // 60fps 캡 (최소화 시 15fps)
         {
             bool iconified = glfwGetWindowAttrib(win, GLFW_ICONIFIED) == GLFW_TRUE;

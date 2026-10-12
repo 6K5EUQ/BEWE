@@ -34,6 +34,14 @@ std::string dir();                              // assets/tle/archive
 std::string newest(const char* prefix);
 // 오늘부터 back_days 일 전까지 없는 것을 Central 에 요청. 요청한 개수 반환.
 int request_recent(const char* prefix, int back_days = 7);
+// 로그인 직후 자동 동기화: 내 최신 스냅샷 날짜가 오늘(UTC)보다 앞서 하루 이상 낡았으면
+// Central 에서 오늘·어제치를 요청한다 (leo/all 각각). 요청한 개수 반환 (0 = 최신이거나 배선 없음).
+int sync_if_stale();
+// 스냅샷 수신 완료를 알린다 (다운로드 완료 핸들러가 부른다).
+void note_arrived(const std::string& filename);
+// 마지막 수신 뒤 잠잠해지면(요청한 날 중 Central 에 없는 건 무응답이라 끝을 알 수 없다)
+// "TLE update done (all_YYYYMMDD)" 한 줄을 돌려주고 비운다. 없으면 빈 문자열. UI 루프에서 폴링.
+std::string poll_done();
 }
 
 void tle_propagate(const TleElem& e, time_t now_utc,

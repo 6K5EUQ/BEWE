@@ -2442,6 +2442,9 @@ void run_cli_host(){
                         v.mission_broadcast_sync();
                         LongWaterfall::request_rotate();
                     }
+                    // Central 접속 직후: 궤도원소가 하루 넘게 낡았으면 자동으로 당겨 온다.
+                    { int n = TleCache::sync_if_stale();
+                      if(n > 0) bewe_log_push(0,"[TLE] stale - %d snapshot(s) requested from Central\n", n); }
                 } else {
                     // 짧은 재시도(위)도 실패 — reconnect_fn 을 그대로 발동시켜 무한
                     // 백그라운드 재시도로 넘긴다. mark_dirty() 는 여기선 무해(어차피

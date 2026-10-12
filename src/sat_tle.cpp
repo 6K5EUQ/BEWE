@@ -1,6 +1,8 @@
 #include "sat_tle.hpp"
 #include "MathTimeLib.h"
 #include <cstdio>
+#include <mutex>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -236,6 +238,53 @@ int request_recent(const char* prefix, int back_days){
         if(g_req(nm)) asked++;
     }
     return asked;
+}
+
+static bool snapshot_stale(const char* prefix){
+    // 이름의 날짜(UTC 자정)가 오늘 UTC 날짜보다 앞서면 24시간 이상 낡은 것이다.
+    const std::string n = newest(prefix);
+    if(n.empty()) return true;
+    const size_t pos = n.rfind('_');
+    if(pos == std::string::npos || n.size() < pos + 9) return true;
+    int y=0, m=0, d=0;
+    if(sscanf(n.c_str()+pos+1, "%4d%2d%2d", &y, &m, &d) != 3) return true;
+    struct tm g{}; g.tm_year=y-1900; g.tm_mon=m-1; g.tm_mday=d;
+    const time_t snap = timegm(&g);
+    return time(nullptr) - snap >= 86400;
+}
+
+int sync_if_stale(){
+    if(!g_req) return 0;
+    int asked = 0;
+    for(const char* pre : {"leo", "all"})
+        if(snapshot_stale(pre)) asked += request_recent(pre, 1);
+    return asked;
+}
+
+static std::mutex g_arr_mtx;
+static std::vector<std::string> g_arrived;
+static int64_t g_arr_last_ms = 0;
+
+static int64_t mono_ms(){
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void note_arrived(const std::string& filename){
+    std::lock_guard<std::mutex> lk(g_arr_mtx);
+    g_arrived.push_back(filename);
+    g_arr_last_ms = mono_ms();
+}
+
+std::string poll_done(){
+    std::lock_guard<std::mutex> lk(g_arr_mtx);
+    if(g_arrived.empty() || mono_ms() - g_arr_last_ms < 2000) return "";
+    std::string newest_nm = g_arrived.front();
+    for(auto& n : g_arrived) if(n > newest_nm) newest_nm = n;
+    g_arrived.clear();
+    size_t dot = newest_nm.rfind('.');
+    if(dot != std::string::npos) newest_nm.resize(dot);
+    return "TLE update done (" + newest_nm + ")";
 }
 
 } // namespace TleCache
