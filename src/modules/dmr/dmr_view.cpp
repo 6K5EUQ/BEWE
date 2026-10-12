@@ -34,7 +34,6 @@ const ImVec4 C_WARN (0.90f,0.80f,0.35f,1.f);
 constexpr int64_t GAP_MS   = 2000;        // 같은 통화로 묶는 연속 버스트 간격
 constexpr int64_t LIVE_MS  = 12000;       // 종료 신호 없이 이 안에 레코드 → 통화 중 (HOST dedup 10s 고려)
 constexpr int64_t WIN_MS   = 60*60*1000;  // 활동 막대 창
-constexpr int64_t QUIET_MS = 120000;      // 통화 목록 조용 구간 구분선
 
 void hms(int64_t ms, char* o){
     time_t t=(time_t)(ms/1000); struct tm tv; KST::to_tm(t,tv);
@@ -264,41 +263,6 @@ void draw_content(FFTViewer& v, bool just_opened){
                       std::chrono::system_clock::now().time_since_epoch()).count();
     auto is_live=[&](const Sess& S){ return !hist && S.voice && !S.ended && now-S.down < LIVE_MS; };
 
-    // ── LIVE 줄: 지금 말하는 통화 / 없으면 마지막 통화 ──
-    if(!hist){
-        const float LH=30.f;
-        ImGui::SetCursorPosX(x0);
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f,0.09f,0.12f,1.f));
-        ImGui::BeginChild("##dmr_live", ImVec2(W,LH), false);
-        ImDrawList* ldl=ImGui::GetWindowDrawList();
-        ImGui::SetCursorPos(ImVec2(12,(LH-th)*0.5f));
-        int shown=0;
-        for(int i=(int)sess.size()-1; i>=0 && i>=(int)sess.size()-200 && shown<3; i--){
-            const Sess& S=sess[i]; if(!is_live(S)) continue;
-            if(shown) ImGui::SameLine(0,32);
-            ImVec2 p=ImGui::GetCursorScreenPos();
-            ldl->AddCircleFilled(ImVec2(p.x+5,p.y+th*0.5f), 4.5f, ImGui::GetColorU32(C_LIVE));
-            ImGui::SetCursorScreenPos(ImVec2(p.x+16,p.y));
-            tg_text("", S.tg, S.ctype);
-            ImGui::SameLine(0,12); ImGui::TextColored(src_col(S.src), "%u", S.src);
-            ImGui::SameLine(0,12); ImGui::TextColored(C_LIVE, "%.1fs", (now-S.up)/1000.0);
-            if(S.emg()||S.enc){ ImGui::SameLine(0,10); if(S.emg()) badge("EMG",C_EMG); if(S.enc) badge("ENC",C_ENC); ImGui::NewLine(); }
-            shown++;
-        }
-        if(!shown){
-            const Sess* L=nullptr;
-            for(int i=(int)sess.size()-1;i>=0;i--) if(sess[i].voice){ L=&sess[i]; break; }
-            ImGui::TextColored(C_FAINT,"IDLE");
-            if(L){
-                char ag[24]; ago_str(now-L->down,ag,sizeof(ag));
-                ImGui::SameLine(0,16); ImGui::TextColored(C_DIM,"last call %s", ag);
-                ImGui::SameLine(0,12); tg_text("", L->tg, L->ctype);
-                ImGui::SameLine(0,10); ImGui::TextColored(src_col(L->src), "%u", L->src);
-                char d[16]; dur_str(L->down-L->up,d,sizeof(d)); ImGui::SameLine(0,10); ImGui::TextColored(C_DIM,"%s",d);
-            }
-        }
-        ImGui::EndChild(); ImGui::PopStyleColor();
-    }
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     float detail_h = focus_idx>=0 ? 64.f : 0.f;
@@ -399,18 +363,16 @@ void draw_content(FFTViewer& v, bool just_opened){
     ImGui::BeginGroup();
     const Tg* ST=nullptr;
     if(has_sel) for(const auto& T : tgs) if(T.tg==sel_tg){ ST=&T; break; }
-    static std::vector<int> rvis; rvis.clear();      // 세션 인덱스, 음수 = 조용 구간 구분선(-1-초)
+    static std::vector<int> rvis; rvis.clear();      // 세션 인덱스
     std::vector<std::pair<uint32_t,int>> top_src;
     ImGui::AlignTextToFramePadding();
     if(ST){
         bool voiced = ST->calls>0 || ST->data;           // 음성/데이터 있는 TG 는 그것만, 없으면 전부
-        const Sess* prev=nullptr;
         std::unordered_map<uint32_t,int> cnt;
         for(int i : ST->si){
             const Sess& S=sess[i];
             if(voiced && !S.voice && !S.data()) continue;
-            if(prev && S.up-prev->down > QUIET_MS) rvis.push_back(-1-(int)std::min<int64_t>((S.up-prev->down)/1000, 2000000000));
-            rvis.push_back(i); prev=&S;
+            rvis.push_back(i);
             if(S.voice) cnt[S.src]++;
         }
         top_src.assign(cnt.begin(), cnt.end());
@@ -435,25 +397,19 @@ void draw_content(FFTViewer& v, bool just_opened){
     } else {
         ImGui::TextColored(C_FAINT, "TG");
     }
-    if(ImGui::BeginTable("##dmr_sess", 7, tf, ImVec2(rightw, upper_h-bar_h))){
+    if(ImGui::BeginTable("##dmr_sess", 6, tf, ImVec2(rightw, upper_h-bar_h))){
         ImGui::TableSetupScrollFreeze(0,1);
         ImGui::TableSetupColumn("Time",  ImGuiTableColumnFlags_WidthFixed, 66);
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 44);   // Play + 품질 점
         ImGui::TableSetupColumn("Src",   ImGuiTableColumnFlags_WidthFixed, 86);
         ImGui::TableSetupColumn("Freq",  ImGuiTableColumnFlags_WidthFixed, 74);
         ImGui::TableSetupColumn("Dur",   ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Slot",  ImGuiTableColumnFlags_WidthFixed, 40);
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 96);
         ImGui::TableHeadersRow();
 
         ImGuiListClipper rc; rc.Begin((int)rvis.size());
         while(rc.Step()) for(int r=rc.DisplayStart;r<rc.DisplayEnd;r++){
             ImGui::TableNextRow();
-            if(rvis[r]<0){                                  // 조용 구간 구분선
-                char g[24]; dur_str((int64_t)(-1-rvis[r])*1000,g,sizeof(g));
-                ImGui::TableSetColumnIndex(0); ImGui::TextColored(C_FAINT,"%s quiet",g);
-                continue;
-            }
             const Sess& S=sess[rvis[r]];
             std::string k=sess_key(S);
             ImGui::TableSetColumnIndex(0);
@@ -536,8 +492,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                   char ty[32]; DmrRecord t{}; t.flco=S.flco; t.csbko=S.csbko; t.data_type=S.dtype; t.sap=S.sap; t.dpf=S.dpf;
                   type_str(t,ty,sizeof(ty)); ImGui::TextColored(C_FAINT,"%s",ty);
               } }
-            ImGui::TableSetColumnIndex(5); if(S.slot>0){ char b[16]; snprintf(b,sizeof(b),"TS%d",S.slot); modview::cell(b,C_FAINT); }
-            ImGui::TableSetColumnIndex(6);
+            ImGui::TableSetColumnIndex(5);
             if(S.emg())  badge("EMG",C_EMG);
             if(S.enc)    badge("ENC",C_ENC);
             if(S.data()) badge("DATA",C_DATA);
