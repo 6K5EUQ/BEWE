@@ -92,6 +92,7 @@ struct Sess {
     int      flco=-1, csbko=-1, dtype=-1;
     bool     voice=false, enc=false, ended=false;   // ended = 종료 신호(Term LC) 또는 통화 요약 수신
     uint64_t rec_id=0; bool no_fetch=false;
+    float    freq=0.f;                               // 채널 중심 MHz
     int      vf=0;                                   // 통화 요약의 AMBE 프레임 수 (x20ms = 실제 통화 길이)
     int      fid=-1, svc=-1, alg=-1, key=-1, dpf=-1, sap=-1, blocks=-1;
     float    q=-1.f;                                 // 통화 요약: AMBE 프레임당 오류
@@ -102,6 +103,7 @@ struct Sess {
 // ── TG: 세션을 dst 별로 묶음 ──
 struct Tg {
     uint32_t tg=0; int ctype=-1, cc=-1, fid=-1;
+    float    freq=0.f;           // 마지막 통화의 채널 중심 MHz
     int      calls=0;            // 음성 통화 수
     int64_t  talk=0, last=0;     // 총 통화시간, 마지막 활동
     bool     enc=false, emg=false, data=false;
@@ -207,50 +209,22 @@ void draw_content(FFTViewer& v, bool just_opened){
         if(do_agg){
             size_t N=snap.size();
             std::vector<Sess> sv; sv.reserve(256);
-            std::unordered_map<uint64_t,int> open; open.reserve(512);
-            std::unordered_map<uint64_t,int> ridx; ridx.reserve(512);   // 녹음 ID → 세션 (통화 = 녹음 단위)
+            // 통화 1건 = 통화 종료 요약 레코드 1건 (음성 녹음이 있는 통화만 기록된다).
+            // LC/CSBK/데이터 헤더/음성 활동 조각은 사람이 읽을 정보가 없어 기록·표시하지 않는다.
+            std::unordered_map<uint64_t,int> ridx; ridx.reserve(512);
             for(size_t i=0;i<N;i++){
                 const DmrRecord& m=snap[i];
-                if(m.vframes>0){                          // 통화 종료 요약 → 같은 녹음 세션에 품질·길이 부착
-                    if(!m.rec_id) continue;
-                    auto rr=ridx.find(m.rec_id);
-                    if(rr!=ridx.end()){ Sess& s2=sv[rr->second]; s2.q=m.ambe_err; s2.ended=true; s2.vf=m.vframes;
-                        if(m.dst_id) s2.tg=m.dst_id; if(m.src_id) s2.src=m.src_id; }   // 요약의 ID 는 음성 구간에서 모은 값 — 같은 시간대 다른 무전기의 종료 LC 보다 정확
-                    continue;
-                }
-                if(m.dst_id==0) continue;
-                // Voice LC Header / Term LC 는 RS(12,9) 통과분(fid>=0)만 신원을 믿는다 — 실패분은 src/dst 가 쓰레기라 가짜 TG 를 만든다
-                const bool lc_rec = m.is_voice && (m.data_type==1||m.data_type==2);
-                if(lc_rec && m.fid<0) continue;
+                if(m.vframes<=0 || !m.rec_id) continue;
+                if(ridx.count(m.rec_id)) continue;
                 if(!match(m,filter)) continue;
-                uint64_t key=((uint64_t)m.dst_id<<32) ^ ((uint64_t)m.src_id<<8) ^ (uint64_t)(m.slot&0xFF);
-                int si=-1;
-                if(m.rec_id){
-                    // 같은 녹음 ID = 같은 통화 (음성 레코드가 드물어 시간 간격이 길어도 한 통화). 다른 ID 는 절대 합치지 않음.
-                    auto rr=ridx.find(m.rec_id);
-                    if(rr!=ridx.end()) si=rr->second;
-                    else { auto it=open.find(key);   // 녹음 ID 없이 먼저 온 헤더 세션이 있으면 그 통화로 이어받는다
-                           if(it!=open.end() && sv[it->second].rec_id==0 && m.t_ms - sv[it->second].down <= GAP_MS) si=it->second; }
-                } else {
-                    auto it=open.find(key);
-                    if(it!=open.end() && m.t_ms - sv[it->second].down <= GAP_MS) si=it->second;
-                }
-                if(si<0){
-                    Sess S; S.tg=m.dst_id; S.src=m.src_id; S.slot=m.slot;
-                    S.cc=m.color_code; S.ctype=m.call_type; S.up=S.down=m.t_ms;
-                    if(m.rec_id && (int64_t)m.rec_id < m.t_ms) S.up=(int64_t)m.rec_id;   // 통화 시작 = 녹음 시작
-                    S.ch=m.ch; strncpy(S.station, m.station_id, sizeof(S.station)-1);
-                    si=(int)sv.size(); sv.push_back(S);
-                }
-                open[key]=si;
-                Sess& S=sv[si]; if(m.t_ms>S.down) S.down=m.t_ms;
-                if(m.station_id[0]) strncpy(S.station, m.station_id, sizeof(S.station)-1);
-                if(m.color_code>=0) S.cc=m.color_code;
-                if(m.slot>0) S.slot=m.slot;
-                if(m.call_type>=0) S.ctype=m.call_type;
-                if(m.enc) S.enc=true;
-                if(m.rec_id){ S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; ridx[m.rec_id]=si; }
+                Sess S; S.tg=m.dst_id; S.src=m.src_id; S.slot=m.slot;
+                S.cc=m.color_code; S.ctype=m.call_type;
+                S.up=S.down=m.t_ms; S.ch=m.ch; S.freq=m.freq;
+                strncpy(S.station, m.station_id, sizeof(S.station)-1);
+                S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; S.vf=m.vframes;
+                S.q=m.ambe_err; S.ended=true; S.enc=m.enc;
                 sess_from(S, m);
+                ridx[m.rec_id]=(int)sv.size(); sv.push_back(S);
             }
             for(auto& S : sv) if(S.vf>0 && S.rec_id){                 // 실제 통화 구간 = 녹음 시작 + 프레임수 x 20ms (재생 길이와 일치)
                 S.up=(int64_t)S.rec_id; S.down=S.up+(int64_t)S.vf*20; }
@@ -266,14 +240,15 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(S.voice){ T.calls++; T.talk+=S.down-S.up; }
                 T.enc|=S.enc; T.emg|=S.emg(); T.data|=S.data();
                 if(S.fid>=0) T.fid=S.fid;
-                if(S.down>=T.last){ T.last=S.down; T.cc=S.cc; T.ctype=S.ctype; }
+                if(S.down>=T.last){ T.last=S.down; T.cc=S.cc; T.ctype=S.ctype; T.freq=S.freq; }
             }
             if(!show_all) tv.erase(std::remove_if(tv.begin(),tv.end(),[](const Tg& T){ return T.calls==0 && !T.data; }), tv.end());
             auto cmp=[&](const Tg& a,const Tg& b)->int{
                 switch(gsort_col){
                     case 0:  return a.tg<b.tg?-1:(a.tg>b.tg?1:0);
-                    case 3:  return a.calls-b.calls;
-                    case 4:  return a.talk<b.talk?-1:(a.talk>b.talk?1:0);
+                    case 1:  return a.freq<b.freq?-1:(a.freq>b.freq?1:0);
+                    case 4:  return a.calls-b.calls;
+                    case 5:  return a.talk<b.talk?-1:(a.talk>b.talk?1:0);
                     default: return a.last<b.last?-1:(a.last>b.last?1:0);   // Activity / Last
                 }
             };
@@ -345,15 +320,16 @@ void draw_content(FFTViewer& v, bool just_opened){
     ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM,"TALKGROUPS"); ImGui::SameLine(0,8);
     ImGui::TextColored(C_FAINT,"%d",(int)tgs.size()); ImGui::SameLine(0,16);
     ImGui::Checkbox("All##dmr_all",&show_all);
-    if(ImGui::BeginTable("##dmr_tg", 6, tf, ImVec2(tw, upper_h-bar_h))){
+    if(ImGui::BeginTable("##dmr_tg", 7, tf, ImVec2(tw, upper_h-bar_h))){
         ImGui::TableSetupScrollFreeze(1,1);
         ImGui::TableSetupColumn("TG",       ImGuiTableColumnFlags_WidthFixed, 112);
+        ImGui::TableSetupColumn("Freq",     ImGuiTableColumnFlags_WidthFixed, 74);
         ImGui::TableSetupColumn("Activity", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Last",     ImGuiTableColumnFlags_WidthFixed, 64);
         ImGui::TableSetupColumn("Calls",    ImGuiTableColumnFlags_WidthFixed, 44);
         ImGui::TableSetupColumn("Talk",     ImGuiTableColumnFlags_WidthFixed, 64);
         ImGui::TableSetupColumn("",         ImGuiTableColumnFlags_WidthFixed, 96);
-        modview::sortable_headers(6, gsort_col, gsort_asc, 0);
+        modview::sortable_headers(7, gsort_col, gsort_asc, 0);
 
         ImGuiListClipper clip; clip.Begin((int)tgs.size());
         while(clip.Step()) for(int r=clip.DisplayStart;r<clip.DisplayEnd;r++){
@@ -372,10 +348,14 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::SetCursorPos(rp);
             { ImVec2 sp=ImGui::GetCursorScreenPos();
               if(live) dl->AddCircleFilled(ImVec2(sp.x+5,sp.y+th*0.5f), 3.5f, ImGui::GetColorU32(C_LIVE)); }
-            ImGui::SetCursorPos(ImVec2(rp.x+14, rp.y));
-            tg_text("", T.tg, T.ctype);
-            // col1: 최근 60분 활동 막대 (통화 1건 = 1칸; 암호 주황, 비상 빨강, 데이터 청록)
+            { char tb[24]; snprintf(tb,sizeof(tb),"%s%u",T.ctype==1?"->":"",T.tg);
+              float tw0=ImGui::CalcTextSize(tb).x, cw0=ImGui::GetContentRegionAvail().x;
+              ImGui::SetCursorPos(ImVec2(rp.x+std::max(14.f,(cw0-tw0)*0.5f), rp.y));
+              ImGui::TextColored(T.ctype==1?C_PRIV:C_TG,"%s",tb); }
             ImGui::TableSetColumnIndex(1);
+            { char fb[16]; if(T.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",T.freq); else snprintf(fb,sizeof(fb),"-"); modview::cell(fb, T.freq>0.f?C_TEXT:C_FAINT); }
+            // col1: 최근 60분 활동 막대 (통화 1건 = 1칸; 암호 주황, 비상 빨강, 데이터 청록)
+            ImGui::TableSetColumnIndex(2);
             { ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x;
               ImVec2 a(p.x, p.y+2), b(p.x+w, p.y+th-2);
               dl->AddRectFilled(a, b, IM_COL32(32,36,44,255), 2.f);
@@ -392,10 +372,10 @@ void draw_content(FFTViewer& v, bool just_opened){
               }
               ImGui::Dummy(ImVec2(w,th)); }
             char b[24];
-            ImGui::TableSetColumnIndex(2); ago_str(now-T.last,b,sizeof(b)); modview::cell(b, live?C_LIVE:C_TEXT);
-            ImGui::TableSetColumnIndex(3); if(T.calls){ snprintf(b,sizeof(b),"%d",T.calls); modview::cell(b); } else modview::cell("-",C_FAINT);
-            ImGui::TableSetColumnIndex(4); if(T.calls){ dur_str(T.talk,b,sizeof(b)); modview::cell(b); } else modview::cell("-",C_FAINT);
-            ImGui::TableSetColumnIndex(5);
+            ImGui::TableSetColumnIndex(3); ago_str(now-T.last,b,sizeof(b)); modview::cell(b, live?C_LIVE:C_TEXT);
+            ImGui::TableSetColumnIndex(4); if(T.calls){ snprintf(b,sizeof(b),"%d",T.calls); modview::cell(b); } else modview::cell("-",C_FAINT);
+            ImGui::TableSetColumnIndex(5); if(T.calls){ dur_str(T.talk,b,sizeof(b)); modview::cell(b); } else modview::cell("-",C_FAINT);
+            ImGui::TableSetColumnIndex(6);
             if(T.emg)  badge("EMG",C_EMG);
             if(T.enc)  badge("ENC",C_ENC);
             if(T.data) badge("DATA",C_DATA);
@@ -455,11 +435,12 @@ void draw_content(FFTViewer& v, bool just_opened){
     } else {
         ImGui::TextColored(C_FAINT, "TG");
     }
-    if(ImGui::BeginTable("##dmr_sess", 6, tf, ImVec2(rightw, upper_h-bar_h))){
+    if(ImGui::BeginTable("##dmr_sess", 7, tf, ImVec2(rightw, upper_h-bar_h))){
         ImGui::TableSetupScrollFreeze(0,1);
         ImGui::TableSetupColumn("Time",  ImGuiTableColumnFlags_WidthFixed, 66);
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 44);   // Play + 품질 점
         ImGui::TableSetupColumn("Src",   ImGuiTableColumnFlags_WidthFixed, 86);
+        ImGui::TableSetupColumn("Freq",  ImGuiTableColumnFlags_WidthFixed, 74);
         ImGui::TableSetupColumn("Dur",   ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Slot",  ImGuiTableColumnFlags_WidthFixed, 40);
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 96);
@@ -483,7 +464,9 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(sel.empty()){ focus_key.clear(); focus_idx=-1; } else { focus_key=k; focus_idx=rvis[r]; }
             }
             ImGui::SetCursorPos(rp);
-            char up[12]; hms(S.up,up); ImGui::TextColored(C_DIM,"%s",up);
+            char up[12]; hms(S.up,up);
+            ImGui::SetCursorPos(ImVec2(rp.x+std::max(0.f,(ImGui::GetContentRegionAvail().x-ImGui::CalcTextSize(up).x)*0.5f), rp.y));
+            ImGui::TextColored(C_DIM,"%s",up);
             // col1: Play / 품질 점
             ImGui::TableSetColumnIndex(1);
             std::string rpath; int rst=0; bool playing=false;
@@ -528,10 +511,14 @@ void draw_content(FFTViewer& v, bool just_opened){
             // col2: 화자
             ImGui::TableSetColumnIndex(2);
             { ImVec2 p=ImGui::GetCursorScreenPos(); ImVec4 c=src_col(S.src);
-              dl->AddRectFilled(ImVec2(p.x,p.y+3), ImVec2(p.x+9,p.y+12), ImGui::GetColorU32(c), 2.f);
-              ImGui::SetCursorScreenPos(ImVec2(p.x+14,p.y)); ImGui::TextColored(c,"%u",S.src); }
-            // col3: 길이 막대 (재생 중이면 진행 막대, 음성 아니면 종류)
+              char sb[16]; snprintf(sb,sizeof(sb),"%u",S.src);
+              float ox=std::max(0.f,(ImGui::GetContentRegionAvail().x-(14.f+ImGui::CalcTextSize(sb).x))*0.5f);
+              dl->AddRectFilled(ImVec2(p.x+ox,p.y+3), ImVec2(p.x+ox+9,p.y+12), ImGui::GetColorU32(c), 2.f);
+              ImGui::SetCursorScreenPos(ImVec2(p.x+ox+14,p.y)); ImGui::TextColored(c,"%s",sb); }
             ImGui::TableSetColumnIndex(3);
+            { char fb[16]; if(S.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",S.freq); else snprintf(fb,sizeof(fb),"-"); modview::cell(fb, S.freq>0.f?C_TEXT:C_FAINT); }
+            // col3: 길이 막대 (재생 중이면 진행 막대, 음성 아니면 종류)
+            ImGui::TableSetColumnIndex(4);
             { ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x-70; if(w<20) w=20;
               bool lv=is_live(S); int64_t du = lv ? now-S.up : S.down-S.up;
               ImVec4 c=src_col(S.src);
@@ -549,8 +536,8 @@ void draw_content(FFTViewer& v, bool just_opened){
                   char ty[32]; DmrRecord t{}; t.flco=S.flco; t.csbko=S.csbko; t.data_type=S.dtype; t.sap=S.sap; t.dpf=S.dpf;
                   type_str(t,ty,sizeof(ty)); ImGui::TextColored(C_FAINT,"%s",ty);
               } }
-            ImGui::TableSetColumnIndex(4); if(S.slot>0){ char b[16]; snprintf(b,sizeof(b),"TS%d",S.slot); modview::cell(b,C_FAINT); }
-            ImGui::TableSetColumnIndex(5);
+            ImGui::TableSetColumnIndex(5); if(S.slot>0){ char b[16]; snprintf(b,sizeof(b),"TS%d",S.slot); modview::cell(b,C_FAINT); }
+            ImGui::TableSetColumnIndex(6);
             if(S.emg())  badge("EMG",C_EMG);
             if(S.enc)    badge("ENC",C_ENC);
             if(S.data()) badge("DATA",C_DATA);
