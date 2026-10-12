@@ -20,6 +20,8 @@
 #include <array>
 #include <mutex>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <cstring>
 
 namespace elrs_mod {
@@ -47,28 +49,15 @@ static RateCfg make_cfg(int i){
     c.N=1<<R.sf; c.NSYM=c.N*OSAMP; return c;
 }
 
-struct Pkt { int ch; double t; std::vector<int> sym; };   // sym.size()=npay
-
-typedef std::vector<std::pair<long,long>> Spans;   // baseband 샘플 구간 [b0,b1)
-// bb 구간 → 필요한 FFT 블록 [jlo,jhi] (채널라이저·포워드 FFT 공용 — 둘이 같은 블록을 봐야 한다)
-static void span_blocks(const std::pair<long,long>& s, double r, long ny, long Hm, long nblk, long& jlo, long& jhi){
-    long y0=std::max(0L,(long)floor(s.first*r/FS_BB)), y1=std::min(ny-1,(long)ceil(s.second*r/FS_BB)+1);
-    jlo=y0/Hm; jhi=std::min(nblk-1,y1/Hm);
-}
+struct Pkt { int ch; double t; double df=0; std::vector<int> sym; };   // sym.size()=npay, df=CFO 스윕 결과(Hz)
 
 // ── 채널라이저(overlap-save FFT 필터뱅크) 1채널 추출 ─────────────────────────
-// spans 가 있으면(de-hop) 그 구간에 필요한 블록만 역FFT 하고 그 구간 bb 만 채운다. 구간 앞뒤
-// guard 는 0 으로 — 디처프 창(앞 2심볼·뒤 WLEN)이 이전 창/채널의 잔여 샘플을 읽지 않게.
 static void channelize(const fftwf_complex* spec, long nblk, long L, long M, long H, long Hm,
                        double off, double sr, long ny, long nbb, double r,
                        const float* mask, fftwf_plan pi, fftwf_complex* tb,
-                       fftwf_complex* y, cd* bb, const Spans* spans=nullptr, long g0=0, long g1=0){
+                       fftwf_complex* y, cd* bb){
     long k0=lround(off*L/sr);
-    static thread_local std::vector<char> need;
-    if(spans){ need.assign(nblk,0);
-        for(auto& s : *spans){ long jlo,jhi; span_blocks(s,r,ny,Hm,nblk,jlo,jhi); for(long j=jlo;j<=jhi;j++) need[j]=1; } }
     for(long j=0;j<nblk;j++){
-        if(spans && !need[j]) continue;
         const fftwf_complex* sp=spec+j*L;
         for(long m=0;m<M;m++){ long mm=m<M/2?m:m-M, kk=((k0+mm)%L+L)%L;
             tb[m][0]=sp[kk][0]*mask[m]; tb[m][1]=sp[kk][1]*mask[m]; }
@@ -77,29 +66,22 @@ static void channelize(const fftwf_complex* spec, long nblk, long L, long M, lon
         for(long n=0;n<Hm;n++){ float a=tb[M/4+n][0],b=tb[M/4+n][1];
             y[j*Hm+n][0]=a*cr-b*ci; y[j*Hm+n][1]=a*ci+b*cr; }
     }
-    auto interp=[&](long j0,long j1){ for(long j=j0;j<j1;j++){ double sp=j*r/FS_BB; long i0=(long)sp; double fr=sp-i0;
+    for(long j=0;j<nbb;j++){ double sp=j*r/FS_BB; long i0=(long)sp; double fr=sp-i0;
         if(i0+1>=ny) bb[j]=cd(0,0);
-        else bb[j]=cd(y[i0][0]*(1-fr)+y[i0+1][0]*fr, y[i0][1]*(1-fr)+y[i0+1][1]*fr); } };
-    if(!spans){ interp(0,nbb); return; }
-    for(auto& s : *spans){
-        std::fill(bb+std::max(0L,s.first-g0), bb+s.first, cd(0,0));
-        std::fill(bb+s.second, bb+std::min(nbb,s.second+g1), cd(0,0)); }
-    for(auto& s : *spans) interp(s.first,s.second);
+        else bb[j]=cd(y[i0][0]*(1-fr)+y[i0+1][0]*fr, y[i0][1]*(1-fr)+y[i0+1][1]*fr); }
 }
 
 // 한 채널 baseband 심볼 블록 에너지 (디텍터 grid 와 동일)
-static void block_energy(const cd* bb, long nbb, int NSYM, double* pw, const Spans* spans=nullptr){
+static void block_energy(const cd* bb, long nbb, int NSYM, double* pw){
     long nb=nbb/NSYM;
-    auto run=[&](long b0,long b1){ for(long b=b0;b<b1;b++){ double e=0; for(int k=0;k<NSYM;k++) e+=std::norm(bb[b*NSYM+k]); pw[b]=e; } };
-    if(!spans){ run(0,nb); return; }
-    std::fill(pw,pw+nb,0.0);   // 구간 밖 = 0 → 임계 미달로 건너뜀
-    for(auto& s : *spans) run((s.first+NSYM-1)/NSYM, std::min(nb,s.second/NSYM));
+    for(long b=0;b<nb;b++){ double e=0; for(int k=0;k<NSYM;k++) e+=std::norm(bb[b*NSYM+k]); pw[b]=e; }
 }
 
 // ── 1채널 baseband 버스트 디처프 (SF 가변, win 누출게이트) ───────────────────
 static void demod_channel(const cd* bb, long nbb, int ch, double t0,
                           const elrs_dsp::Chirp& chp, const RateCfg& R,
-                          const double* win, const double* pw_pre, std::vector<Pkt>& out, bool spans=false){
+                          const double* win, const double* pw_pre, std::vector<Pkt>& out,
+                          const double* cfo_hint=nullptr){   // 추적: 링크·방향별 CFO 를 알면 그 ±1 스텝만 스윕
     const int NSYM=chp.NSYM, N=chp.N, NPAY=R.npay, NPRE=R.npre;
     const int    SFD_K0=4, SFD_K1=26;              // SFD/다운처프 심볼 탐색 범위 [4,26)
     const double SNR_MIN=6.0;                      // 심볼 dechirp SNR 게이트
@@ -112,11 +94,9 @@ static void demod_channel(const cd* bb, long nbb, int ch, double t0,
     // 블록 에너지는 passA 가 이미 계산(pw_pre) — 재계산 않고 그대로 쓴다. tmp=임계용 복사본.
     const double* pw=pw_pre;
     static thread_local std::vector<double> tmp; if((long)tmp.size()<nsym_blk) tmp.resize(nsym_blk);
-    double pmax=0; long nt=0;
-    for(long b=0;b<nsym_blk;b++){ double e=pw[b]; if(spans && e==0) continue; tmp[nt++]=e; if(e>pmax)pmax=e; }
-    if(nt==0) return;
-    std::nth_element(tmp.begin(),tmp.begin()+nt/10,tmp.begin()+nt);   // de-hop: 구간 안 블록만으로 바닥 추정
-    double thr=tmp[nt/10]*THR_MULT; if(thr<pmax*1e-6) thr=pmax*1e-6;
+    double pmax=0; for(long b=0;b<nsym_blk;b++){ double e=pw[b]; tmp[b]=e; if(e>pmax)pmax=e; }
+    std::nth_element(tmp.begin(),tmp.begin()+nsym_blk/10,tmp.begin()+nsym_blk);
+    double thr=tmp[nsym_blk/10]*THR_MULT; if(thr<pmax*1e-6) thr=pmax*1e-6;
     const long WLEN=NSYM*(NPRE+NPAY+24);
     static thread_local std::vector<cd> dw; if((long)dw.size()<WLEN) dw.resize(WLEN);
     auto derot=[&](const cd* src,long n,double df){ cd ph(1,0), w=std::exp(cd(0,-2*M_PI*df/FS_BB));
@@ -145,10 +125,12 @@ static void demod_channel(const cd* bb, long nbb, int ch, double t0,
               if(qq>bestq){ bestq=qq; found=st; bup=bq; } } }
         if(found<0){ b++; continue; }
         { long st1=found;
-          for(double df=-CFO_MAX; df<=CFO_MAX; df+=CFO_STEP){ derot(bb+base,wlen,df);
+          const double d0=cfo_hint?*cfo_hint-CFO_STEP:-CFO_MAX, d1=cfo_hint?*cfo_hint+CFO_STEP:CFO_MAX;
+          for(double df=d0; df<=d1+1e-6; df+=CFO_STEP){ derot(bb+base,wlen,df);
             for(long st=st1-2; st<=st1+2 && st+NSYM*8<wlen; st++){ if(st<0) continue; int b0=0; double q=pre_q(st,b0);
                 if(q>bestq){ bestq=q; bestdf=df; found=st; bup=b0; } } } }
         derot(bb+base,wlen,bestdf);
+        const double df_sweep=bestdf;
         int bdn=-1; double sbest=0;
         for(int k=SFD_K0;k<SFD_K1;k++){ long p0=found+(long)k*NSYM; if(p0+2*NSYM>wlen) break;
             double s1,s2; int d1=chp.dechirp(&dw[p0],chp.dn.data(),&s1), d2=chp.dechirp(&dw[p0+NSYM],chp.dn.data(),&s2);
@@ -167,7 +149,7 @@ static void demod_channel(const cd* bb, long nbb, int ch, double t0,
         int prebin=0; for(int k=1;k<N;k++) if(hist[k]>hist[prebin]) prebin=k;
         long ds=grid+(long)((kd+PAYLOAD_OFF)*NSYM);
         if(kd<0||ds+NSYM*NPAY>wlen){ b++; continue; }
-        Pkt p; p.ch=ch; p.t=t0+(double)(base+grid)/FS_BB; p.sym.resize(NPAY);
+        Pkt p; p.ch=ch; p.t=t0+(double)(base+grid)/FS_BB; p.df=df_sweep; p.sym.resize(NPAY);
         for(int s=0;s<NPAY;s++){ int bn=chp.dechirp(&dw[ds+s*NSYM],chp.up.data(),nullptr);
             p.sym[s]=((bn-prebin)%N+N)%N; }
         out.push_back(std::move(p));
@@ -279,9 +261,9 @@ struct BlindTracker {
         std::set<std::pair<int,int>> bt; { std::lock_guard<std::mutex> lk(mx); bt=boot; }
         busy.store(true);
         std::thread([this,todo,slot,bt](){
-            for(auto& td:todo){ auto key=td.first; int u2,u3,off; double c;
+            for(auto& td:todo){ auto key=td.first; int u2=0,u3=0,off=0; double c=0;
                 double q=recover(td.second,key.first,key.second,slot,false,u2,u3,off,c);
-                if(bt.count(key)){ int a2,a3,aoff; double ac;   // MSB 모호 — 반대 극성도 시드로 판정
+                if(bt.count(key)){ int a2=0,a3=0,aoff=0; double ac=0;   // MSB 모호 — 반대 극성도 시드로 판정
                     double qa=recover(td.second,key.first,key.second^0x80,slot,true,a2,a3,aoff,ac);
                     if(qa>q){ q=qa; u2=a2; u3=a3; off=aoff; c=ac; key.second^=0x80; } }
                 if(q>=0.70){ Link L; L.u2=u2;L.u3=u3;L.u4=key.first;L.u5=key.second;L.q=q;L.seq_off=off;L.c=c;
@@ -393,6 +375,68 @@ static int detect_rate(const cd* win, long K, double sr, const RateCfg cfg[6]){
     return best;
 }
 
+// ── 락 추적 DDC ─────────────────────────────────────────────────────────────
+// 락이 서면 링크의 홉 순서·슬롯 시각을 알므로 광대역 필터뱅크 대신 그 순간의 채널 1개만 스트리밍으로
+// 내린다: NCO 믹싱 → CIC 4단 1/16(정수 모듈로 산술) → FIR 63탭(채널 선택) → FS_BB 선형 리샘플.
+// 출력 j 의 시각 = t0 + j/FS_BB (CIC·FIR 군지연은 상수라 링크 슬롯 오프셋 c 에 흡수된다).
+struct TrackDdc {
+    static constexpr int R=16, NS=4, NTAP=63;
+    double sr=0, step=0, t0=0; bool started=false;
+    float h[NTAP];
+    uint64_t ii[NS], iq[NS], ci[NS], cq[NS]; int dec=0;
+    float fi[2*NTAP], fq[2*NTAP]; int fp=0;       // FIR 이력 (이중 링 — 연속 내적)
+    float pr=1, pq=0, wr=1, wq=0; double fcur=0; bool mute=true; int rn=0;   // NCO 회전자 (std::complex 곱은 NaN 검사 경로라 느리다)
+    cd yprev{0,0}; long ny=0; double ypos=0;      // 리샘플: ypos = 다음 출력의 y 인덱스
+    std::vector<cd> bb; long jbase=0;             // FS_BB 출력, bb[0] 의 출력 인덱스
+    void init(double sr_){
+        sr=sr_; double ry=sr/R; step=ry/FS_BB;
+        double fc=700e3/ry, sum=0;                // 통과 ±406k 신호, 인접 채널(1MHz) 억압
+        for(int k=0;k<NTAP;k++){ double m=k-(NTAP-1)/2.0, x=2*fc*m;
+            double sn = m==0 ? 1.0 : sin(M_PI*x)/(M_PI*x);
+            double bw = 0.42-0.5*cos(2*M_PI*k/(NTAP-1))+0.08*cos(4*M_PI*k/(NTAP-1));
+            h[k]=(float)(2*fc*sn*bw); sum+=h[k]; }
+        for(float& x : h) x=(float)(x/sum);
+        reset();
+    }
+    void reset(){
+        memset(ii,0,sizeof ii); memset(iq,0,sizeof iq); memset(ci,0,sizeof ci); memset(cq,0,sizeof cq); dec=0;
+        memset(fi,0,sizeof fi); memset(fq,0,sizeof fq); fp=0;
+        pr=1; pq=0; rn=0; mute=true; fcur=0; yprev=cd(0,0); ny=0; ypos=0; bb.clear(); jbase=0; started=false;
+    }
+    void set_freq(double f, bool m){ mute=m; if(f!=fcur){ fcur=f; double a=-2*M_PI*f/sr; wr=(float)cos(a); wq=(float)sin(a); } }
+    double t_end() const { return t0+(double)(jbase+(long)bb.size())/FS_BB; }
+    void push(const int16_t* ring, size_t rp, size_t n, double t_first){
+        if(!started){ t0=t_first; started=true; }
+        const float g=1.0f/(65536.0f*8.0f);       // CIC 이득 R^NS=2^16, 정수화 ×8
+        for(size_t s=0;s<n;s++){
+            size_t pos=(rp+s)&IQ_RING_MASK;
+            float xr=ring[pos*2], xq=ring[pos*2+1], mr=0, mq=0;
+            if(!mute){ mr=xr*pr-xq*pq; mq=xr*pq+xq*pr; }
+            float t2=pr*wr-pq*wq; pq=pr*wq+pq*wr; pr=t2;
+            if(++rn==1024){ float g2=1.0f/std::sqrt(pr*pr+pq*pq); pr*=g2; pq*=g2; rn=0; }
+            uint64_t a=(uint64_t)(int64_t)lrintf(mr*8.0f), b=(uint64_t)(int64_t)lrintf(mq*8.0f);
+            ii[0]+=a; ii[1]+=ii[0]; ii[2]+=ii[1]; ii[3]+=ii[2];
+            iq[0]+=b; iq[1]+=iq[0]; iq[2]+=iq[1]; iq[3]+=iq[2];
+            if(++dec<R) continue;
+            dec=0;
+            uint64_t yi=ii[3], yq=iq[3];
+            for(int k=0;k<NS;k++){ uint64_t t=yi-ci[k]; ci[k]=yi; yi=t; t=yq-cq[k]; cq[k]=yq; yq=t; }
+            fi[fp]=fi[fp+NTAP]=(float)(int64_t)yi*g; fq[fp]=fq[fp+NTAP]=(float)(int64_t)yq*g;
+            if(++fp==NTAP) fp=0;
+            const float* hi=fi+fp; const float* hq=fq+fp;
+            float a0=0,a1=0,a2=0,a3=0,b0=0,b1=0,b2=0,b3=0; int k=0;   // 누산기 4개 — 벡터화·의존성 분리
+            for(; k+4<=NTAP; k+=4){ a0+=h[k]*hi[k]; a1+=h[k+1]*hi[k+1]; a2+=h[k+2]*hi[k+2]; a3+=h[k+3]*hi[k+3];
+                                    b0+=h[k]*hq[k]; b1+=h[k+1]*hq[k+1]; b2+=h[k+2]*hq[k+2]; b3+=h[k+3]*hq[k+3]; }
+            for(; k<NTAP; k++){ a0+=h[k]*hi[k]; b0+=h[k]*hq[k]; }
+            cd y(a0+a1+a2+a3, b0+b1+b2+b3);
+            if(ny>0) while(ypos<=(double)ny){ double fr=ypos-(double)(ny-1); bb.push_back(yprev*(1-fr)+y*fr); ypos+=step; }
+            yprev=y; ny++;
+        }
+    }
+    void trim(long j){ if(j<=jbase) return; long k=std::min<long>(j-jbase,(long)bb.size());
+        bb.erase(bb.begin(),bb.begin()+k); jbase+=k; }
+};
+
 void worker(FFTViewer& v, int ch_idx){
     Channel& ch = v.channels[ch_idx];
     uint32_t msr = v.header.sample_rate;
@@ -453,153 +497,54 @@ void worker(FFTViewer& v, int ch_idx){
     std::unordered_map<uint32_t,MavReasm> mav;            // 링크 → 텔레메트리 재조립 (창 넘어 유지)
     std::map<uint32_t,ElrsRecord> acc;                    // 링크 → 1초 누적 레코드
     std::map<uint32_t,std::set<int>> acc_hops;            // 링크 → 1초 고유 홉 채널
-    int64_t last_emit=now_ms(), dg_t=now_ms(); long dg_win=0, dg_skip=0, dg_pk=0, dg_ok=0, dg_ms=0;
-    int good_rate=-1; int64_t good_ms=0;                  // 마지막으로 CRC 통과를 낸 레이트·시각
+    // 추적 모드에선 복조 스레드도 집계를 부르므로 집계·힌트·링크별 누적은 agg_mx 로 묶는다.
+    std::mutex agg_mx;
+    int64_t last_emit=now_ms(), dg_t=now_ms(); long dg_win=0, dg_skip=0, dg_ms=0;
+    std::atomic<long> dg_pk{0}, dg_ok{0}, dg_hop{0}, dg_drop{0}, dg_dem_us{0};   // dg_dem_us = 복조 스레드 처리 시간
+    double dg_trk=0;                                      // 추적 DDC 처리 시간(s)
+    std::atomic<int> good_rate{-1}; std::atomic<int64_t> good_ms{0};   // 마지막으로 CRC 통과를 낸 레이트·시각
 
     bewe_log_push(0,"ELRS[%d] start: cf=%.3f MHz SR=%u L=%ld M=%ld r=%.0f %zu ch NT=%d (6 rates)\n",
         ch_idx, cf/1e6, msr, L, M, r, chs.size(), NT);
 
-    const long WIN=K+H;                 // FFT 가 win[j*H+k], j<nblk,k<L → 최대 (nblk-1)*H+L-1 = K+H-1
-    std::vector<cd> win(WIN); size_t fill=0;
-    const size_t MAX_LAG=ring_max_lag(msr, v.hw.burst_samples);
-    std::atomic<size_t>& my_rp=worker_rp(ch_idx); my_rp.store(v.ring_wp.load());
-    uint64_t sample_ctr=0;
-    // 시각 기준: 창 처리(수백 ms) 동안 ring(수십 ms)이 추월당하므로 샘플 수만으론 시각을 이을 수 없다.
-    // 새 구간(fill==0)을 시작할 때마다 벽시계로 앵커 — 구간 안은 샘플 클럭, 구간 사이는 nonce 가 정렬.
-    double t_anchor=0, last_read=steady_s(); uint64_t ctr_anchor=0;
-    bool force_full=false;              // de-hop 예측이 빗나간 창 다음엔 전대역 재탐색
-    bool hold_prev=false;
-    int wincnt=0;                       // 워커 지역 (static 금지 — 채널마다 워커가 공유되면 레이스)
+    // ── SYNC 없이 UID4,5 찾기: 진짜 링크 패킷은 hi(=UID4) 가 같고 lo=UID5^nonce 에서 nonce 가
+    // 슬롯마다 1씩 는다. hi 다수결 → UID5 후보 중 nonce 증가가 시각차와 맞는 것을 고른다.
+    // 잡음 복호는 hi·lo 가 무작위라 다수결·연속성 둘 다 못 넘는다.
+    auto bootstrap_uid=[&](double slot){
+        if(boot.empty()) return;
+        double newest=boot.back().t;
+        boot.erase(std::remove_if(boot.begin(),boot.end(),[&](const Boot& b){ return newest-b.t>2.0; }),boot.end());
+        int cnt[256]={0}; for(auto& b:boot) cnt[b.hi]++;
+        int u4=(int)(std::max_element(cnt,cnt+256)-cnt); if(cnt[u4]<30) return;
+        std::vector<Boot> sel; for(auto& b:boot) if(b.hi==u4) sel.push_back(b);
+        std::sort(sel.begin(),sel.end(),[](const Boot& a,const Boot& b){ return a.t<b.t; });
+        // u5 와 u5^0x80 은 nonce 차분이 같아 늘 동률 — 쌍으로 묶어 비교하고 극성은 FHSS 복구가 정한다.
+        // 인접 쌍은 nonce 차가 1 이라 XOR 이 거의 안 갈린다 → 여러 원거리 간격 쌍으로 자리올림을 많이 태운다.
+        int n=(int)sel.size(), np=0, sc[128]={0};
+        for(int div=2; div<=5; div++){ int g=n/div;
+            for(int i=0;i+g<n;i++){ const Boot &a=sel[i], &b=sel[i+g]; long ds=lround((b.t-a.t)/slot); np++;
+                for(int u5=0;u5<128;u5++) if((((b.lo^u5)-(a.lo^u5))&0xFF)==(ds&0xFF)) sc[u5]++; } }
+        int best=(int)(std::max_element(sc,sc+128)-sc), second=0;
+        for(int u=0;u<128;u++) if(u!=best && sc[u]>second) second=sc[u];
+        if(sc[best]<0.9*np || second>0.7*np) return;
+        tracker.add_boot(u4,best);
+        boot.erase(std::remove_if(boot.begin(),boot.end(),[&](const Boot& b){ return b.hi==u4; }),boot.end());
+    };
 
-    while(!worker_stop_req(ch_idx) && !v.sdr_stream_error.load() && ch.filter_active){
-        bool hold=ch.dem_paused.load(std::memory_order_relaxed);
-        if(hold!=hold_prev){ bewe_mod_host_ch_hold(ch_idx,hold); if(hold){ fill=0; tracker.reset_time(); } hold_prev=hold; }
-        if(hold){ my_rp.store(v.ring_wp.load(std::memory_order_acquire),std::memory_order_release);
-            std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
-        { uint64_t cur=v.live_cf_hz.load(std::memory_order_acquire);
-          if((double)cur!=cf){ cf=(double)cur; fill=0; build_ch(); } }
-        size_t wp=v.ring_wp.load(std::memory_order_acquire), rp=my_rp.load(std::memory_order_relaxed);
-        size_t lag=(wp-rp)&IQ_RING_MASK;
-        double now_s=steady_s();
-        // 마지막 읽기 이후 MAX_LAG 넘게 흘렀으면 ring 이 한 바퀴 이상 돌았을 수 있다(lag 는 mask 라 못 본다).
-        if(lag>MAX_LAG || (now_s-last_read)*sr>(double)MAX_LAG){ size_t keep=ring_keep_after_lag(msr, v.hw.burst_samples);
-            rp=(wp-keep)&IQ_RING_MASK; my_rp.store(rp,std::memory_order_release); fill=0; lag=(wp-rp)&IQ_RING_MASK; dg_skip++; }
-        last_read=now_s;
-        if(lag==0){ std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
-        if(fill==0){ t_anchor=now_s-(double)lag/sr; ctr_anchor=sample_ctr; }   // rp 샘플의 수신 시각
-        size_t avail=std::min<size_t>(lag,(size_t)WIN-fill);
-        for(size_t s=0;s<avail;s++){ size_t pos=(rp+s)&IQ_RING_MASK;
-            win[fill+s]=cd(v.ring[pos*2]*inv_scale, v.ring[pos*2+1]*inv_scale); }
-        fill+=avail; my_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release); sample_ctr+=avail;
-        if(fill<(size_t)WIN) continue;
-        wincnt++;
-        int64_t wt0=now_ms();
+    // ── 링크별 추적 힌트: 방향별 CFO(송신기·수신기 수정 오차가 다르다) 최근 16개 중앙값 + 하행 버스트
+    //    시작 오프셋(슬롯, 상행 기준). 추적 복조가 이걸로 CFO 스윕·버스트 탐색 범위를 좁힌다.
+    struct LinkHint {
+        double df[2][16]={}; int n[2]={0,0}, w[2]={0,0}; double off_dl=-0.097; int miss=0;
+        void add(int d,double x){ df[d][w[d]]=x; w[d]=(w[d]+1)%16; if(n[d]<16) n[d]++; }
+        bool get(int d,double& x) const { if(n[d]<4) return false; double t[16]; std::copy(df[d],df[d]+n[d],t);
+            std::nth_element(t,t+n[d]/2,t+n[d]); x=t[n[d]/2]; return true; }
+    };
+    std::map<uint32_t,LinkHint> hints;
 
-        double t0=t_anchor+(double)(sample_ctr-WIN+P-ctr_anchor)/sr;
-
-        // 레이트: 최근 2초 안에 CRC 통과를 낸 값이 있으면 그걸 쓴다 — 저SNR 에서 포락선 감지가 흔들리면
-        // 홉 주기가 틀어져 de-hop 예측이 통째로 빗나간다. 끊기면(송신 레이트 변경 등) 다시 감지.
-        int rate = (good_rate>=0 && now_ms()-good_ms<2000) ? good_rate : detect_rate(win.data(), K, sr, cfg);
+    // ── 링크별 집계 (UID4,5 키). SYNC 로 UID4,5, 블라인드로 UID2,3, DATA→MAVLink, RC→조종 ──
+    auto aggregate_links=[&](std::vector<Pkt>& pkts, int rate, const std::vector<BlindTracker::Link>& snap, bool trk){
         const RateCfg& R=cfg[rate]; const elrs_dsp::Chirp& CH=chp[rate]; const elrs_dsp::CrLi& CR=crli[rate];
-        double slot = R.iv_ms/1000.0, hop_s = HOP_SLOTS*slot;   // 홉 dwell = 4 슬롯
-
-        // 락된 링크 스냅샷 (창 1회; 이후 디코드는 락 없이 이 스냅샷만 참조 — 비동기 복구와 분리)
-        std::vector<BlindTracker::Link> snap = tracker.snapshot();
-
-        // ── 스캔 대상 채널 선택: 락 전/8창(2s)마다=전대역 탐색, 그 외=de-hop(예측 홉만, 경량) ──
-        // 예측 채널 = seq[(hop + seq_off) % SEQ]. seq_off 는 블라인드 복구가 정렬해 Link 에 저장.
-        // de-hop 은 채널만 고르는 게 아니라 그 채널을 쓰는 홉 구간(±1 슬롯)만 처리한다 — 한 채널은
-        // 창(0.25s) 안에서 홉 1~2개(12ms)만 쓰이므로 채널라이즈·포워드FFT·복조가 그 구간으로 준다.
-        std::vector<size_t> scanci;
-        std::vector<Spans> spn(chs.size());
-        bool dehop = !snap.empty() && (wincnt%8!=0) && !force_full;
-        force_full=false;
-        if(dehop){
-            int chci[elrs_dsp::FC_N]; std::fill(chci,chci+elrs_dsp::FC_N,-1);
-            for(size_t ci=0;ci<chs.size();ci++) chci[chs[ci]]=(int)ci;
-            for(const auto& L : snap)
-                for(long hop=link_hop(L,t0,slot)-1; hop<=link_hop(L,t0+SEG_S,slot)+1; hop++){
-                    int c=link_channel(L,hop); if(c<0||c>=elrs_dsp::FC_N||chci[c]<0) continue;
-                    double ts=((double)hop*HOP_SLOTS+L.c)*slot;   // 홉 첫 슬롯 시각
-                    long b0=std::max(0L,lround((ts-slot-t0)*FS_BB)), b1=std::min(nbb,lround((ts+hop_s+slot-t0)*FS_BB));
-                    if(b1>b0) spn[chci[c]].push_back({b0,b1}); }
-            for(size_t ci=0;ci<chs.size();ci++){ Spans& v=spn[ci]; if(v.empty()) continue;
-                std::sort(v.begin(),v.end()); Spans m{v[0]};
-                for(size_t k=1;k<v.size();k++){ if(v[k].first<=m.back().second) m.back().second=std::max(m.back().second,v[k].second); else m.push_back(v[k]); }
-                v.swap(m); scanci.push_back(ci); }
-        }
-        if(scanci.empty()){ dehop=false; for(size_t ci=0;ci<chs.size();ci++) scanci.push_back(ci); }
-        std::vector<char> fneed;
-        if(dehop){ fneed.assign(nblk,0);
-            for(size_t ci : scanci) for(auto& s : spn[ci]){ long jlo,jhi; span_blocks(s,r,ny,Hm,nblk,jlo,jhi); for(long j=jlo;j<=jhi;j++) fneed[j]=1; } }
-        const long G0=3L*CH.NSYM, G1=(long)CH.NSYM*(R.npre+R.npay+24);   // 디처프 창이 구간 밖으로 뻗는 폭
-
-        // ── 포워드 FFT (블록 단위 멀티스레드; per-thread xin, plan 은 distinct 배열에 thread-safe) ──
-        { std::vector<std::thread> th; long per=(nblk+NT-1)/NT;
-          auto fwd=[&](int t){ for(long j=t*per; j<std::min((long)nblk,(long)(t+1)*per); j++){
-              if(dehop && !fneed[j]) continue;
-              fftwf_complex* xi=xins[t];
-              for(long k=0;k<L;k++){ xi[k][0]=(float)win[j*H+k].real(); xi[k][1]=(float)win[j*H+k].imag(); }
-              fftwf_execute_dft(pf,xi,spec+j*L); } };
-          for(int t=0;t<NT;t++){ if((long)t*per>=nblk) break; th.emplace_back(fwd,t); }
-          for(auto& x:th) x.join(); }
-        // ── pass A: 채널별 블록 에너지 → 블록별 최대(win) [누출 게이트용]. baseband 는 POOL 에 보존 ──
-        long nsym_blk=nbb/CH.NSYM; size_t NSC=scanci.size();
-        std::vector<double> Emat(NSC*nsym_blk), winmax(nsym_blk,0);
-        auto passA=[&](int t,size_t i0,size_t i1){ for(size_t i=i0;i<i1;i++){ size_t ci=scanci[i];
-            cd* bb = (i<(size_t)POOL)? pool[i].data() : bbs[t].data();
-            const Spans* sp=dehop?&spn[ci]:nullptr;
-            channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb,sp,G0,G1);
-            block_energy(bb,nbb,CH.NSYM,&Emat[i*nsym_blk],sp); } };
-        { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
-          for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passA,t,i0,i1); }
-          for(auto& x:th) x.join(); }
-        for(long b=0;b<nsym_blk;b++){ double mx=0; for(size_t i=0;i<NSC;i++){ double e=Emat[i*nsym_blk+b]; if(e>mx)mx=e; } winmax[b]=mx; }
-        // ── pass B: 디처프 → 패킷. POOL 에 있는 채널은 passA baseband 재사용(재채널라이즈 생략) ──
-        std::vector<std::vector<Pkt>> perT(NT);
-        auto passB=[&](int t,size_t i0,size_t i1){ for(size_t i=i0;i<i1;i++){ size_t ci=scanci[i];
-            cd* bb;
-            if(i<(size_t)POOL) bb=pool[i].data();
-            const Spans* sp=dehop?&spn[ci]:nullptr;
-            if(i>=(size_t)POOL){ bb=bbs[t].data(); channelize(spec,nblk,L,M,H,Hm,offs[ci],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb,sp,G0,G1); }
-            demod_channel(bb,nbb,chs[ci],t0,CH,R,winmax.data(),&Emat[i*nsym_blk],perT[t],dehop); } };
-        { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
-          for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passB,t,i0,i1); }
-          for(auto& x:th) x.join(); }
-        std::vector<Pkt> pkts; for(auto& pv:perT) for(auto& p:pv) pkts.push_back(std::move(p));
-        dedup(pkts); dg_win++; dg_pk+=(long)pkts.size();
-        if(dehop && pkts.empty()) force_full=true;
-
-        // 창 overlap: 코어 C 만큼 전진 → 마지막 (WIN-C)=P+Q+H 샘플을 앞으로 당긴다 (연속성·t0 정합)
-        size_t carry=(size_t)(WIN-C);
-        if(fill>=carry){ std::memmove(win.data(), win.data()+(fill-carry), carry*sizeof(cd)); fill=carry; }
-        else fill=0;
-
-        // ── 링크별 집계 (UID4,5 키). SYNC 로 UID4,5, 블라인드로 UID2,3, DATA→MAVLink, RC→조종 ──
-        // SYNC 없이 UID4,5 찾기: 진짜 링크 패킷은 hi(=UID4) 가 같고 lo=UID5^nonce 에서 nonce 가
-        // 슬롯마다 1씩 는다. hi 다수결 → UID5 256 후보 중 nonce 증가가 시각차와 맞는 것을 고른다.
-        // 잡음 복호는 hi·lo 가 무작위라 다수결·연속성 둘 다 못 넘는다.
-        auto bootstrap_uid=[&](double slot){
-            if(boot.empty()) return;
-            double newest=boot.back().t;
-            boot.erase(std::remove_if(boot.begin(),boot.end(),[&](const Boot& b){ return newest-b.t>2.0; }),boot.end());
-            int cnt[256]={0}; for(auto& b:boot) cnt[b.hi]++;
-            int u4=(int)(std::max_element(cnt,cnt+256)-cnt); if(cnt[u4]<30) return;
-            std::vector<Boot> sel; for(auto& b:boot) if(b.hi==u4) sel.push_back(b);
-            std::sort(sel.begin(),sel.end(),[](const Boot& a,const Boot& b){ return a.t<b.t; });
-            // u5 와 u5^0x80 은 nonce 차분이 같아 늘 동률 — 쌍으로 묶어 비교하고 극성은 FHSS 복구가 정한다.
-            // 인접 쌍은 nonce 차가 1 이라 XOR 이 거의 안 갈린다 → 여러 원거리 간격 쌍으로 자리올림을 많이 태운다.
-            int n=(int)sel.size(), np=0, sc[128]={0};
-            for(int div=2; div<=5; div++){ int g=n/div;
-                for(int i=0;i+g<n;i++){ const Boot &a=sel[i], &b=sel[i+g]; long ds=lround((b.t-a.t)/slot); np++;
-                    for(int u5=0;u5<128;u5++) if((((b.lo^u5)-(a.lo^u5))&0xFF)==(ds&0xFF)) sc[u5]++; } }
-            int best=(int)(std::max_element(sc,sc+128)-sc), second=0;
-            for(int u=0;u<128;u++) if(u!=best && sc[u]>second) second=sc[u];
-            if(sc[best]<0.9*np || second>0.7*np) return;
-            tracker.add_boot(u4,best);
-            boot.erase(std::remove_if(boot.begin(),boot.end(),[&](const Boot& b){ return b.hi==u4; }),boot.end());
-        };
-        auto aggregate_links=[&](){
+        double slot=R.iv_ms/1000.0;
         std::vector<BlindTracker::Hop> hopobs;
         std::vector<uint8_t> O(R.npay*R.sf); uint8_t payload[16];
         int64_t now=now_ms();
@@ -634,52 +579,252 @@ void worker(FFTViewer& v, int ch_idx){
             rc.crc_ok++; dg_ok++; good_rate=rate; good_ms=now; uint32_t lk=((uint32_t)u4<<8)|u5;
             if(typ==2) nonce=payload[2];
             hopobs.push_back({p.t,p.ch,nonce,lk}); acc_hops[lk].insert(p.ch);
-            tracker.track(u4,u5,p.t,nonce,slot);
-            if(typ==2){ int r=(payload[4]>>1)&7;   // newTlmRatio = enum-TLM_RATIO_NO_TLM → 1:2^(8-r), 0=텔레 없음
-                tracker.add_sync(u4,u5, r==0?1:(1<<(8-r))); continue; }
-            if(R.ota!=13) continue;               // 이하 OTA8(Full) 레이아웃 전용
+            if(typ==2){ int r2=(payload[4]>>1)&7;   // newTlmRatio = enum-TLM_RATIO_NO_TLM → 1:2^(8-r), 0=텔레 없음
+                hints[lk].add(0,p.df);
+                tracker.track(u4,u5,p.t,nonce,slot);  // SYNC 는 송신기(상행)
+                tracker.add_sync(u4,u5, r2==0?1:(1<<(8-r2))); continue; }
             int denom=0; for(const auto& c : cands) if(c.u4==u4 && c.u5==u5){ denom=c.denom; break; }
             if(!denom && typ==1){   // SYNC 전: 하행 DATA 는 nonce%denom==0 → 끝자리 0 개수 하한이 log2(denom)
                 auto& h=tzh[lk]; int tz=0; while(tz<8 && !((nonce>>tz)&1)) tz++; h[tz]++;
                 int tot=0; for(int x:h) tot+=x;
-                if(tot>=30){ int k=8, acc=0; for(; k>0; k--){ acc+=h[k]; if(acc>=0.95*tot) break; }
+                if(tot>=30){ int k=8, a2=0; for(; k>0; k--){ a2+=h[k]; if(a2>=0.95*tot) break; }
                     if(k>=1) tracker.set_denom_if_unknown(u4,u5,1<<k); } }
             // 하행 = 텔레 슬롯(nonce%denom==0). 비율 미상이면 DATA 만 하행으로 본다 (RC 오인 방지).
             bool dl = denom>1 ? (nonce%denom==0) : (typ==1);
+            // 슬롯 오프셋은 상행 버스트로만 따라간다 — 하행은 수신기 송신이라 ~0.1 슬롯 앞서 섞으면 흔들린다.
+            if(!dl) tracker.track(u4,u5,p.t,nonce,slot);
+            { LinkHint& H=hints[lk]; H.add(dl?1:0,p.df);
+              if(trk && dl) for(const auto& L : snap) if(L.u4==u4 && L.u5==u5){   // 하행 오프셋은 추적(정밀 시각)에서만 학습
+                  double res=p.t/slot-(double)BlindTracker::abs_slot(p.t,nonce,L.c,slot)-L.c;
+                  if(fabs(res-H.off_dl)<0.1) H.off_dl+=0.05*(res-H.off_dl); break; } }
+            if(R.ota!=13) continue;               // 이하 OTA8(Full) 레이아웃 전용
             if(dl){ MavReasm& mr=mav[lk];
                 if(typ==1) mr.chunk(payload[0]>>3,payload+1,10,now);       // DATA: 10B
                 else       mr.chunk(payload[0]>>3,payload+5,6,now); }      // LINKSTATS: stats 4B + 6B
             else if(typ==0){ rc.rc_cnt++; rc_unpack(payload,rc); }
         }
-        bootstrap_uid(R.iv_ms/1000.0);
+        bootstrap_uid(slot);
         tracker.add_hops(hopobs);            // 롤링 누적 (창 넘어 150개 모으기)
-        tracker.maybe_recover(slot);        // 비동기 2^16 복구 (워커 비차단)
-        // 1초마다 링크별 요약 emit (창 0.25s 를 묶는다) + 락 정보 주입(스냅샷) + 텔레메트리 최신값
+        tracker.maybe_recover(slot);         // 비동기 2^16 복구 (워커 비차단)
+        // 1초마다 링크별 요약 emit + 락 정보 주입(스냅샷) + 텔레메트리 최신값
         if(now-last_emit<1000) return;
         last_emit=now;
+        std::vector<BlindTracker::Link> locked=tracker.snapshot();
         for(auto& kv : acc){ ElrsRecord& rc=kv.second;
             uint32_t lk=kv.first; rc.ch=ch_idx; rc.freq=(ch.s+ch.e)/2.0f;
             // UID5 극성 미확정 부트 후보(및 락으로 폐기된 반대 극성)는 표에 안 올린다 — 락 링크 또는 SYNC 확정만.
             bool show=false; for(const auto& c : cands) if(((uint32_t)c.u4<<8|c.u5)==lk && !c.boot) show=true;
-            for(const auto& L : tracker.snapshot()) if(((uint32_t)L.u4<<8|L.u5)==lk) show=true;
+            for(const auto& L : locked) if(((uint32_t)L.u4<<8|L.u5)==lk) show=true;
             if(!show) continue;
             if(!mav.count(lk) && mav.count(lk^0x80)){ mav[lk]=mav[lk^0x80]; mav.erase(lk^0x80); }
             rc.nhop=(uint16_t)acc_hops[lk].size(); rc.npkt=rc.crc_n;
             int u4=(lk>>8)&0xFF,u5=lk&0xFF;
-            for(const auto& L : snap) if(L.u4==u4 && L.u5==u5){ rc.locked=1; rc.uid2=L.u2; rc.uid3=L.u3; rc.lock_q=(uint16_t)(L.q*1000); break; }
+            for(const auto& L : locked) if(L.u4==u4 && L.u5==u5){ rc.locked=1; rc.uid2=L.u2; rc.uid3=L.u3; rc.lock_q=(uint16_t)(L.q*1000); break; }
             auto mi=mav.find(lk); if(mi!=mav.end()) mi->second.fill(rc,now);
             host_emit(v, rc);
         }
         acc.clear(); acc_hops.clear();
-        };   // aggregate_links
-        aggregate_links();
-        dg_ms+=now_ms()-wt0;
+    };
+
+    const long WIN=K+H;                 // FFT 가 win[j*H+k], j<nblk,k<L → 최대 (nblk-1)*H+L-1 = K+H-1
+    std::vector<cd> win(WIN); size_t fill=0;
+    const size_t MAX_LAG=ring_max_lag(msr, v.hw.burst_samples);
+    std::atomic<size_t>& my_rp=worker_rp(ch_idx); my_rp.store(v.ring_wp.load());
+    uint64_t sample_ctr=0;
+    // 시각 기준: 창 처리(수백 ms) 동안 ring(수십 ms)이 추월당하므로 샘플 수만으론 시각을 이을 수 없다.
+    // 새 구간을 시작할 때마다 벽시계로 앵커 — 구간 안은 샘플 클럭, 구간 사이는 nonce 가 정렬.
+    double t_anchor=0, last_read=steady_s(); uint64_t ctr_anchor=0;
+    bool hold_prev=false;
+
+    // ── 추적 모드 (락 후): 링크마다 DDC 1개가 홉을 따라가며 연속 스트리밍. 전대역 창은 SCAN_S 마다 1회
+    //    (새 드론 탐색) — 그 창 처리 동안 ring 이 추월당해 추적 구간이 끊기면 DDC 를 새 앵커로 다시 연다.
+    const double SCAN_S=10.0;
+    const double SW=0.14;   // NCO 전환점: 홉 경계 0.14 슬롯 앞 (앞 홉 마지막 상행 끝 ~ 다음 홉 첫 하행 시작 사이)
+    std::map<uint32_t,TrackDdc> ddc; std::map<uint32_t,long> next_hop;
+    bool tracking=false, seg_restart=true; double next_scan=0;
+
+    // ── 복조 스레드: 워커(DDC)가 잘라 보낸 홉 구간을 복조·집계한다. 두 단계가 각각 코어 절반 이하라
+    //    한 스레드에 몰면 실시간 여유가 1.2배뿐 — 나누면 DDC 가 밀려 추적이 끊기는 일이 없다.
+    struct TJob { uint32_t lk; long k; int ch, rate; bool inband; double c, t0; std::vector<cd> bb; };
+    std::deque<TJob> jq; std::mutex jmx; std::condition_variable jcv; bool jstop=false;
+    std::thread demod_thr([&](){
+        std::vector<Pkt> dpk; int64_t dpk_ms=now_ms(); std::vector<double> tpw;
+        std::vector<BlindTracker::Cand> cands; int64_t cands_ms=0;
+        for(;;){
+            TJob J;
+            { std::unique_lock<std::mutex> lk(jmx);
+              jcv.wait_for(lk,std::chrono::milliseconds(100),[&]{ return jstop||!jq.empty(); });
+              if(jq.empty()){ if(jstop) break; }
+              else { J=std::move(jq.front()); jq.pop_front(); } }
+            if(!J.bb.empty()){
+                double q0=steady_s();
+                const RateCfg& R=cfg[J.rate]; const elrs_dsp::Chirp& CH=chp[J.rate]; const double slot=R.iv_ms/1000.0;
+                if(now_ms()-cands_ms>=250){ cands=tracker.candidates(); cands_ms=now_ms(); }
+                int denom=0; for(const auto& c2 : cands) if(((uint32_t)c2.u4<<8|c2.u5)==J.lk){ denom=c2.denom; break; }
+                LinkHint HN; { std::lock_guard<std::mutex> lk(agg_mx); HN=hints[J.lk]; }
+                double hdf[2]; bool hok0=HN.get(0,hdf[0]), hok1=HN.get(1,hdf[1]);
+                // 힌트(방향별 CFO·하행 오프셋)와 하행 비율을 알면 슬롯마다 예측 버스트 앞뒤만 좁게 복조하고
+                // CFO 는 힌트 ±1 스텝만 스윕한다. 모르면(추적 직후·힌트 소실) 홉 전체를 전수 탐색.
+                const bool slotmode = denom>0 && hok0 && (denom==1 || hok1) && HN.miss<40;
+                const long nbbj=(long)J.bb.size(), MINSEG=CH.NSYM*(R.npre+R.npay+10);
+                auto jidx=[&](double t){ return lround((t-J.t0)*FS_BB); };
+                auto run=[&](long ja,long jb,const double* hint)->bool{
+                    ja=std::max(0L,ja); jb=std::min(nbbj,jb); long nseg=jb-ja; if(nseg<MINSEG) return false;
+                    const cd* seg=&J.bb[ja]; long nsb=nseg/CH.NSYM; if((long)tpw.size()<nsb) tpw.resize(nsb);
+                    block_energy(seg,nseg,CH.NSYM,tpw.data()); size_t before=dpk.size();
+                    demod_channel(seg,nseg,J.ch,J.t0+(double)ja/FS_BB,CH,R,nullptr,tpw.data(),dpk,hint);
+                    return dpk.size()>before; };
+                int miss=0, hit=0;
+                if(J.inband){
+                    if(slotmode){
+                        const long SPRE=4, SLEN=R.npre+R.npay+18;      // 예측 시작 4심볼 앞부터 SLEN 심볼
+                        for(int sj=0; sj<HOP_SLOTS; sj++){ long S=J.k*HOP_SLOTS+sj;
+                            bool dl = denom>1 && ((S%denom)+denom)%denom==0;
+                            long ja=jidx(((double)S+J.c+(dl?HN.off_dl:0.0))*slot)-SPRE*CH.NSYM;
+                            if(run(ja,ja+SLEN*CH.NSYM,&hdf[dl?1:0])) hit++; else miss++; }
+                    } else run(jidx(((double)J.k*HOP_SLOTS-SW+J.c)*slot), jidx(((double)(J.k+1)*HOP_SLOTS-SW+J.c)*slot), nullptr);
+                    dg_hop++;
+                }
+                if(slotmode){ std::lock_guard<std::mutex> lk(agg_mx); LinkHint& H=hints[J.lk];
+                    if(hit) H.miss=0; else H.miss+=miss;
+                    if(H.miss>=40) H=LinkHint(); }           // 힌트가 빗나가 연속 실패 → 비우고 전수 탐색으로
+                dg_dem_us+=(long)((steady_s()-q0)*1e6);
+            }
+            if(!dpk.empty() && (now_ms()-dpk_ms>=250 || J.bb.empty())){
+                dpk_ms=now_ms(); dedup(dpk); dg_pk+=(long)dpk.size();
+                int rate=good_rate.load(); if(rate<0) rate=1;
+                { std::lock_guard<std::mutex> lk(agg_mx); aggregate_links(dpk,rate,tracker.snapshot(),true); }
+                dpk.clear(); }
+        }
+    });
+
+    while(!worker_stop_req(ch_idx) && !v.sdr_stream_error.load() && ch.filter_active){
+        bool hold=ch.dem_paused.load(std::memory_order_relaxed);
+        if(hold!=hold_prev){ bewe_mod_host_ch_hold(ch_idx,hold); if(hold){ fill=0; seg_restart=true; tracker.reset_time(); } hold_prev=hold; }
+        if(hold){ my_rp.store(v.ring_wp.load(std::memory_order_acquire),std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50)); continue; }
+        { uint64_t cur=v.live_cf_hz.load(std::memory_order_acquire);
+          if((double)cur!=cf){ cf=(double)cur; fill=0; seg_restart=true; build_ch(); } }
+        size_t wp=v.ring_wp.load(std::memory_order_acquire), rp=my_rp.load(std::memory_order_relaxed);
+        size_t lag=(wp-rp)&IQ_RING_MASK;
+        double now_s=steady_s();
+        // 마지막 읽기 이후 MAX_LAG 넘게 흘렀으면 ring 이 한 바퀴 이상 돌았을 수 있다(lag 는 mask 라 못 본다).
+        if(lag>MAX_LAG || (now_s-last_read)*sr>(double)MAX_LAG){ size_t keep=ring_keep_after_lag(msr, v.hw.burst_samples);
+            rp=(wp-keep)&IQ_RING_MASK; my_rp.store(rp,std::memory_order_release); fill=0; seg_restart=true; lag=(wp-rp)&IQ_RING_MASK; dg_skip++; }
+        last_read=now_s;
+        if(lag==0){ std::this_thread::sleep_for(std::chrono::milliseconds(tracking?2:5)); continue; }
+
+        std::vector<BlindTracker::Link> snap = tracker.snapshot();
+        bool want = !snap.empty() && good_rate.load()>=0 && now_ms()-good_ms.load()<3000 && now_s<next_scan;
+        if(want!=tracking){ tracking=want; fill=0; seg_restart=true; }
+
+        if(tracking){
+            double tc0=steady_s();
+            if(seg_restart){ t_anchor=now_s-(double)lag/sr; ctr_anchor=sample_ctr; ddc.clear(); next_hop.clear(); seg_restart=false; }
+            const int rate=good_rate.load(); const RateCfg& R=cfg[rate];
+            const double slot=R.iv_ms/1000.0;
+            const double tA=t_anchor+(double)(sample_ctr-ctr_anchor)/sr;   // rp 샘플 시각
+            for(const auto& Lk : snap){
+                uint32_t lk=((uint32_t)Lk.u4<<8)|Lk.u5;
+                TrackDdc& d=ddc[lk]; if(d.sr==0) d.init(sr);
+                auto hop_at=[&](double t){ return (long)floor((t/slot-Lk.c+SW)/HOP_SLOTS); };
+                auto hop_t=[&](long k){ return ((double)k*HOP_SLOTS-SW+Lk.c)*slot; };   // 홉 k 의 NCO 구간 시작
+                // 홉이 바뀌는 지점마다 끊어 NCO 주파수만 바꿔 흘린다
+                for(size_t i=0;i<lag; ){
+                    double t=tA+(double)i/sr; long k=hop_at(t);
+                    size_t ie=std::min(lag,(size_t)std::max<double>((double)i+1,ceil((hop_t(k+1)-tA)*sr)));
+                    int c=link_channel(Lk,k); double f=elrs_dsp::channel_hz(c)-cf;
+                    d.set_freq(f, fabs(f)>half);
+                    d.push(v.ring.data(),(rp+i)&IQ_RING_MASK,ie-i,t); i=ie; }
+                // 다 모인 홉을 잘라 복조 스레드로: [홉 첫 슬롯-0.25, 다음 홉 첫 슬롯) — 슬롯 구간·홉 전체 구간을 다 덮는다
+                auto nh=next_hop.find(lk);
+                if(nh==next_hop.end()) nh=next_hop.emplace(lk,hop_at(d.t0)+1).first;
+                for(;;){
+                    long k=nh->second;
+                    double ta=((double)k*HOP_SLOTS+Lk.c-0.25)*slot, tb=((double)(k+1)*HOP_SLOTS+Lk.c)*slot;
+                    long ja=std::max(d.jbase,lround((ta-d.t0)*FS_BB)), jb=lround((tb-d.t0)*FS_BB);
+                    if(d.jbase+(long)d.bb.size()<jb) break;
+                    int c=link_channel(Lk,k);
+                    TJob J; J.lk=lk; J.k=k; J.ch=c; J.rate=rate; J.c=Lk.c; J.t0=d.t0+(double)ja/FS_BB;
+                    J.inband=fabs(elrs_dsp::channel_hz(c)-cf)<=half;
+                    if(J.inband && jb>ja) J.bb.assign(d.bb.begin()+(ja-d.jbase), d.bb.begin()+(jb-d.jbase));
+                    if(!J.bb.empty()){ std::lock_guard<std::mutex> lk2(jmx);
+                        if(jq.size()>=64){ jq.pop_front(); dg_drop++; }   // 복조가 0.75s 넘게 밀리면 오래된 홉부터 버린다
+                        jq.push_back(std::move(J)); jcv.notify_one(); }
+                    d.trim(lround((((double)(k+1)*HOP_SLOTS+Lk.c-0.25)*slot-d.t0)*FS_BB));
+                    nh->second++;
+                }
+            }
+            for(auto it=ddc.begin(); it!=ddc.end(); ){   // 락이 풀린 링크의 DDC 정리
+                bool keep=false; for(const auto& Lk : snap) if(((uint32_t)Lk.u4<<8|Lk.u5)==it->first) keep=true;
+                if(keep) ++it; else { next_hop.erase(it->first); it=ddc.erase(it); } }
+            my_rp.store((rp+lag)&IQ_RING_MASK,std::memory_order_release); sample_ctr+=lag;
+            dg_trk+=steady_s()-tc0;
+        } else {
+            // ── 전대역 창 모드 (락 전 탐색 / 추적 중 SCAN_S 마다 새 드론 탐색) ──
+            if(fill==0){ t_anchor=now_s-(double)lag/sr; ctr_anchor=sample_ctr; }   // rp 샘플의 수신 시각
+            size_t avail=std::min<size_t>(lag,(size_t)WIN-fill);
+            for(size_t s2=0;s2<avail;s2++){ size_t pos=(rp+s2)&IQ_RING_MASK;
+                win[fill+s2]=cd(v.ring[pos*2]*inv_scale, v.ring[pos*2+1]*inv_scale); }
+            fill+=avail; my_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release); sample_ctr+=avail;
+            if(fill<(size_t)WIN) continue;
+            int64_t wt0=now_ms();
+            double t0=t_anchor+(double)(sample_ctr-WIN+P-ctr_anchor)/sr;
+
+            // 레이트: 최근 2초 안에 CRC 통과를 낸 값이 있으면 그걸 쓴다 — 저SNR 에서 포락선 감지가 흔들린다.
+            int rate = (good_rate.load()>=0 && now_ms()-good_ms.load()<2000) ? good_rate.load() : detect_rate(win.data(), K, sr, cfg);
+            const RateCfg& R=cfg[rate]; const elrs_dsp::Chirp& CH=chp[rate];
+
+            // ── 포워드 FFT (블록 단위 멀티스레드; per-thread xin, plan 은 distinct 배열에 thread-safe) ──
+            { std::vector<std::thread> th; long per=(nblk+NT-1)/NT;
+              auto fwd=[&](int t){ for(long j=t*per; j<std::min((long)nblk,(long)(t+1)*per); j++){
+                  fftwf_complex* xi=xins[t];
+                  for(long k=0;k<L;k++){ xi[k][0]=(float)win[j*H+k].real(); xi[k][1]=(float)win[j*H+k].imag(); }
+                  fftwf_execute_dft(pf,xi,spec+j*L); } };
+              for(int t=0;t<NT;t++){ if((long)t*per>=nblk) break; th.emplace_back(fwd,t); }
+              for(auto& x:th) x.join(); }
+            // ── pass A: 채널별 블록 에너지 → 블록별 최대(win) [누출 게이트용]. baseband 는 POOL 에 보존 ──
+            long nsym_blk=nbb/CH.NSYM; size_t NSC=chs.size();
+            std::vector<double> Emat(NSC*nsym_blk), winmax(nsym_blk,0);
+            auto passA=[&](int t,size_t i0,size_t i1){ for(size_t i=i0;i<i1;i++){
+                cd* bb = (i<(size_t)POOL)? pool[i].data() : bbs[t].data();
+                channelize(spec,nblk,L,M,H,Hm,offs[i],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb);
+                block_energy(bb,nbb,CH.NSYM,&Emat[i*nsym_blk]); } };
+            { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
+              for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passA,t,i0,i1); }
+              for(auto& x:th) x.join(); }
+            for(long b2=0;b2<nsym_blk;b2++){ double mx=0; for(size_t i=0;i<NSC;i++){ double e=Emat[i*nsym_blk+b2]; if(e>mx)mx=e; } winmax[b2]=mx; }
+            // ── pass B: 디처프 → 패킷. POOL 에 있는 채널은 passA baseband 재사용(재채널라이즈 생략) ──
+            std::vector<std::vector<Pkt>> perT(NT);
+            auto passB=[&](int t,size_t i0,size_t i1){ for(size_t i=i0;i<i1;i++){
+                cd* bb;
+                if(i<(size_t)POOL) bb=pool[i].data();
+                else { bb=bbs[t].data(); channelize(spec,nblk,L,M,H,Hm,offs[i],sr,ny,nbb,r,mask.data(),pi,tbs[t],ys[t],bb); }
+                demod_channel(bb,nbb,chs[i],t0,CH,R,winmax.data(),&Emat[i*nsym_blk],perT[t]); } };
+            { std::vector<std::thread> th; size_t per=(NSC+NT-1)/NT;
+              for(int t=0;t<NT;t++){ size_t i0=t*per,i1=std::min(NSC,i0+per); if(i0>=i1) break; th.emplace_back(passB,t,i0,i1); }
+              for(auto& x:th) x.join(); }
+            std::vector<Pkt> pkts; for(auto& pv:perT) for(auto& p:pv) pkts.push_back(std::move(p));
+            dedup(pkts); dg_win++; dg_pk+=(long)pkts.size();
+
+            // 창 overlap: 코어 C 만큼 전진 → 마지막 (WIN-C)=P+Q+H 샘플을 앞으로 당긴다 (연속성·t0 정합)
+            size_t carry=(size_t)(WIN-C);
+            if(fill>=carry){ std::memmove(win.data(), win.data()+(fill-carry), carry*sizeof(cd)); fill=carry; }
+            else fill=0;
+            { std::lock_guard<std::mutex> lk(agg_mx); aggregate_links(pkts,rate,snap,false); }
+            next_scan=steady_s()+SCAN_S;
+            dg_ms+=now_ms()-wt0;
+        }
+
         { int64_t nw=now_ms(); if(nw-dg_t>=10000){
             auto lk=tracker.snapshot(); auto cs=tracker.candidates();
-            bewe_log_push(0,"ELRS[%d] diag: win=%ld(%.0fms/%.0fms) lag_skip=%ld pkts=%ld crc_ok=%ld links=%zu locked=%zu%s\n",
-                ch_idx,dg_win,dg_win?(double)dg_ms/dg_win:0.0,SEG_S*1000,dg_skip,dg_pk,dg_ok,cs.size(),lk.size(),dehop?" dehop":"");
-            dg_t=nw; dg_win=dg_skip=dg_pk=dg_ok=dg_ms=0; } }
+            double el=(nw-dg_t)/1000.0;
+            bewe_log_push(0,"ELRS[%d] diag: win=%ld(%.0fms) track=%ld hops(ddc %.0f%% demod %.0f%% drop %ld) lag_skip=%ld pkts=%ld crc_ok=%ld links=%zu locked=%zu\n",
+                ch_idx,dg_win,dg_win?(double)dg_ms/dg_win:0.0,dg_hop.load(),dg_trk*100.0/el,dg_dem_us.load()/1e4/el,dg_drop.load(),
+                dg_skip,dg_pk.load(),dg_ok.load(),cs.size(),lk.size());
+            dg_t=nw; dg_win=dg_skip=dg_ms=0; dg_pk=0; dg_ok=0; dg_hop=0; dg_drop=0; dg_dem_us=0; dg_trk=0; } }
     }
+    { std::lock_guard<std::mutex> lk(jmx); jstop=true; } jcv.notify_one(); demod_thr.join();
     fftwf_destroy_plan(pf); fftwf_destroy_plan(pi); fftwf_free(xin); fftwf_free(spec);
     for(int t=0;t<NT;t++){ fftwf_free(tbs[t]); fftwf_free(ys[t]); fftwf_free(xins[t]); }
     if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx);
