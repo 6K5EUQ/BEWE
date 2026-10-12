@@ -60,7 +60,7 @@ void worker(FFTViewer& v, int ch_idx){
     dmr::DmrVoice vdec; vdec.configure((double)out_sr);
     // 음성 AGC: 합성 PCM 레벨이 송신기·수신세기마다 크게 다름(실측 피크 1.5k~30k).
     // 프레임 RMS 엔벨로프(attack 0.3, ~2.8 s 반감 decay) 를 0.3 으로 맞추고 tanh 로 스파이크 제한. 최대 ×30.
-    float agc_env = 0.f;
+    float agc_env = 0.f; bool agc_first = true;   // 통화 첫 프레임 크기에서 출발 (0 에서 시작하면 첫 프레임 이득이 x30 으로 튄다)
     const int up = std::max(1, (int)llround((double)out_sr/8000.0));   // 8k→out_sr 정수배
     float a_prev = 0.f;
     std::vector<float> nbuf; nbuf.reserve(256);
@@ -127,7 +127,7 @@ void worker(FFTViewer& v, int ch_idx){
         int64_t t = now_ms(); int sl = r.slot & 1;
         bool active = act_slot >= 0 && t - last_voice_ms[act_slot] <= 500;
         last_voice_ms[sl] = t;
-        if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; }   // 새 통화 → 새 WAV
+        if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; agc_first = true; }   // 새 통화 → 새 WAV
         else if(sl != act_slot) return;
         q_frames++; q_err += r.errs2; q_sig += ch.sq_sig.load(std::memory_order_relaxed);
         bool muted = r.enc==1 || (r.enc<0 && meta_enc);               // 헤더 못 본 통화(늦은 진입)는 메타 판정
@@ -135,6 +135,7 @@ void worker(FFTViewer& v, int ch_idx){
         float e2 = 0.f;
         for(int i=0;i<160;i++){ float a = r.pcm[i] * (1.f/32768.f); e2 += a*a; }
         float rms = sqrtf(e2/160.f);
+        if(agc_first){ agc_env = rms; agc_first = false; }
         agc_env = rms > agc_env ? agc_env + 0.3f*(rms-agc_env) : agc_env*0.995f;
         const float g = std::min(30.f, std::max(1.f, 0.3f / std::max(agc_env, 1e-6f)));
         short pcm[160];
@@ -154,6 +155,12 @@ void worker(FFTViewer& v, int ch_idx){
         ch_idx,(ch.s+ch.e)/2.0f, bw_hz/1000.f, decim, out_sr, (double)out_sr/4800.0);
 
     const size_t MAX_LAG = ring_max_lag(msr, v.hw.burst_samples);
+    // 앞 잘림 방지: 게이트가 닫힌 동안에도 IQ 를 이만큼 남겨 두었다가 열리면 그 앞부분부터 복조한다 (게이트·동기 지연 흡수).
+    const size_t PRE_KEEP = std::max<size_t>(ring_keep_after_lag(msr, v.hw.burst_samples),
+                                             std::min<size_t>((size_t)(msr*0.4), IQ_RING_CAPACITY/4));
+    // 뒤 잘림 방지: 게이트가 닫혀도 이 시간은 복조를 계속해 마지막 슈퍼프레임(B–F)까지 받은 뒤 통화를 마무리한다.
+    const int64_t TAIL_HANG_MS = 400;
+    int64_t gate_off_ms = 0; bool preroll = false;
     const size_t BATCH  =std::max<size_t>(4096, msr/50);
     std::atomic<size_t>& my_rp = worker_rp(ch_idx);
     my_rp.store(v.ring_wp.load());
@@ -176,7 +183,7 @@ void worker(FFTViewer& v, int ch_idx){
         if(hold != hold_prev){
             bewe_mod_host_ch_hold(ch_idx, hold);
             if(hold){   // 진입 엣지 1회만 리셋 — hold 중엔 feed() 없고 reset 멱등이라 매 20ms 반복 불필요
-                if(gate_prev){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_prev=false; }
+                if(gate_prev){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_prev=false; gate_off_ms=0; }
                 dec.reset(); vdec.reset(); meta_enc=false;
             }
             hold_prev=hold;
@@ -196,7 +203,13 @@ void worker(FFTViewer& v, int ch_idx){
         //    닫힘 = 신호 없음 → 복조기에 노이즈 안 넣음(가짜 voice-sync 방지).
         //    닫힘 edge 에서 예약 음성(B–F) 폐기 + AMBE 리셋 → 잔향/클릭 차단.
         bool gate = ch.sq_gate.load(std::memory_order_relaxed);
-        if(gate_prev && !gate){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; }  // 통화 끝 → WAV 닫기
+        if(gate) gate_off_ms = 0;
+        if(!gate && gate_prev){                         // 방금 닫힘 — 꼬리 구간을 마저 복조하며 대기
+            int64_t tn = now_ms();
+            if(!gate_off_ms) gate_off_ms = tn;
+            if(tn - gate_off_ms < TAIL_HANG_MS) gate = true;
+        }
+        if(gate_prev && !gate){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_off_ms=0; }  // 통화 끝 → WAV 닫기
         gate_prev = gate;
 
         // 무신호 → 무거운 per-sample DSP(혼합/8단 IIR/atan2) 스킵 (demod.cpp 와 동형).
@@ -205,8 +218,7 @@ void worker(FFTViewer& v, int ch_idx){
         // gate 는 FFT 행 피크 기반(cli_host/ui 스레드 계산)이라 DSP 정지와 무관하게 열림 감지.
         if(!gate){
             size_t wp0=v.ring_wp.load(std::memory_order_acquire);
-            size_t keep = ring_keep_after_lag(msr, v.hw.burst_samples);
-            my_rp.store((wp0-keep)&IQ_RING_MASK, std::memory_order_release);
+            my_rp.store((wp0-PRE_KEEP)&IQ_RING_MASK, std::memory_order_release);
             idle_skip=true;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
@@ -215,13 +227,14 @@ void worker(FFTViewer& v, int ch_idx){
                          // (polLock_/omega_ 적응 유지 — 약신호 재획득 성능 보존).
             reset_frontend();
             vdec.reset();          // 입력 공백 → 타임슬롯 추적 무효 (재포착)
-            idle_skip=false;
+            idle_skip=false; preroll=true;   // 남겨 둔 앞부분을 따라잡는 동안은 과부하 점프 한도를 늘린다
         }
 
         size_t wp=v.ring_wp.load(std::memory_order_acquire);
         size_t rp=my_rp.load(std::memory_order_relaxed);
         size_t lag=(wp-rp)&IQ_RING_MASK;
-        if(lag>MAX_LAG){
+        if(preroll && lag<=MAX_LAG) preroll=false;
+        if(lag>(preroll ? MAX_LAG+PRE_KEEP : MAX_LAG)){
             size_t keep = ring_keep_after_lag(msr, v.hw.burst_samples);
             rp=(wp-keep)&IQ_RING_MASK; my_rp.store(rp,std::memory_order_release);
             reset_frontend();
