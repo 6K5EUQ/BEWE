@@ -42,6 +42,33 @@ void worker_natural_exit(FFTViewer& v, int ch){
 // 이 기지에서 ELRS 수신이 가능한가 = BladeRF 인가. 2.4GHz 광대역이 필요해 다른 SDR 은 불가.
 static bool station_capable(FFTViewer& v){ return v.hw.type == HWType::BLADERF; }
 
+// ELRS 최적 캡처: cf=2439.9(=대역중심, straddle 회피) + sr=44(80채널 alias 전수, 61.44 대비 -28%).
+// ELRS 디코더가 처음 켜지면 자동 전환하고, 마지막으로 꺼지면(운용자가 그 사이 안 건드렸으면) 복원한다.
+static constexpr float ELRS_CF_MHZ = 2439.9f, ELRS_SR_MSPS = 44.0f;
+static int   g_active_cnt = 0;                 // 활성 ELRS 워커 수 (g_mgmt 보호)
+static float g_saved_cf = 0, g_saved_sr = 0;   // 첫 활성화 직전 cf/sr
+static bool  near_f(float a, float b){ float d=a-b; return (d<0?-d:d) < 0.01f; }
+// SDR 재튜닝은 HOST(BEWE_HEADLESS) 전용 — set_frequency 는 GUI 빌드에 없다. host_start 도 HOST 에서만 돈다.
+static void  elrs_apply_capture(FFTViewer& v){
+#ifdef BEWE_HEADLESS
+    g_saved_cf = v.header.center_frequency/1e6f; g_saved_sr = v.header.sample_rate/1e6f;
+    if(!near_f(g_saved_cf, ELRS_CF_MHZ)) v.set_frequency(ELRS_CF_MHZ);
+    if(!near_f(g_saved_sr, ELRS_SR_MSPS)){ v.pending_sr_msps = ELRS_SR_MSPS; v.sr_change_req = true; }
+    bewe_log_push(0,"[ELRS] auto-capture cf=%.4f SR=%.2f (was %.4f/%.2f)\n",ELRS_CF_MHZ,ELRS_SR_MSPS,g_saved_cf,g_saved_sr);
+#else
+    (void)v;
+#endif
+}
+static void  elrs_restore_capture(FFTViewer& v){   // 운용자가 ELRS 값 그대로 뒀을 때만 되돌린다
+#ifdef BEWE_HEADLESS
+    float cf = v.header.center_frequency/1e6f, sr = v.header.sample_rate/1e6f;
+    if(near_f(cf,ELRS_CF_MHZ) && g_saved_cf>0.1f && !near_f(g_saved_cf,ELRS_CF_MHZ)) v.set_frequency(g_saved_cf);
+    if(near_f(sr,ELRS_SR_MSPS) && g_saved_sr>0.1f && !near_f(g_saved_sr,ELRS_SR_MSPS)){ v.pending_sr_msps=g_saved_sr; v.sr_change_req=true; }
+#else
+    (void)v;
+#endif
+}
+
 static bool host_start(FFTViewer& v, int ch){
     if(ch<0 || ch>=MAX_CHANNELS) return false;
     if(!station_capable(v)) return false;             // BladeRF 아니면 워커 자체를 안 띄움
@@ -53,6 +80,7 @@ static bool host_start(FFTViewer& v, int ch){
     w.stop.store(false);
     w.on.store(true);
     w.thr = std::thread(worker, std::ref(v), ch);     // ring 공급은 framework 가 host_mask 로 관리
+    if(g_active_cnt++ == 0) elrs_apply_capture(v);     // 첫 ELRS 활성화 → 최적 캡처로 전환
     return true;
 }
 
@@ -64,6 +92,7 @@ static void host_stop(FFTViewer& v, int ch){
         w.stop.store(true);
         if(w.thr.joinable()) w.thr.join();
         w.on.store(false);
+        if(g_active_cnt>0 && --g_active_cnt==0) elrs_restore_capture(v);   // 마지막 ELRS 종료 → 복원
     } else if(w.thr.joinable()) w.thr.join();
 }
 
