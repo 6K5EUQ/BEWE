@@ -292,8 +292,9 @@ static bool link_uses_channel(const BlindTracker::Link& L, double t, double slot
 struct MavReasm {
     static constexpr int64_t TTL_MS=10000;           // 이보다 오래된 값은 레코드에 싣지 않는다
     int cur=1; std::vector<uint8_t> pkg, buf;
-    double lat=0,lon=0; float alt=0, roll=0,pitch=0,yaw=0, volt=0,cur_a=0;
-    int64_t pos_ms=0, gpi_ms=0, att_ms=0, bat_ms=0;   // gpi=GLOBAL_POSITION_INT(융합 고도 우선)
+    double lat=0,lon=0; float alt=0, roll=0,pitch=0,yaw=0, volt=0,cur_a=0, gspd=0;
+    uint32_t custom_mode=0; uint8_t ap_type=0, armed=0;
+    int64_t pos_ms=0, gpi_ms=0, att_ms=0, bat_ms=0, hb_ms=0, vfr_ms=0;   // gpi=GLOBAL_POSITION_INT(융합 고도 우선)
     long frames_ok=0, frames_bad=0;
 
     void chunk(int idx, const uint8_t* d, int n, int64_t now){
@@ -309,8 +310,9 @@ struct MavReasm {
             c=(uint16_t)((c>>8)^(t<<8)^(t<<3)^(t>>4)); } return c; }
     // 해석하는 메시지만: msgid → (crc_extra, 전체 payload 길이). v2 는 꼬리 0 을 잘라 보내므로 0 패딩.
     static bool spec(int id, uint8_t& ex, int& full){
-        switch(id){ case 1: ex=124; full=43; return true;  case 24: ex=24; full=52; return true;
-                    case 30: ex=39; full=28; return true;  case 33: ex=104; full=28; return true;
+        switch(id){ case 0: ex=50;  full=9;  return true;  case 1: ex=124; full=43; return true;
+                    case 24: ex=24; full=52; return true;  case 30: ex=39; full=28; return true;
+                    case 33: ex=104; full=28; return true; case 74: ex=20; full=20; return true;
                     default: return false; } }
     void stream(const uint8_t* d, int n, int64_t now){
         buf.insert(buf.end(),d,d+n);
@@ -333,6 +335,9 @@ struct MavReasm {
             else if(id==33){ if(i32(4)||i32(8)){ lat=i32(4)/1e7; lon=i32(8)/1e7; alt=i32(12)/1000.f; pos_ms=gpi_ms=now; } }
             else if(id==30){ roll=f32(4); pitch=f32(8); yaw=f32(12); att_ms=now; }
             else if(id==1){ if(u16(14)!=0xFFFF){ volt=u16(14)/1000.f; cur_a=i16(16)>=0?i16(16)/100.f:0.f; bat_ms=now; } }
+            else if(id==0){ uint32_t cm; memcpy(&cm,pl,4); custom_mode=cm; ap_type=pl[5];
+                            armed=(pl[6]&0x80)?1:0; hb_ms=now; }        // HEARTBEAT: custom_mode·autopilot·base_mode
+            else if(id==74){ gspd=f32(4); vfr_ms=now; }                 // VFR_HUD: 대지속도(f32 offset 4)
             pos=end;
         }
         buf.erase(buf.begin(),buf.begin()+pos);
@@ -342,6 +347,8 @@ struct MavReasm {
         if(pos_ms && now-pos_ms<TTL_MS){ r.has_pos=1; r.lat=lat; r.lon=lon; r.alt=alt; }
         if(att_ms && now-att_ms<TTL_MS){ r.has_att=1; r.roll=roll; r.pitch=pitch; r.yaw=yaw; }
         if(bat_ms && now-bat_ms<TTL_MS){ r.has_bat=1; r.volt=volt; r.cur=cur_a; }
+        if(hb_ms && now-hb_ms<TTL_MS){ r.has_hb=1; r.armed=armed; r.ap_type=ap_type; r.custom_mode=custom_mode; }
+        if(vfr_ms && now-vfr_ms<TTL_MS){ r.has_vfr=1; r.gspd=gspd; }
     }
 };
 // RC 언팩 (OTA8 상행): byte0[type2|ack1|pwr3|isHighAux1|isArmed1] + chLow 4×10bit(LSB-first).

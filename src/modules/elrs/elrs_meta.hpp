@@ -26,9 +26,33 @@ struct ElrsRecord {
     uint8_t  has_rc=0;   uint16_t rc_cnt=0;    // RC 버스트 수(이 창)
     uint16_t rc[4]={};   // AETR 아날로그 4채널 raw (0..2047 추정, hybrid8 언팩; 표시용)
     uint8_t  rc_arm=0;   // AUX1(arm) 추정
+    // ── 비행상태 (HEARTBEAT) / 속도 (VFR_HUD) ──
+    uint8_t  has_hb=0;   uint8_t armed=0, ap_type=0; uint32_t custom_mode=0;  // armed·오토파일럿·모드코드
+    uint8_t  has_vfr=0;  float gspd=0;   // 대지속도 m/s
     // ── 메타 ──
     char     station[16] = {};   // 복조 기지 표시명
 };
+
+// 비행모드 코드 → 이름 (PX4 autopilot=12 전개, ArduCopter=3 기본, 그 외 숫자).
+inline const char* elrs_mode_name(uint8_t ap_type, uint32_t cm){
+    if(ap_type==12){   // MAV_AUTOPILOT_PX4
+        unsigned main=(cm>>16)&0xFF, sub=(cm>>24)&0xFF;
+        switch(main){
+            case 1: return "MANUAL"; case 2: return "ALTITUDE"; case 3: return "POSITION";
+            case 5: return "ACRO";   case 6: return "OFFBOARD"; case 7: return "STABILIZED"; case 8: return "RATTITUDE";
+            case 4: switch(sub){ case 1: return "READY"; case 2: return "TAKEOFF"; case 3: return "HOLD";
+                                 case 4: return "MISSION"; case 5: return "RTL"; case 6: return "LAND";
+                                 case 8: return "FOLLOW"; case 10: return "VTOL TAKEOFF"; default: return "AUTO"; }
+            default: return "?";
+        }
+    }
+    if(ap_type==3){   // ArduCopter
+        switch(cm){ case 0: return "STABILIZE"; case 1: return "ACRO"; case 2: return "ALTHOLD"; case 3: return "AUTO";
+                    case 4: return "GUIDED"; case 5: return "LOITER"; case 6: return "RTL"; case 7: return "CIRCLE";
+                    case 9: return "LAND"; case 16: return "POSHOLD"; case 17: return "BRAKE"; default: return "?"; }
+    }
+    return "?";
+}
 
 // RATES: name, interval_ms, SF, CR_den, OTA_bytes, NPRE (uavdetect.py 와 동기)
 struct ElrsRate { const char* name; double iv_ms; int sf; int cr_den; int ota; int npre; };
@@ -53,6 +77,8 @@ struct __attribute__((packed)) ElrsWireMsg {
     uint8_t  has_att; float roll, pitch, yaw;
     uint8_t  has_bat; float volt, cur;
     uint8_t  has_rc; uint16_t rc_cnt; uint16_t rc[4]; uint8_t rc_arm;
+    uint8_t  has_hb; uint8_t armed, ap_type; uint32_t custom_mode;
+    uint8_t  has_vfr; float gspd;
 };
 
 inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
@@ -65,6 +91,8 @@ inline void elrs_msg_to_wire(const ElrsRecord& m, ElrsWireMsg& w){
     w.has_att=m.has_att; w.roll=m.roll; w.pitch=m.pitch; w.yaw=m.yaw;
     w.has_bat=m.has_bat; w.volt=m.volt; w.cur=m.cur;
     w.has_rc=m.has_rc; w.rc_cnt=m.rc_cnt; for(int i=0;i<4;i++) w.rc[i]=m.rc[i]; w.rc_arm=m.rc_arm;
+    w.has_hb=m.has_hb; w.armed=m.armed; w.ap_type=m.ap_type; w.custom_mode=m.custom_mode;
+    w.has_vfr=m.has_vfr; w.gspd=m.gspd;
 }
 inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m = ElrsRecord{};
@@ -76,4 +104,6 @@ inline void elrs_wire_to_msg(const ElrsWireMsg& w, ElrsRecord& m){
     m.has_att=w.has_att; m.roll=w.roll; m.pitch=w.pitch; m.yaw=w.yaw;
     m.has_bat=w.has_bat; m.volt=w.volt; m.cur=w.cur;
     m.has_rc=w.has_rc; m.rc_cnt=w.rc_cnt; for(int i=0;i<4;i++) m.rc[i]=w.rc[i]; m.rc_arm=w.rc_arm;
+    m.has_hb=w.has_hb; m.armed=w.armed; m.ap_type=w.ap_type; m.custom_mode=w.custom_mode;
+    m.has_vfr=w.has_vfr; m.gspd=w.gspd;
 }

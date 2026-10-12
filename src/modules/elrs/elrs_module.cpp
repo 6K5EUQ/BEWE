@@ -116,6 +116,8 @@ void store_append(const ElrsRecord& m){
     if(m.has_bat) fprintf(f,",\"vo\":%.2f,\"cu\":%.2f",m.volt,m.cur);
     if(m.has_rc)  fprintf(f,",\"rcn\":%d,\"rc0\":%d,\"rc1\":%d,\"rc2\":%d,\"rc3\":%d,\"arm\":%d",
                           m.rc_cnt,m.rc[0],m.rc[1],m.rc[2],m.rc[3],m.rc_arm);
+    if(m.has_hb)  fprintf(f,",\"hba\":%d,\"apt\":%d,\"cm\":%u",m.armed,m.ap_type,m.custom_mode);
+    if(m.has_vfr) fprintf(f,",\"gs\":%.1f",m.gspd);
     fprintf(f,"}\n");
     fflush(f);
 }
@@ -149,6 +151,8 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<ElrsRecord>& out)
         if(strstr(l,"\"rcn\":")){ m.has_rc=1; m.rc_cnt=(uint16_t)jll(l,"\"rcn\":");
             m.rc[0]=(uint16_t)jll(l,"\"rc0\":"); m.rc[1]=(uint16_t)jll(l,"\"rc1\":");
             m.rc[2]=(uint16_t)jll(l,"\"rc2\":"); m.rc[3]=(uint16_t)jll(l,"\"rc3\":"); m.rc_arm=(uint8_t)jll(l,"\"arm\":"); }
+        if(strstr(l,"\"apt\":")){ m.has_hb=1; m.armed=(uint8_t)jll(l,"\"hba\":"); m.ap_type=(uint8_t)jll(l,"\"apt\":"); m.custom_mode=(uint32_t)jll(l,"\"cm\":"); }
+        if(strstr(l,"\"gs\":")){ m.has_vfr=1; m.gspd=(float)jf(l,"\"gs\":"); }
         out.push_back(m);
     }
 }

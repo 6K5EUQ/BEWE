@@ -6,6 +6,8 @@
 #include "module_api.hpp"
 #include "fft_viewer.hpp"
 #include "kst_time.hpp"
+#include "bewe_paths.hpp"
+#include <sys/stat.h>
 #include <imgui.h>
 #include <cstdio>
 #include <cstring>
@@ -30,9 +32,74 @@ struct Link {
     ElrsRecord latest; char station[16];
     bool has_pos; double lat, lon; float alt; float yaw_deg;   // 마지막으로 본 위치/방위 (sticky)
     std::vector<float> trail; std::vector<int64_t> trail_t;   // lat,lon 교차 / 수신시각
-    ElrsRecord att, bat, rc;                                  // has_* 가 마지막으로 선 레코드 (sticky)
+    ElrsRecord att, bat, rc, hb, vfr;                         // has_* 가 마지막으로 선 레코드 (sticky)
 };
 uint32_t lkey(uint8_t u4,uint8_t u5){ return ((uint32_t)u4<<8)|u5; }
+
+// ── 소형 MD5 (ELRS UID = md5("-DMY_BINDING_PHRASE=\"<문구>\"") 앞 6바이트) ────
+struct MD5 {
+    static uint32_t rol(uint32_t x,int c){ return (x<<c)|(x>>(32-c)); }
+    static void hash(const uint8_t* msg, size_t len, uint8_t out[16]){
+        static const uint32_t K[64]={
+            0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+            0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+            0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+            0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+            0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+            0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+            0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+            0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391};
+        static const int R[64]={7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+            5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+            4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+            6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21};
+        uint32_t h0=0x67452301,h1=0xefcdab89,h2=0x98badcfe,h3=0x10325476;
+        size_t nb=((len+8)/64+1)*64; std::vector<uint8_t> m(nb,0);
+        memcpy(m.data(),msg,len); m[len]=0x80; uint64_t bl=(uint64_t)len*8;
+        for(int i=0;i<8;i++) m[nb-8+i]=(uint8_t)(bl>>(8*i));
+        for(size_t off=0;off<nb;off+=64){ uint32_t w[16];
+            for(int i=0;i<16;i++) memcpy(&w[i],&m[off+i*4],4);
+            uint32_t a=h0,b=h1,c=h2,d=h3;
+            for(int i=0;i<64;i++){ uint32_t f; int g;
+                if(i<16){ f=(b&c)|(~b&d); g=i; }
+                else if(i<32){ f=(d&b)|(~d&c); g=(5*i+1)&15; }
+                else if(i<48){ f=b^c^d; g=(3*i+5)&15; }
+                else { f=c^(b|~d); g=(7*i)&15; }
+                uint32_t t=d; d=c; c=b; b=b+rol(a+f+K[i]+w[g],R[i]); a=t; }
+            h0+=a; h1+=b; h2+=c; h3+=d; }
+        uint32_t hh[4]={h0,h1,h2,h3}; for(int i=0;i<4;i++) memcpy(out+i*4,&hh[i],4);
+    }
+};
+
+// 바인딩 문구 사전: store_dir()/phrases.txt (1줄=1문구). md5 앞 6바이트 → UID.
+// 전파로 받는 UID2..5 로 매칭하면 문구와 UID0,1 까지 확정된다 (MD5 단방향이라 역산 아님·후보 대조).
+struct Phrase { char name[24]; uint8_t uid[6]; };
+const std::vector<Phrase>& phrase_db(){
+    static std::vector<Phrase> db; static bool loaded=false;
+    if(loaded) return db; loaded=true;
+    std::string dir=BEWEPaths::data_dir()+"/modules/elrs"; std::string path=dir+"/phrases.txt";
+    FILE* f=fopen(path.c_str(),"rb");
+    if(!f){ mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(dir.c_str(),0755); (void)dir;
+        f=fopen(path.c_str(),"wb"); if(f){ fputs("# ELRS 바인딩 문구 (1줄=1개). 매칭되면 UID 대신 문구로 표시.\nshade01\n",f); fclose(f);}
+        f=fopen(path.c_str(),"rb"); }
+    if(!f) return db;
+    char line[128];
+    while(fgets(line,sizeof(line),f)){
+        char* s=line; while(*s==' '||*s=='\t') s++;
+        size_t n=strlen(s); while(n && (s[n-1]=='\n'||s[n-1]=='\r'||s[n-1]==' ')) s[--n]=0;
+        if(!n || s[0]=='#') continue;
+        std::string def=std::string("-DMY_BINDING_PHRASE=\"")+s+"\"";
+        uint8_t dg[16]; MD5::hash((const uint8_t*)def.data(),def.size(),dg);
+        Phrase p{}; strncpy(p.name,s,sizeof(p.name)-1); memcpy(p.uid,dg,6); db.push_back(p);
+    }
+    fclose(f); return db;
+}
+// u2..5 매칭 → 문구·전체UID. 미매칭이면 nullptr.
+const Phrase* phrase_match(uint8_t u2,uint8_t u3,uint8_t u4,uint8_t u5){
+    for(const Phrase& p : phrase_db())
+        if(p.uid[2]==u2&&p.uid[3]==u3&&p.uid[4]==u4&&p.uid[5]==u5) return &p;
+    return nullptr;
+}
 
 bool match(const Link& L, const char* f){
     if(!f||!f[0]) return true;
@@ -85,6 +152,8 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(m.has_att) L.att=m;
                 if(m.has_bat) L.bat=m;
                 if(m.has_rc)  L.rc=m;
+                if(m.has_hb)  L.hb=m;
+                if(m.has_vfr) L.vfr=m;
                 if(m.has_att){ float y=m.yaw*57.2958f; y=fmodf(y,360.f); if(y<0) y+=360.f; L.yaw_deg=y; }
                 if(m.locked){ L.locked=1; L.u2=m.uid2; L.u3=m.uid3; L.lock_q=m.lock_q; }
             }
@@ -115,7 +184,12 @@ void draw_content(FFTViewer& v, bool just_opened){
         float q = L.locked ? L.lock_q/1000.f : 0.2f;
         const ElrsRecord& m=L.latest; if(m.crc_n) q*= (float)m.crc_ok/m.crc_n;
         return q; };
-    auto sname=[](const Link& L, char* o, size_t n){ snprintf(o,n,"%d-%d",L.u4,L.u5); };
+    auto sname=[](const Link& L, char* o, size_t n){
+        const Phrase* p = L.locked ? phrase_match(L.u2,L.u3,L.u4,L.u5) : nullptr;
+        if(p) snprintf(o,n,"%s",p->name); else snprintf(o,n,"%d-%d",L.u4,L.u5); };
+    auto mode_str=[&](const Link& L)->const char*{
+        if(!L.hb.has_hb || now_ms-L.hb.t_ms>LOST_MS) return nullptr;
+        const char* s=elrs_mode_name(L.hb.ap_type,L.hb.custom_mode); return s[0]=='?'?nullptr:s; };
 
     std::vector<const Link*> vis;
     for(const Link& L : links) if(match(L,filter)) vis.push_back(&L);
@@ -145,17 +219,28 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImU32 sc = st==ST_LOST?C_LOST : st==ST_ID?C_ID : C_LIVE;
             dl->AddRectFilled(p,ImVec2(p.x+5,q2.y),sc);
             ImU32 tc = st==ST_LOST?C_LOST:IM_COL32(215,215,225,255), kc=IM_COL32(120,132,150,255);
-            char nm[16]; sname(L,nm,sizeof(nm));
+            char nm[24]; sname(L,nm,sizeof(nm));
             float big=fs*1.6f;
             dl->AddText(fnt,big,ImVec2(p.x+16,p.y+6),tc,nm);
             float nx=p.x+16+fnt->CalcTextSizeA(big,FLT_MAX,0,nm).x+12;
-            const char* badge = st==ST_LOST?"LOST" : st==ST_ID?"IDENTIFYING" : arm?"ARMED" : L.rc.has_rc?"DISARMED":nullptr;
+            bool armed_hb = L.hb.has_hb && now_ms-L.hb.t_ms<LOST_MS && L.hb.armed;
+            const char* badge = st==ST_LOST?"LOST" : st==ST_ID?"IDENTIFYING" : (arm||armed_hb)?"ARMED" : (L.rc.has_rc||L.hb.has_hb)?"DISARMED":nullptr;
+            float by=p.y+6+(big-fs)*0.5f-2;
             if(badge){
-                ImU32 bc = st==ST_LOST?C_LOST : st==ST_ID?C_ID : arm?C_ARM : C_LOST;
-                float bw=ImGui::CalcTextSize(badge).x+12, by=p.y+6+(big-fs)*0.5f-2;
-                if(arm) dl->AddRectFilled(ImVec2(nx,by),ImVec2(nx+bw,by+fs+4),IM_COL32(70,32,26,255));
+                bool armed = arm||armed_hb;
+                ImU32 bc = st==ST_LOST?C_LOST : st==ST_ID?C_ID : armed?C_ARM : C_LOST;
+                float bw=ImGui::CalcTextSize(badge).x+12;
+                if(armed) dl->AddRectFilled(ImVec2(nx,by),ImVec2(nx+bw,by+fs+4),IM_COL32(70,32,26,255));
                 dl->AddRect(ImVec2(nx,by),ImVec2(nx+bw,by+fs+4),bc);
                 dl->AddText(ImVec2(nx+6,by+2),bc,badge);
+                nx+=bw+8;
+            }
+            if(const char* md=mode_str(L)){
+                const ImU32 C_MODE=IM_COL32(120,190,235,255);
+                float bw=ImGui::CalcTextSize(md).x+12;
+                dl->AddRectFilled(ImVec2(nx,by),ImVec2(nx+bw,by+fs+4),IM_COL32(26,40,54,255));
+                dl->AddRect(ImVec2(nx,by),ImVec2(nx+bw,by+fs+4),C_MODE);
+                dl->AddText(ImVec2(nx+6,by+2),C_MODE,md);
             }
             char ago[24]; int64_t dt=(now_ms-L.last)/1000; if(dt<0) dt=0;
             if(dt<2) snprintf(ago,sizeof(ago),"now");
@@ -180,44 +265,75 @@ void draw_content(FFTViewer& v, bool just_opened){
     const Link* SL=nullptr;
     if(sel){ for(const Link& x : links) if(lkey(x.u4,x.u5)==sel){ SL=&x; break; } }
     if(SL){
-        const Link& L=*SL; char s[96], nm[16]; sname(L,nm,sizeof(nm));
+        const Link& L=*SL; char s[96];
         ImGui::Separator(); ImGui::Spacing();
+        ImDrawList* dl=ImGui::GetWindowDrawList(); ImFont* fnt=ImGui::GetFont();
+        float px=ImGui::GetCursorScreenPos().x, pr=px+ImGui::GetContentRegionAvail().x-6;
+        float y=ImGui::GetCursorScreenPos().y;
+        ImU32 kc=IM_COL32(120,132,150,255), vc=IM_COL32(225,225,232,255);
         char ts[12]; hms(L.last,ts);
-        ImGui::TextColored(V,"%s",nm); ImGui::SameLine(0,20); ImGui::TextColored(K,"%s   %s",L.station[0]?L.station:"LOCAL",ts);
-        ImGui::Spacing();
-        auto row=[&](const char* k,const char* val,ImVec4 vc){ ImGui::TextColored(K,"%s",k); ImGui::SameLine(60); ImGui::TextColored(vc,"%s",val); };
-        if(L.has_pos){ snprintf(s,sizeof(s),"%.5f, %.5f",L.lat,L.lon); row("Pos",s,V);
-                       snprintf(s,sizeof(s),"%.0f m",L.alt); row("Alt",s,V); }
-        if(L.att.has_att){ snprintf(s,sizeof(s),"R %.1f  P %.1f  Y %.1f",L.att.roll*57.3f,L.att.pitch*57.3f,L.att.yaw*57.3f); row("Att",s,V); }
-        if(L.bat.has_bat){ snprintf(s,sizeof(s),"%.1f V  %.1f A",L.bat.volt,L.bat.cur); row("Bat",s,V); }
+        bool arm = armed(L) || (L.hb.has_hb && now_ms-L.hb.t_ms<LOST_MS && L.hb.armed);
+        // ── 상단: 시각(좌) + 상태/모드(우) ──
+        dl->AddText(ImVec2(px,y),kc,ts);
+        const char* stt = st_of(L)==ST_LOST?"끊김" : arm?"비행 중":"대기";
+        float sw=ImGui::CalcTextSize(stt).x; dl->AddText(ImVec2(pr-sw,y),arm?C_ARM:kc,stt);
+        const char* md=mode_str(L);
+        float bigf=ImGui::GetFontSize()*2.0f; const char* hero = md?md:(L.locked?"LOCKED":"ACQUIRING");
+        float hw=fnt->CalcTextSizeA(bigf,FLT_MAX,0,hero).x;
+        dl->AddText(fnt,bigf,ImVec2(pr-hw,y+16),vc,hero);
+        y+=16+bigf+14;
+        // ── 큰 값 행: 라벨(좌,소) + 값(우,대) + 단위 ──
+        float vf=ImGui::GetFontSize()*1.7f, step=vf+24;
+        auto bigrow=[&](const char* lab,const char* val,const char* unit){
+            dl->AddText(ImVec2(px,y+(vf-ImGui::GetFontSize())*0.5f+2),kc,lab);
+            float uw = unit&&unit[0] ? ImGui::CalcTextSize(unit).x+3 : 0;
+            float vw = fnt->CalcTextSizeA(vf,FLT_MAX,0,val).x;
+            dl->AddText(fnt,vf,ImVec2(pr-uw-vw,y),vc,val);
+            if(uw) dl->AddText(ImVec2(pr-uw+3,y+vf-ImGui::GetFontSize()-1),kc,unit);
+            y+=step;
+        };
+        if(L.has_pos){ snprintf(s,sizeof(s),"%.0f",L.alt); bigrow("고도",s,"m"); }
+        if(L.bat.has_bat){ snprintf(s,sizeof(s),"%.1f",L.bat.volt); bigrow("배터리",s,"V");
+                           snprintf(s,sizeof(s),"%.1f",L.bat.cur); bigrow("전류",s,"A"); }
+        if(L.att.has_att){ float yw=L.att.yaw*57.2958f; yw=fmodf(yw,360.f); if(yw<0)yw+=360.f;
+                           snprintf(s,sizeof(s),"%.0f",yw); bigrow("헤딩",s,"\xC2\xB0"); }
+        if(L.vfr.has_vfr){ snprintf(s,sizeof(s),"%.1f",L.vfr.gspd); bigrow("속도",s,"m/s"); }
+        if(L.has_pos){ snprintf(s,sizeof(s),"%.5f",L.lat); bigrow("위도",s,"");
+                       snprintf(s,sizeof(s),"%.5f",L.lon); bigrow("경도",s,""); }
+        // 커서를 값 블록 끝으로
+        ImGui::SetCursorScreenPos(ImVec2(px,y)); ImGui::Spacing();
+        // ── 스틱 2칸 (중앙) ──
         if(L.rc.has_rc){
-            // 모드2 스틱: 좌=스로틀(Y)/요(X), 우=피치(Y)/롤(X). rc AETR 10bit
-            ImGui::Spacing();
-            ImDrawList* dl=ImGui::GetWindowDrawList();
-            const float B=80.f; ImVec2 o=ImGui::GetCursorScreenPos(); o.x+=28;
+            const float B=76.f, gap=36.f; float stot=2*B+gap, cw2=ImGui::GetContentRegionAvail().x;
+            ImVec2 o=ImGui::GetCursorScreenPos(); o.x+=(cw2-stot)*0.5f;
             auto nv=[](uint16_t v){ float f=v/1023.f; return f<0?0:f>1?1:f; };
             const float sx[2]={nv(L.rc.rc[3]), nv(L.rc.rc[0])}, sy[2]={nv(L.rc.rc[2]), nv(L.rc.rc[1])};
-            const char* sl[2]={"THR/YAW","PIT/ROL"};
+            const char* sl[2]={"THR / YAW","PIT / ROL"};
             for(int j=0;j<2;j++){
-                ImVec2 a(o.x+j*(B+40),o.y), b(a.x+B,a.y+B);
+                ImVec2 a(o.x+j*(B+gap),o.y), b(a.x+B,a.y+B);
                 dl->AddRect(a,b,IM_COL32(70,74,84,255));
                 dl->AddLine(ImVec2(a.x+B/2,a.y),ImVec2(a.x+B/2,b.y),IM_COL32(40,44,52,255));
                 dl->AddLine(ImVec2(a.x,a.y+B/2),ImVec2(b.x,a.y+B/2),IM_COL32(40,44,52,255));
                 dl->AddCircleFilled(ImVec2(a.x+sx[j]*B,b.y-sy[j]*B),5.f,IM_COL32(60,200,255,255));
-                dl->AddText(ImVec2(a.x,b.y+4),IM_COL32(120,132,150,255),sl[j]);
+                float lw=ImGui::CalcTextSize(sl[j]).x; dl->AddText(ImVec2(a.x+(B-lw)*0.5f,b.y+5),kc,sl[j]);
             }
-            ImGui::Dummy(ImVec2(0,B+ImGui::GetFontSize()+10));
+            ImGui::Dummy(ImVec2(0,B+ImGui::GetFontSize()+12));
         }
         ImGui::Spacing();
+        // ── 하단: 링크 / UID(문구+전체바이트) ──
+        auto frow=[&](const char* k,const char* val){ ImGui::TextColored(K,"%s",k); ImGui::SameLine(56); ImGui::TextColored(D,"%s",val); };
         const ElrsRecord& m=L.latest;
         int crcp = m.crc_n? (int)(100.0*m.crc_ok/m.crc_n+0.5) : -1;
-        if(crcp>=0) snprintf(s,sizeof(s),"%s  hop %d/80  CRC %d%%",elrs_rate_name((uint8_t)L.rate_idx),L.nhop,crcp);
-        else        snprintf(s,sizeof(s),"%s  hop %d/80",elrs_rate_name((uint8_t)L.rate_idx),L.nhop);
-        if(L.rc.has_rc){ size_t o2=strlen(s); snprintf(s+o2,sizeof(s)-o2,"  %d/s",L.rc.rc_cnt); }
-        row("Link",s,D);
-        if(L.locked) snprintf(s,sizeof(s),"%d,%d,%d,%d  lock %.0f%%",L.u2,L.u3,L.u4,L.u5,L.lock_q/10.0);
-        else         snprintf(s,sizeof(s),"?,?,%d,%d",L.u4,L.u5);
-        row("UID",s,D);
+        if(crcp>=0) snprintf(s,sizeof(s),"%s   hop %d/80   CRC %d%%",elrs_rate_name((uint8_t)L.rate_idx),L.nhop,crcp);
+        else        snprintf(s,sizeof(s),"%s   hop %d/80",elrs_rate_name((uint8_t)L.rate_idx),L.nhop);
+        if(L.rc.has_rc){ size_t o2=strlen(s); snprintf(s+o2,sizeof(s)-o2,"   %d/s",L.rc.rc_cnt); }
+        frow("Link",s);
+        const Phrase* ph = L.locked ? phrase_match(L.u2,L.u3,L.u4,L.u5) : nullptr;
+        if(ph) snprintf(s,sizeof(s),"%s   %d,%d,%d,%d,%d,%d   lock %.0f%%",ph->name,
+                        ph->uid[0],ph->uid[1],ph->uid[2],ph->uid[3],ph->uid[4],ph->uid[5],L.lock_q/10.0);
+        else if(L.locked) snprintf(s,sizeof(s),"?,?,%d,%d,%d,%d   lock %.0f%%",L.u2,L.u3,L.u4,L.u5,L.lock_q/10.0);
+        else snprintf(s,sizeof(s),"?,?,?,?,%d,%d",L.u4,L.u5);
+        frow("UID",s);
     }
     ImGui::EndChild();
 
