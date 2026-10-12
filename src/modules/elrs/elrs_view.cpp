@@ -80,7 +80,7 @@ const std::vector<Phrase>& phrase_db(){
     std::string dir=BEWEPaths::data_dir()+"/modules/elrs"; std::string path=dir+"/phrases.txt";
     FILE* f=fopen(path.c_str(),"rb");
     if(!f){ mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(dir.c_str(),0755); (void)dir;
-        f=fopen(path.c_str(),"wb"); if(f){ fputs("# ELRS 바인딩 문구 (1줄=1개). 매칭되면 UID 대신 문구로 표시.\nshade01\n",f); fclose(f);}
+        f=fopen(path.c_str(),"wb"); if(f){ fputs("# ELRS binding phrases (one per line). Matched phrase shows as the link name.\nshade01\n",f); fclose(f);}
         f=fopen(path.c_str(),"rb"); }
     if(!f) return db;
     char line[128];
@@ -174,6 +174,9 @@ void draw_content(FFTViewer& v, bool just_opened){
     float tw = split_tw>0.f ? split_tw : 400.f;
     if(tw>W-50) tw=W-50; if(tw<300) tw=300;
     float mapw=W-tw-6; if(mapw<10) mapw=10;
+    // 불투명 배경 — 모듈 패널이 메인 워터폴/스펙트럼 위를 완전히 덮는다 (비침 방지)
+    { ImVec2 p0=ImGui::GetCursorScreenPos();
+      ImGui::GetWindowDrawList()->AddRectFilled(p0,ImVec2(p0.x+W,p0.y+H),IM_COL32(18,20,25,255)); }
 
     // 드론별 상태: 0=수신 1=식별중 2=끊김
     enum { ST_LIVE=0, ST_ID=1, ST_LOST=2 };
@@ -268,15 +271,13 @@ void draw_content(FFTViewer& v, bool just_opened){
         const Link& L=*SL; char s[96];
         ImGui::Separator(); ImGui::Spacing();
         ImDrawList* dl=ImGui::GetWindowDrawList(); ImFont* fnt=ImGui::GetFont();
-        float px=ImGui::GetCursorScreenPos().x, pr=px+ImGui::GetContentRegionAvail().x-6;
+        const float PAD=16.f;   // 좌우 여백 — 값/라벨이 패널 벽에 붙지 않게
+        float px=ImGui::GetCursorScreenPos().x+PAD, pr=ImGui::GetCursorScreenPos().x+ImGui::GetContentRegionAvail().x-PAD;
         float y=ImGui::GetCursorScreenPos().y;
         ImU32 kc=IM_COL32(120,132,150,255), vc=IM_COL32(225,225,232,255);
         char ts[12]; hms(L.last,ts);
-        bool arm = armed(L) || (L.hb.has_hb && now_ms-L.hb.t_ms<LOST_MS && L.hb.armed);
-        // ── 상단: 시각(좌) + 상태/모드(우) ──
+        // ── 상단: 수신시각(좌) + 모드(우) ──  (상태는 카드 배지로 표시 — 중복 제거)
         dl->AddText(ImVec2(px,y),kc,ts);
-        const char* stt = st_of(L)==ST_LOST?"끊김" : arm?"비행 중":"대기";
-        float sw=ImGui::CalcTextSize(stt).x; dl->AddText(ImVec2(pr-sw,y),arm?C_ARM:kc,stt);
         const char* md=mode_str(L);
         float bigf=ImGui::GetFontSize()*2.0f; const char* hero = md?md:(L.locked?"LOCKED":"ACQUIRING");
         float hw=fnt->CalcTextSizeA(bigf,FLT_MAX,0,hero).x;
@@ -292,14 +293,14 @@ void draw_content(FFTViewer& v, bool just_opened){
             if(uw) dl->AddText(ImVec2(pr-uw+3,y+vf-ImGui::GetFontSize()-1),kc,unit);
             y+=step;
         };
-        if(L.has_pos){ snprintf(s,sizeof(s),"%.0f",L.alt); bigrow("고도",s,"m"); }
-        if(L.bat.has_bat){ snprintf(s,sizeof(s),"%.1f",L.bat.volt); bigrow("배터리",s,"V");
-                           snprintf(s,sizeof(s),"%.1f",L.bat.cur); bigrow("전류",s,"A"); }
+        if(L.has_pos){ snprintf(s,sizeof(s),"%.0f",L.alt); bigrow("ALT",s,"m"); }
+        if(L.bat.has_bat){ snprintf(s,sizeof(s),"%.1f",L.bat.volt); bigrow("BAT",s,"V");
+                           snprintf(s,sizeof(s),"%.1f",L.bat.cur); bigrow("CUR",s,"A"); }
         if(L.att.has_att){ float yw=L.att.yaw*57.2958f; yw=fmodf(yw,360.f); if(yw<0)yw+=360.f;
-                           snprintf(s,sizeof(s),"%.0f",yw); bigrow("헤딩",s,"\xC2\xB0"); }
-        if(L.vfr.has_vfr){ snprintf(s,sizeof(s),"%.1f",L.vfr.gspd); bigrow("속도",s,"m/s"); }
-        if(L.has_pos){ snprintf(s,sizeof(s),"%.5f",L.lat); bigrow("위도",s,"");
-                       snprintf(s,sizeof(s),"%.5f",L.lon); bigrow("경도",s,""); }
+                           snprintf(s,sizeof(s),"%.0f",yw); bigrow("HDG",s,"\xC2\xB0"); }
+        if(L.vfr.has_vfr){ snprintf(s,sizeof(s),"%.1f",L.vfr.gspd); bigrow("SPD",s,"m/s"); }
+        if(L.has_pos){ snprintf(s,sizeof(s),"%.5f",L.lat); bigrow("LAT",s,"");
+                       snprintf(s,sizeof(s),"%.5f",L.lon); bigrow("LON",s,""); }
         // 커서를 값 블록 끝으로
         ImGui::SetCursorScreenPos(ImVec2(px,y)); ImGui::Spacing();
         // ── 스틱 2칸 (중앙) ──
@@ -320,8 +321,9 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::Dummy(ImVec2(0,B+ImGui::GetFontSize()+12));
         }
         ImGui::Spacing();
-        // ── 하단: 링크 / UID(문구+전체바이트) ──
-        auto frow=[&](const char* k,const char* val){ ImGui::TextColored(K,"%s",k); ImGui::SameLine(56); ImGui::TextColored(D,"%s",val); };
+        // ── 하단: 링크 / UID(문구+전체바이트) ──  (값 블록과 같은 좌측 여백)
+        ImGui::Indent(PAD);
+        auto frow=[&](const char* k,const char* val){ ImGui::TextColored(K,"%s",k); ImGui::SameLine(56+PAD); ImGui::TextColored(D,"%s",val); };
         const ElrsRecord& m=L.latest;
         int crcp = m.crc_n? (int)(100.0*m.crc_ok/m.crc_n+0.5) : -1;
         if(crcp>=0) snprintf(s,sizeof(s),"%s   hop %d/80   CRC %d%%",elrs_rate_name((uint8_t)L.rate_idx),L.nhop,crcp);
@@ -334,6 +336,7 @@ void draw_content(FFTViewer& v, bool just_opened){
         else if(L.locked) snprintf(s,sizeof(s),"?,?,%d,%d,%d,%d   lock %.0f%%",L.u2,L.u3,L.u4,L.u5,L.lock_q/10.0);
         else snprintf(s,sizeof(s),"?,?,?,?,%d,%d",L.u4,L.u5);
         frow("UID",s);
+        ImGui::Unindent(PAD);
     }
     ImGui::EndChild();
 
