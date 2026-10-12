@@ -44,7 +44,10 @@ static bool station_capable(FFTViewer& v){ return v.hw.type == HWType::BLADERF; 
 
 // ELRS 최적 캡처: cf=2439.9(=대역중심, straddle 회피) + sr=44(80채널 alias 전수, 61.44 대비 -28%).
 // ELRS 디코더가 처음 켜지면 자동 전환하고, 마지막으로 꺼지면(운용자가 그 사이 안 건드렸으면) 복원한다.
-static constexpr float ELRS_CF_MHZ = 2439.9f, ELRS_SR_MSPS = 44.0f;
+// sr 은 비정수(소수부 0.5) — 정수 MHz 면 접힌 아웃밴드 채널이 인밴드 채널과 bin 이 정확히
+// 겹쳐(c↔c±sr) blind 락이 오라벨로 q 70% 에 갇힌다. 44.5 면 접힘이 반정수 그리드(500k 중간)로
+// 떨어져 CFO 로 구분된다. cf 이동으론 못 뗀다(두 채널이 같이 움직여 차이=sr 그대로).
+static constexpr float ELRS_CF_MHZ = 2439.9f, ELRS_SR_MSPS = 44.5f;
 static bool  near_f(float a, float b){ float d=a-b; return (d<0?-d:d) < 0.01f; }
 // SDR 재튜닝은 HOST(BEWE_HEADLESS) 전용 — set_frequency 는 GUI 빌드에 없다. host_start 도 HOST 에서만 돈다.
 // apply 만 하고 복원은 안 한다: sr 변경이 bewe_mod_ch_retune 로 워커를 stop/start 시키는데,
