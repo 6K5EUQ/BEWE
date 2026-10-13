@@ -95,7 +95,7 @@ struct Sess {
     int      vf=0;                                   // 통화 요약의 AMBE 프레임 수 (x20ms = 실제 통화 길이)
     int      fid=-1, svc=-1, alg=-1, key=-1, dpf=-1, sap=-1, blocks=-1;
     float    q=-1.f;                                 // 통화 요약: AMBE 프레임당 오류
-    char     station[24]={}; int ch=0;
+    char     station[24]={}; char disp[16]={}; int ch=0;
     bool emg() const { return svc>=0 && (svc&0x80); }
     bool data() const { return dtype==6; }
 };
@@ -216,6 +216,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 S.cc=m.color_code; S.ctype=m.call_type;
                 S.up=S.down=m.t_ms; S.ch=m.ch; S.freq=m.freq;
                 strncpy(S.station, m.station_id, sizeof(S.station)-1);
+                strncpy(S.disp, m.station, sizeof(S.disp)-1);
                 S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; S.vf=m.vframes;
                 S.q=m.ambe_err; S.ended=true; S.enc=m.enc;
                 sess_from(S, m);
@@ -401,8 +402,8 @@ void draw_content(FFTViewer& v, bool just_opened){
             ImGui::PushID(rvis[r]);
             if(S.q>=0.f){ ImVec2 p=ImGui::GetCursorScreenPos();
                 dl->AddCircleFilled(ImVec2(p.x+4,p.y+th*0.5f), 4.f, ImGui::GetColorU32(q_col(S.q))); }
-            if(S.station[0]){ ImVec2 p=ImGui::GetCursorScreenPos();
-                ImGui::SetCursorScreenPos(ImVec2(p.x+14,p.y)); ImGui::TextColored(C_DIM,"%s",S.station); }
+            if(S.disp[0]){ ImVec2 p=ImGui::GetCursorScreenPos();
+                ImGui::SetCursorScreenPos(ImVec2(p.x+14,p.y)); ImGui::TextColored(C_DIM,"%s",S.disp); }
             ImGui::PopID();
             // col2: 화자
             ImGui::TableSetColumnIndex(2);
