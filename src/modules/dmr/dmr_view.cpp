@@ -126,9 +126,6 @@ void sess_from(Sess& s, const DmrRecord& m){
     if(m.sap>=0)       s.sap=m.sap;
     if(m.blocks>=0)    s.blocks=m.blocks;
 }
-void tg_text(const char* fmt_prefix, uint32_t tg, int ctype){
-    ImGui::TextColored(ctype==1?C_PRIV:C_TG, "%s%s%u", fmt_prefix, ctype==1?"->":"", tg);
-}
 // 선택 통화 세부 패널 (draw_content 바닥 — 입력이 F+레이아웃뿐이라 분리)
 void draw_call_detail(const Sess& F, float x0, float W, float detail_h){
     modview::detail_begin("dmr", x0, W, detail_h);
@@ -174,7 +171,6 @@ void draw_content(FFTViewer& v, bool just_opened){
     static std::string focus_key; static int focus_idx=-1;
     static uint32_t sel_tg=0; static bool has_sel=false;
     static int gsort_col=2; static bool gsort_asc=false;          // 기본: 최근 활동순
-    static bool show_all=false;                                   // 음성 없는 TG 도 표시
     static uint64_t rec_play_pending=0;
     static bool rec_atexit=false;
     if(!rec_atexit){ atexit(dmr_rec_cleanup); rec_atexit=true; }
@@ -188,23 +184,23 @@ void draw_content(FFTViewer& v, bool just_opened){
     int total; { std::lock_guard<std::mutex> lk(mtx); total=(int)log.size(); }
     modview::header_bar(v, "dmr", filter, sizeof(filter), total, remote, focus_filter, on_clear);
 
-    // ── 세션/TG 집계 (캐시: n/last_t/filter/정렬/All 게이팅) ──
+    // ── 세션/TG 집계 (캐시: n/last_t/filter/정렬 게이팅) ──
     static std::vector<Sess> sess;
     static std::vector<Tg>   tgs;
     static int64_t last_rec_t=0;
     bool hist = remote && bewe_mod_hist_mode("dmr", nullptr);
     {
         static size_t c_n=(size_t)-1; static int64_t c_last=-1; static char c_filter[64]={'\xff'};
-        static int c_sc=-99; static bool c_asc=false, c_all=false; static double c_ms=0;
+        static int c_sc=-99; static bool c_asc=false; static double c_ms=0;
         double vnow=ImGui::GetTime()*1000.0;
         static std::vector<DmrRecord> snap; bool do_agg=false; int64_t last_t=0;
         // 데이터락은 log 스냅샷 복사까지만 + 250ms 스로틀 (매 프레임 전로그 재집계 방지)
         { std::lock_guard<std::mutex> lk(mtx);
           size_t n_now=log.size(); last_t=n_now?log.back().t_ms:0;
-          bool sigchg=n_now!=c_n||last_t!=c_last||strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=gsort_col||c_asc!=gsort_asc||c_all!=show_all;
+          bool sigchg=n_now!=c_n||last_t!=c_last||strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=gsort_col||c_asc!=gsort_asc;
           if(sigchg && vnow-c_ms>=250){ snap.assign(log.begin(),log.end()); do_agg=true;
               c_n=n_now; c_last=last_t; strncpy(c_filter,filter,sizeof(c_filter)-1); c_filter[63]=0;
-              c_sc=gsort_col; c_asc=gsort_asc; c_all=show_all; c_ms=vnow; } }
+              c_sc=gsort_col; c_asc=gsort_asc; c_ms=vnow; } }
         if(do_agg){
             size_t N=snap.size();
             std::vector<Sess> sv; sv.reserve(256);
@@ -241,7 +237,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 if(S.fid>=0) T.fid=S.fid;
                 if(S.down>=T.last){ T.last=S.down; T.cc=S.cc; T.ctype=S.ctype; T.freq=S.freq; }
             }
-            if(!show_all) tv.erase(std::remove_if(tv.begin(),tv.end(),[](const Tg& T){ return T.calls==0 && !T.data; }), tv.end());
+            tv.erase(std::remove_if(tv.begin(),tv.end(),[](const Tg& T){ return T.calls==0 && !T.data; }), tv.end());
             auto cmp=[&](const Tg& a,const Tg& b)->int{
                 switch(gsort_col){
                     case 0:  return a.tg<b.tg?-1:(a.tg>b.tg?1:0);
@@ -276,15 +272,11 @@ void draw_content(FFTViewer& v, bool just_opened){
     float rightw=W-tw-6; if(rightw<10)rightw=10; if(tw<10)tw=10;
 
     ImGuiTableFlags tf = ImGuiTableFlags_ScrollY|ImGuiTableFlags_RowBg|ImGuiTableFlags_BordersInnerV;
-    const float bar_h = ImGui::GetFrameHeightWithSpacing();   // 각 패널 위 한 줄 (제목/요약)
 
     // ── 좌측: TG 목록 ──
     ImGui::SetCursorPosX(x0);
     ImGui::BeginGroup();
-    ImGui::AlignTextToFramePadding(); ImGui::TextColored(C_DIM,"TALKGROUPS"); ImGui::SameLine(0,8);
-    ImGui::TextColored(C_FAINT,"%d",(int)tgs.size()); ImGui::SameLine(0,16);
-    ImGui::Checkbox("All##dmr_all",&show_all);
-    if(ImGui::BeginTable("##dmr_tg", 7, tf, ImVec2(tw, upper_h-bar_h))){
+    if(ImGui::BeginTable("##dmr_tg", 7, tf, ImVec2(tw, upper_h))){
         ImGui::TableSetupScrollFreeze(1,1);
         ImGui::TableSetupColumn("TG",       ImGuiTableColumnFlags_WidthFixed, 112);
         ImGui::TableSetupColumn("Freq",     ImGuiTableColumnFlags_WidthFixed, 74);
@@ -292,8 +284,8 @@ void draw_content(FFTViewer& v, bool just_opened){
         ImGui::TableSetupColumn("Last",     ImGuiTableColumnFlags_WidthFixed, 64);
         ImGui::TableSetupColumn("Calls",    ImGuiTableColumnFlags_WidthFixed, 44);
         ImGui::TableSetupColumn("Talk",     ImGuiTableColumnFlags_WidthFixed, 64);
-        ImGui::TableSetupColumn("",         ImGuiTableColumnFlags_WidthFixed, 96);
-        modview::sortable_headers(7, gsort_col, gsort_asc, 0);
+        ImGui::TableSetupColumn("",         ImGuiTableColumnFlags_WidthFixed, 48);
+        modview::sortable_headers(7, gsort_col, gsort_asc);
 
         ImGuiListClipper clip; clip.Begin((int)tgs.size());
         while(clip.Step()) for(int r=clip.DisplayStart;r<clip.DisplayEnd;r++){
@@ -364,43 +356,18 @@ void draw_content(FFTViewer& v, bool just_opened){
     const Tg* ST=nullptr;
     if(has_sel) for(const auto& T : tgs) if(T.tg==sel_tg){ ST=&T; break; }
     static std::vector<int> rvis; rvis.clear();      // 세션 인덱스
-    std::vector<std::pair<uint32_t,int>> top_src;
-    ImGui::AlignTextToFramePadding();
     if(ST){
         bool voiced = ST->calls>0 || ST->data;           // 음성/데이터 있는 TG 는 그것만, 없으면 전부
-        std::unordered_map<uint32_t,int> cnt;
         for(int i : ST->si){
             const Sess& S=sess[i];
             if(voiced && !S.voice && !S.data()) continue;
             rvis.push_back(i);
-            if(S.voice) cnt[S.src]++;
         }
-        top_src.assign(cnt.begin(), cnt.end());
-        std::sort(top_src.begin(), top_src.end(), [](const auto& a,const auto& b){ return a.second>b.second; });
-        tg_text("TG ", ST->tg, ST->ctype);
-        ImGui::SameLine(0,16); ImGui::TextColored(C_DIM, "%s", ST->ctype==1?"Individual":"Group");
-        if(ST->cc>=0){ ImGui::SameLine(0,14); ImGui::TextColored(C_DIM, "CC %d", ST->cc); }
-        if(ST->fid>=0){ const char* fn=dmr_fid_name(ST->fid); ImGui::SameLine(0,14);
-            if(fn[0]) ImGui::TextColored(C_DIM,"%s",fn); else ImGui::TextColored(C_DIM,"0x%02X",ST->fid); }
-        char d[16]; dur_str(ST->talk,d,sizeof(d));
-        ImGui::SameLine(0,14); ImGui::TextColored(C_DIM, "%d calls", ST->calls);
-        ImGui::SameLine(0,14); ImGui::TextColored(C_DIM, "%s talk", d);
-        ImGui::SameLine(0,14); ImGui::TextColored(C_DIM, "%d radios", (int)top_src.size());
-        // 많이 말한 무전기 (색 = 아래 목록의 화자 색)
-        for(int n=0; n<(int)top_src.size() && n<6; n++){
-            ImGui::SameLine(0, n?18:28);
-            ImVec2 p=ImGui::GetCursorScreenPos();
-            dl->AddRectFilled(ImVec2(p.x,p.y+3), ImVec2(p.x+9,p.y+12), ImGui::GetColorU32(src_col(top_src[n].first)), 2.f);
-            ImGui::SetCursorScreenPos(ImVec2(p.x+14,p.y));
-            ImGui::TextColored(C_TEXT, "%u", top_src[n].first); ImGui::SameLine(0,5); ImGui::TextColored(C_DIM, "%d", top_src[n].second);
-        }
-    } else {
-        ImGui::TextColored(C_FAINT, "TG");
     }
-    if(ImGui::BeginTable("##dmr_sess", 6, tf, ImVec2(rightw, upper_h-bar_h))){
+    if(ImGui::BeginTable("##dmr_sess", 6, tf, ImVec2(rightw, upper_h))){
         ImGui::TableSetupScrollFreeze(0,1);
         ImGui::TableSetupColumn("Time",  ImGuiTableColumnFlags_WidthFixed, 66);
-        ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 44);   // Play + 품질 점
+        ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 74);   // 품질 점 + 기지
         ImGui::TableSetupColumn("Src",   ImGuiTableColumnFlags_WidthFixed, 86);
         ImGui::TableSetupColumn("Freq",  ImGuiTableColumnFlags_WidthFixed, 74);
         ImGui::TableSetupColumn("Dur",   ImGuiTableColumnFlags_WidthStretch);
@@ -432,37 +399,10 @@ void draw_content(FFTViewer& v, bool just_opened){
                 playing = rst==2 && !rpath.empty() && v.audio_player && v.audio_player->active() && v.audio_player->path()==rpath;
             }
             ImGui::PushID(rvis[r]);
-            if(can_play){
-                if(rst==3) ImGui::TextColored(C_FAINT,"-");                        // 호스트에 파일없음
-                else if(playing){
-                    ImGui::PushStyleColor(ImGuiCol_Button, (ImVec4)ImColor(40,150,70));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4,0));
-                    if(ImGui::Button("##stop", ImVec2(th+4,th))) v.audio_player->stop();
-                    { ImVec2 a=ImGui::GetItemRectMin(), b=ImGui::GetItemRectMax();
-                      dl->AddRectFilled(ImVec2(a.x+6,a.y+4), ImVec2(b.x-6,b.y-4), IM_COL32(230,235,240,255)); }
-                    ImGui::PopStyleVar(); ImGui::PopStyleColor();
-                } else if(rec_play_pending==S.rec_id && rst!=2){
-                    ImGui::TextColored(C_WARN,"...");
-                } else {
-                    ImGui::PushStyleColor(ImGuiCol_Button,        (ImVec4)ImColor(45,95,150));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, (ImVec4)ImColor(58,120,185));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  (ImVec4)ImColor(70,140,210));
-                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4,0));
-                    if(ImGui::ArrowButton("##play", ImGuiDir_Right)){
-                        if(rst==2 && !rpath.empty()){
-                            if(!v.audio_player) v.audio_player=std::make_unique<AudioPlayback>();
-                            v.audio_player->start(rpath, AUDIO_SR);
-                        } else {
-                            bewe_mod_rec_request("dmr", S.station, S.ch, S.rec_id);
-                            rec_play_pending = S.rec_id;
-                        }
-                    }
-                    ImGui::PopStyleVar(); ImGui::PopStyleColor(3);
-                }
-                ImGui::SameLine(0,8);
-            }
             if(S.q>=0.f){ ImVec2 p=ImGui::GetCursorScreenPos();
                 dl->AddCircleFilled(ImVec2(p.x+4,p.y+th*0.5f), 4.f, ImGui::GetColorU32(q_col(S.q))); }
+            if(S.station[0]){ ImVec2 p=ImGui::GetCursorScreenPos();
+                ImGui::SetCursorScreenPos(ImVec2(p.x+14,p.y)); ImGui::TextColored(C_DIM,"%s",S.station); }
             ImGui::PopID();
             // col2: 화자
             ImGui::TableSetColumnIndex(2);
@@ -479,6 +419,23 @@ void draw_content(FFTViewer& v, bool just_opened){
               bool lv=is_live(S); int64_t du = lv ? now-S.up : S.down-S.up;
               ImVec4 c=src_col(S.src);
               float bw=w*(float)std::min<int64_t>(du,15000)/15000.f; if(bw<6) bw=6;
+              if(can_play && rst!=3){                                   // 막대 클릭 = 재생 / 재생 중이면 정지
+                  ImGui::SetNextItemAllowOverlap();
+                  ImGui::PushID(rvis[r]);
+                  if(ImGui::InvisibleButton("##play", ImVec2(bw,th))){
+                      if(playing) v.audio_player->stop();
+                      else if(rst==2 && !rpath.empty()){
+                          if(!v.audio_player) v.audio_player=std::make_unique<AudioPlayback>();
+                          v.audio_player->start(rpath, AUDIO_SR);
+                      } else {
+                          bewe_mod_rec_request("dmr", S.station, S.ch, S.rec_id);
+                          rec_play_pending = S.rec_id;
+                      }
+                  }
+                  if(ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                  ImGui::PopID();
+                  ImGui::SetCursorScreenPos(p);
+              }
               if(playing){
                   float pos=v.audio_player->position_sec(), tot=v.audio_player->total_sec();
                   dl->AddRectFilled(ImVec2(p.x,p.y+3), ImVec2(p.x+bw,p.y+th-3), IM_COL32(40,60,48,255), 3.f);
@@ -488,6 +445,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                   dl->AddRectFilled(ImVec2(p.x,p.y+3), ImVec2(p.x+bw,p.y+th-3),
                       ImGui::GetColorU32(ImVec4(c.x*0.55f,c.y*0.55f,c.z*0.55f,1.f)), 3.f);
                   ImGui::SetCursorScreenPos(ImVec2(p.x+bw+6,p.y)); ImGui::TextColored(lv?C_LIVE:C_TEXT,"%.1fs",du/1000.0);
+                  if(rec_play_pending==S.rec_id && rst!=2){ ImGui::SameLine(0,6); ImGui::TextColored(C_WARN,"..."); }
               } else {
                   char ty[32]; DmrRecord t{}; t.flco=S.flco; t.csbko=S.csbko; t.data_type=S.dtype; t.sap=S.sap; t.dpf=S.dpf;
                   type_str(t,ty,sizeof(ty)); ImGui::TextColored(C_FAINT,"%s",ty);
