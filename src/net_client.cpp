@@ -754,6 +754,8 @@ void NetClient::handle_packet(PacketType type,
                 remote_uplink_kind.store(hb->uplink_kind);
                 remote_uplink_bars.store(hb->uplink_bars);
             }
+            remote_fpga_state.store(len >= (int)(offsetof(PktHeartbeat, fpga_state) + 1)
+                                    ? hb->fpga_state : 0);
             std::lock_guard<std::mutex> lk(remote_antenna_mtx);
             memcpy(remote_antenna, hb->antenna, sizeof(remote_antenna));
             remote_antenna[sizeof(remote_antenna)-1] = '\0';

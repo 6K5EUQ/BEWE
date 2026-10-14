@@ -964,6 +964,12 @@ public:
     std::atomic<bool>  freq_req{false};
     bool  freq_prog=false;
     bool  sc8_mode=false; // SC8_Q7 모드 (122.88 MSPS)
+    // BladeRF FPGA 스펙트럼 모드 — FPGA 가 전 샘플 FFT 를 하고 스펙트럼 프레임만 내려준다.
+    // fpga_req 는 비-캡처 스레드(/fpga 명령)가 세우고 캡처 스레드가 소비한다 (1=진입, 0=복귀).
+    // fpga_state 는 하트비트로 JOIN 에 나간다: 0=꺼짐 1=켜짐 2=전환중.
+    std::atomic<int>     fpga_req{-1};
+    std::atomic<uint8_t> fpga_state{0};
+    bool  fpga_mode=false; // 캡처 스레드 전용
     std::atomic<uint64_t> live_cf_hz{0};  // 스레드 안전 현재 중심주파수 (Hz)
 
     // ── IQ Ring ───────────────────────────────────────────────────────────

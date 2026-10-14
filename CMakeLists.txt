@@ -44,6 +44,21 @@ pkg_check_modules(ZSTD   REQUIRED libzstd)   # FFT uint8 무손실 추가압축
 # 무조건 걸어두면 JOIN 만 쓰는 PC 에서도 설치를 강요하게 된다.
 if(CLI)
     pkg_check_modules(BLADERF REQUIRED libbladeRF)
+    # 다른 libbladeRF 빌드(예: 대역폭 확장판)에 링크하려면 그 .so 가 있는 디렉토리를 준다.
+    # 실행 시에도 그 라이브러리를 쓰도록 rpath 를 박는다. 비우면 시스템 libbladeRF.
+    # 헤더도 반드시 같은 빌드의 것을 쓴다 — 버전마다 enum 이 달라 시스템 헤더로 컴파일하면
+    # 포맷 번호가 어긋난다 (2025.10 은 SC16_Q11_PACKED 가 끼어 SC8_Q7 이 SC8_Q7_META 로 해석됨).
+    set(BEWE_BLADERF_LIBDIR "" CACHE PATH "Directory of an alternative libbladeRF.so")
+    set(BEWE_BLADERF_INCDIR "" CACHE PATH "Include directory (libbladeRF.h) matching BEWE_BLADERF_LIBDIR")
+    if(BEWE_BLADERF_LIBDIR)
+        if(NOT BEWE_BLADERF_INCDIR)
+            message(FATAL_ERROR "BEWE_BLADERF_LIBDIR needs BEWE_BLADERF_INCDIR (headers of the same libbladeRF build)")
+        endif()
+        set(BLADERF_INCLUDE_DIRS ${BEWE_BLADERF_INCDIR})
+        set(BLADERF_LIBRARIES ${BEWE_BLADERF_LIBDIR}/libbladeRF.so)
+        set(CMAKE_BUILD_RPATH ${BEWE_BLADERF_LIBDIR})
+        message(STATUS "libbladeRF: ${BLADERF_LIBRARIES}")
+    endif()
     pkg_check_modules(RTLSDR  REQUIRED librtlsdr)
     pkg_check_modules(VOLK    REQUIRED volk)
     pkg_check_modules(IIO     REQUIRED libiio)

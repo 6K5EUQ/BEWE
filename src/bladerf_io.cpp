@@ -208,13 +208,47 @@ int usb_deep_powercycle(uint16_t vid, uint16_t pid, int off_ms){
     return 0;
 }
 
+// ── FPGA 스펙트럼 모드 (BEWE 전용 BladeRF 게이트웨어, ~/FPGA/bladerf) ────────
+// 게이트웨어는 rx_mux 5 에서 IQ 대신 스펙트럼 프레임을 SC16 스트림으로 내보낸다:
+// 헤더 8워드(마커 2 + {drops,K} + 그룹번호 …) + 16384 bin × 16비트(1024·log2 Σ|X|²),
+// FFT-shift 순서(−fs/2 먼저). rx_mux 0 은 순정 IQ 경로 그대로다.
+static constexpr uint32_t FPGA_MAGIC0 = 0xB3EFA55Au, FPGA_MAGIC1 = 0x5AA5FE3Cu;
+static constexpr int      FPGA_NB = 16384, FPGA_FRAME_WORDS = 8 + FPGA_NB/2;
+static constexpr unsigned FPGA_MUX_SHIFT = 8, FPGA_MUX_MASK = 0x7u << FPGA_MUX_SHIFT, FPGA_MUX_SPEC = 5;
+// 12비트 풀스케일 복소 톤 1프레임의 |X|² = 2^47.04 (bewe_fft 비트정확 모델) → 이걸 0 dBFS 로 둔다
+static constexpr float    FPGA_FS_LOG2 = 47.04f;
+
+static std::string fpga_rbf_path(const char* env, const char* home_rel){
+    const char* e = getenv(env);
+    if(e && *e) return e;
+    const char* h = getenv("HOME");
+    return std::string(h ? h : "") + home_rel;
+}
+static int fpga_set_mux(struct bladerf* d, unsigned mux){
+    uint32_t g = 0;
+    int s = bladerf_config_gpio_read(d, &g);
+    if(s) return s;
+    g = (g & ~FPGA_MUX_MASK) | (mux << FPGA_MUX_SHIFT);
+    return bladerf_config_gpio_write(d, g);
+}
+
 bool FFTViewer::initialize_bladerf(float cf_mhz, float sr_msps){
+    // 대역폭 확장 libbladeRF(bwx) 의 ADC 설정 상한 해제. 순정 libbladeRF 는 이 변수를 안 본다.
+    setenv("BWX_ADC_MAX", "61440000", 0);
+    if(getenv("BEWE_BLADERF_DEBUG")) bladerf_log_set_verbosity(BLADERF_LOG_LEVEL_DEBUG);
     int s=bladerf_open(&dev_blade,nullptr);
     if(s){ bewe_log("bladerf_open: %s\n",bladerf_strerror(s)); return false; }
 
     s=bladerf_set_frequency(dev_blade,BLADERF_CHANNEL_RX(0),(uint64_t)(cf_mhz*1e6));
     if(s){ bewe_log("set_freq: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
 
+    // 122.88 MSPS 는 OVERSAMPLE + SC8 에서만 열린다. 재연결이 이 SR 로 들어오면 그대로
+    // set_sample_rate 하다 "out of range" 로 무한 재시도에 갇혔다 (2026-10-14 DGS-1).
+    sc8_mode = (sr_msps*1e6f >= 122880000.f);
+    if(sc8_mode){
+        s=bladerf_enable_feature(dev_blade,BLADERF_FEATURE_OVERSAMPLE,true);
+        if(s){ bewe_log("enable_feature(OVERSAMPLE): %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    }
     uint32_t actual=0;
     s=bladerf_set_sample_rate(dev_blade,BLADERF_CHANNEL_RX(0),(uint32_t)(sr_msps*1e6),&actual);
     if(s){ bewe_log("set_sr: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
@@ -233,12 +267,13 @@ bool FFTViewer::initialize_bladerf(float cf_mhz, float sr_msps){
     s=bladerf_enable_module(dev_blade,BLADERF_CHANNEL_RX(0),true);
     if(s){ bewe_log("enable: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
 
-    s=bladerf_sync_config(dev_blade,BLADERF_RX_X1,BLADERF_FORMAT_SC16_Q11,512,16384,128,5000);
+    s=bladerf_sync_config(dev_blade,BLADERF_RX_X1,sc8_mode?BLADERF_FORMAT_SC8_Q7:BLADERF_FORMAT_SC16_Q11,512,16384,128,5000);
     if(s){ bewe_log("sync: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
 
     bewe_log("BladeRF: %.2f MHz  %.2f MSPS  BW %.2f MHz\n",cf_mhz,actual/1e6f,actual_bw/1e6f);
 
     hw = make_bladerf_config(actual);
+    if(sc8_mode) hw.iq_scale = 128.0f; // SC8_Q7: 7bit > 128
     // 재초기화(chassis 1 / powercycle / 자동 재연결)에서는 운용자가 맞춰 둔 gain 을
     // 지켜야 한다. 무조건 gain_default 로 덮으면 복구 때마다 감도가 조용히 바뀐다
     // (DGS-X 실측: 21.0 dB > 10.0 dB). 최초 오픈일 때만 기본값을 채운다.
@@ -314,6 +349,146 @@ void FFTViewer::capture_and_process(){
     // sync_rx 연속 타임아웃 상한 (3s x 3 = 9s). FFT-stall watchdog(10s)보다 먼저 스스로 감지.
     static constexpr int RX_TIMEOUT_MAX = 3;
     int rx_timeouts = 0;
+
+    // ── FPGA 스펙트럼 모드 ────────────────────────────────────────────────
+    // 재연결로 새 캡처 스레드가 뜨면 항상 IQ 모드에서 시작한다 (장치 쪽 mux 도 0 으로).
+    fpga_mode = false;
+    fpga_state.store(0, std::memory_order_relaxed);
+    if(dev_blade) fpga_set_mux(dev_blade, 0);
+    std::vector<uint32_t> fpga_buf(32768), fpga_fr(FPGA_FRAME_WORDS);
+    std::vector<float> fpga_bin(FPGA_NB);
+    int fpga_fill = -1, fpga_acc_n = 0, fpga_skip = 0;
+    uint32_t fpga_prev = 0;
+
+    // FPGA 를 다시 올린 뒤에는 같은 핸들을 계속 쓰면 RFIC 보정이 타임아웃난다
+    // (실측 2026-10-14: set_sample_rate → "Calibration TIMEOUT (0x16, 0x80)" 후 장치가
+    // 'Insufficient initialization' 으로 굳음). 단독 시험처럼 닫고 새로 연다.
+    auto fpga_reopen = [&]() -> bool {
+        bladerf_close(dev_blade);
+        dev_blade = nullptr;
+        struct bladerf* d = nullptr;
+        int s = bladerf_open(&d, nullptr);
+        if(s){ bewe_log("[FPGA] reopen failed: %s\n", bladerf_strerror(s)); return false; }
+        dev_blade = d;
+        return true;
+    };
+    // 기존 IQ 설정으로 되돌린다 — 포맷/OVERSAMPLE/SR/BW/sync 는 아래 SR 변경 경로가 다시 잡는다.
+    auto fpga_reinit_iq = [&](){
+        bladerf_enable_feature(dev_blade, BLADERF_FEATURE_OVERSAMPLE, false);
+        sc8_mode = false;
+        bladerf_set_gain_mode(dev_blade, BLADERF_CHANNEL_RX(0), BLADERF_GAIN_MGC);
+        bladerf_set_frequency(dev_blade, BLADERF_CHANNEL_RX(0), header.center_frequency);
+        pending_sr_msps = header.sample_rate / 1e6f;
+        sr_change_req = true;
+    };
+    auto fpga_leave = [&](){
+        fpga_state.store(2, std::memory_order_relaxed);
+        fpga_set_mux(dev_blade, 0);
+        bladerf_enable_module(dev_blade, BLADERF_CHANNEL_RX(0), false);
+        const std::string rbf = fpga_rbf_path("BEWE_FPGA_STOCK_RBF",
+                                              "/FPGA/bladerf/backup/stock_flash/stock_hostedxA9.rbf");
+        if(access(rbf.c_str(), R_OK) == 0){
+            int s = bladerf_load_fpga(dev_blade, rbf.c_str());
+            bewe_log("[FPGA] stock image %s: %s\n", rbf.c_str(), s ? bladerf_strerror(s) : "loaded");
+            if(!fpga_reopen()){
+                fpga_mode = false;
+                fpga_state.store(0, std::memory_order_relaxed);
+                sdr_stream_error.store(true);   // 재연결 경로가 장치를 다시 잡는다
+                return;
+            }
+        } else {
+            // mux 0 이 순정 IQ 경로라 이미지를 못 바꿔도 IQ 는 정상 동작한다.
+            bewe_log("[FPGA] stock image %s not found - keeping BEWE gateware (mux 0 = stock IQ)\n", rbf.c_str());
+        }
+        fpga_mode = false;
+        fpga_reinit_iq();
+        fpga_state.store(0, std::memory_order_relaxed);
+        bewe_log("[FPGA] spectrum mode off\n");
+    };
+    auto fpga_enter = [&](){
+        const std::string rbf = fpga_rbf_path("BEWE_FPGA_SPEC_RBF",
+                                              "/FPGA/bladerf/firmware/timing_fix_v3_GOOD/hosted.rbf");
+        fpga_state.store(2, std::memory_order_relaxed);
+        bladerf_enable_module(dev_blade, BLADERF_CHANNEL_RX(0), false);
+        int s = bladerf_load_fpga(dev_blade, rbf.c_str());
+        if(s){
+            bewe_log("[FPGA] load %s failed: %s\n", rbf.c_str(), bladerf_strerror(s));
+            fpga_reinit_iq();
+            fpga_state.store(0, std::memory_order_relaxed);
+            return;
+        }
+        if(!fpga_reopen()){
+            fpga_state.store(0, std::memory_order_relaxed);
+            sdr_stream_error.store(true);
+            return;
+        }
+        // 새로 연 핸들은 RFIC 가 초기값이라 전부 다시 잡는다.
+        // 순서: SC16 sync 를 OVERSAMPLE 보다 먼저 (2025.10 은 OVERSAMPLE 이 켜진 뒤의 SC16 을 거부).
+        const uint32_t sr = header.sample_rate;
+        bladerf_set_frequency(dev_blade, BLADERF_CHANNEL_RX(0), header.center_frequency);
+        // 스펙트럼 스트림은 ~1.6 MB/s 라 버퍼 하나(16384 샘플)가 차는 데 ~40 ms 걸린다. IQ 처럼
+        // 전송 128개를 걸어두면 마지막 전송이 5 s 를 넘겨 'Transfer timed out' 이 쏟아진다.
+        s = bladerf_sync_config(dev_blade, BLADERF_RX_X1, BLADERF_FORMAT_SC16_Q11, 32, 16384, 16, 5000);
+        const bool os = sr >= 122880000;
+        if(!s) s = bladerf_enable_feature(dev_blade, BLADERF_FEATURE_OVERSAMPLE, os);
+        uint32_t asr = 0, abw = 0;
+        if(!s) s = bladerf_set_sample_rate(dev_blade, BLADERF_CHANNEL_RX(0), sr, &asr);
+        if(!s) bladerf_set_bandwidth(dev_blade, BLADERF_CHANNEL_RX(0), (uint32_t)(asr*0.8f), &abw);
+        bladerf_set_gain_mode(dev_blade, BLADERF_CHANNEL_RX(0), BLADERF_GAIN_MGC);
+        set_gain(gain_db);
+        if(!s) s = fpga_set_mux(dev_blade, FPGA_MUX_SPEC);
+        if(!s) s = bladerf_enable_module(dev_blade, BLADERF_CHANNEL_RX(0), true);
+        if(s){
+            bewe_log("[FPGA] configure failed: %s - back to IQ\n", bladerf_strerror(s));
+            fpga_mode = true;   // fpga_leave 가 정리하도록
+            fpga_leave();
+            return;
+        }
+        fpga_mode = true; sc8_mode = false;
+        fpga_fill = -1; fpga_prev = 0; fpga_acc_n = 0; fpga_skip = 2;   // 첫 그룹은 시작 과도라 버린다
+        std::fill(pacc.begin(), pacc.end(), 0.0f); fcnt = 0;
+        rx_avail = 0; rx_pos = 0;
+        autoscale_req.store(true, std::memory_order_relaxed);
+        LongWaterfall::request_rotate();
+        fpga_state.store(1, std::memory_order_relaxed);
+        bewe_log("[FPGA] spectrum mode on: %s, %.2f MS/s (oversample=%d) BW %.2f MHz\n",
+                 rbf.c_str(), asr/1e6f, (int)os, abw/1e6f);
+    };
+    // 스펙트럼 프레임 1개 → 현재 fft_size 로 재표본해 pacc 에 누적, IQ 모드와 같은 행 속도로 커밋
+    auto fpga_frame = [&](){
+        if(fpga_skip > 0){ fpga_skip--; return; }
+        if(!render_visible.load(std::memory_order_relaxed) ||
+           spectrum_pause.load(std::memory_order_relaxed)) return;
+        const int K = std::max(1u, fpga_fr[3] & 0xffffu);
+        const float inv = 1.0f / ((float)K * exp2f(FPGA_FS_LOG2));
+        // payload 워드 j = {bin(2j+1), bin(2j)}, FFT-shift 순서 → natural 순서(DC 가 0번)로
+        for(int p = 0; p < FPGA_NB; p++){
+            const uint32_t w = fpga_fr[8 + (p >> 1)];
+            const uint32_t val = (p & 1) ? (w >> 16) : (w & 0xffffu);
+            fpga_bin[(p + FPGA_NB/2) & (FPGA_NB-1)] = exp2f(val / 1024.0f) * inv + 1e-10f;
+        }
+        const int M = fft_size;
+        if(M <= FPGA_NB){
+            for(int t = 0; t < M; t++){
+                const int a = (int)((int64_t)t*FPGA_NB/M), b = (int)((int64_t)(t+1)*FPGA_NB/M);
+                float sum = 0.f;
+                for(int k = a; k < b; k++) sum += fpga_bin[k];
+                pacc[t] += sum / (float)(b - a);
+            }
+        } else {
+            for(int t = 0; t < M; t++) pacc[t] += fpga_bin[(int64_t)t*FPGA_NB/M];
+        }
+        fpga_acc_n++;
+        const float fps     = header.sample_rate / ((float)FPGA_NB * K);
+        const float rows_ps = header.sample_rate / ((float)fft_input_size * std::max(1, time_average));
+        const int   need    = std::max(1, (int)lrintf(fps / std::max(1.0f, rows_ps)));
+        if(fpga_acc_n >= need){
+            pacc[0] = (pacc[1] + pacc[M-1]) * 0.5f;
+            commit_fft_row(pacc, fpga_acc_n);
+            std::fill(pacc.begin(), pacc.end(), 0.0f);
+            fpga_acc_n = 0;
+        }
+    };
     // 온도는 장치를 소유한 이 스레드에서만 읽는다 (fft_viewer.hpp 의 sdr_temp_c 주석 참조).
     auto temp_last = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 
@@ -340,6 +515,18 @@ void FFTViewer::capture_and_process(){
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             rx_avail=0; rx_pos=0;
             continue;
+        }
+
+        // ── FPGA 스펙트럼 모드 전환 (/fpga on|off) — 장치를 소유한 이 스레드에서만 ──
+        {
+            const int freq_fpga = fpga_req.exchange(-1, std::memory_order_acq_rel);
+            if(freq_fpga == 1 && !fpga_mode)      fpga_enter();
+            else if(freq_fpga == 0 && fpga_mode)  fpga_leave();
+        }
+        // FPGA 모드에선 SR 을 바꾸지 않는다 (아래 SR 경로는 IQ 포맷을 다시 잡는다).
+        if(fpga_mode && sr_change_req){
+            sr_change_req = false;
+            bewe_log("[FPGA] sample-rate change ignored in FPGA spectrum mode\n");
         }
 
         // ── FFT size change — off-lock 재할당 + atomic swap (broadcast race 방지)
@@ -486,6 +673,31 @@ void FFTViewer::capture_and_process(){
                 update_dem_by_freq(cf);
             }
             freq_req.store(false, std::memory_order_relaxed); freq_prog=false;
+        }
+
+        // ── FPGA 스펙트럼 모드 RX: 프레임 스트림 파싱 (IQ ring / 채널은 쓰지 않는다) ──
+        if(fpga_mode){
+            int status = bladerf_sync_rx(dev_blade, fpga_buf.data(), (unsigned)fpga_buf.size(), nullptr, 3000);
+            if(status){
+                if(status == BLADERF_ERR_TIMEOUT && ++rx_timeouts < RX_TIMEOUT_MAX) continue;
+                bewe_log("[FPGA] RX error: %s - reconnecting\n", bladerf_strerror(status));
+                blade_teardown();
+                sdr_stream_error.store(true);
+                break;
+            }
+            rx_timeouts = 0;
+            for(uint32_t w : fpga_buf){
+                if(fpga_fill < 0){
+                    if(fpga_prev == FPGA_MAGIC0 && w == FPGA_MAGIC1){
+                        fpga_fr[0] = FPGA_MAGIC0; fpga_fr[1] = FPGA_MAGIC1; fpga_fill = 2;
+                    }
+                } else {
+                    fpga_fr[fpga_fill++] = w;
+                    if(fpga_fill == FPGA_FRAME_WORDS){ fpga_fill = -1; fpga_frame(); }
+                }
+                fpga_prev = w;
+            }
+            continue;
         }
 
         // ── RX: 고정 청크(min 8192)로 읽기 > fft_size 무관 일정 throughput ──

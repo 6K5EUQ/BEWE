@@ -136,7 +136,8 @@ void FFTViewer::set_gain(float db){
 
     if(hw.type == HWType::BLADERF){
         int gain_int = (int)(db + 0.5f);
-        bladerf_set_gain(dev_blade, BLADERF_CHANNEL_RX(0), gain_int);
+        // FPGA 모드 전환 중엔 캡처 스레드가 핸들을 닫았다 다시 연다 (bladerf_io.cpp)
+        if(dev_blade) bladerf_set_gain(dev_blade, BLADERF_CHANNEL_RX(0), gain_int);
     } else if(hw.type == HWType::RTLSDR){
         int snapped = HWConfig::rtl_snap_gain(db);
         rtlsdr_set_tuner_gain(dev_rtl, snapped);

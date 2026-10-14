@@ -6746,6 +6746,22 @@ void run_streaming_viewer(){
             // SDR — 표시 전용
             rx=draw_ind(rx,"SDR", sdr_led);
 
+            // FPGA — HOST 가 BladeRF 일 때만. 클릭하면 /fpga on|off 를 HOST 에 보낸다.
+            // 색은 HOST 하트비트의 fpga_state (0=빨강 꺼짐, 1=초록 켜짐, 2=노랑 전환중).
+            if(v.net_cli && v.net_cli->is_connected()){
+                bool blade = false;
+                {
+                    std::lock_guard<std::mutex> lk(v.net_cli->remote_antenna_mtx);
+                    blade = strncmp(v.net_cli->remote_sdr_kind, "BladeRF", 7) == 0;
+                }
+                if(blade){
+                    const uint8_t fs = v.net_cli->remote_fpga_state.load();
+                    const int fpga_led = fs == 1 ? 1 : fs == 2 ? 2 : 0;
+                    if(click_ind(rx, "FPGA", fpga_led) && fs != 2)
+                        v.net_cli->send_chat(fs == 1 ? "/fpga off" : "/fpga on");
+                }
+            }
+
         }
         ImGui::End();
 

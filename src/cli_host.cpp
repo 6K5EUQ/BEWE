@@ -512,6 +512,17 @@ void FFTViewer::set_channel_detect(int ch_idx, bool on){
 static std::atomic<bool> g_shutdown{false};
 static void sig_handler(int){ g_shutdown.store(true); }
 
+// "/fpga on|off" — BladeRF FPGA 스펙트럼 모드. 채팅·stdin 공용. 실제 전환(FPGA RAM 로드,
+// 재설정)은 장치를 소유한 캡처 스레드가 하고, 결과는 하트비트 fpga_state 로 나간다.
+static const char* fpga_command(FFTViewer& v, const char* arg){
+    while(*arg == ' ') arg++;
+    if(v.hw.type != HWType::BLADERF)          return "FPGA mode needs a BladeRF.";
+    if(v.rx_stopped.load() || !v.is_running)  return "No SDR running - start RX first.";
+    if(strcmp(arg, "on") == 0){  v.fpga_req.store(1); return "FPGA spectrum mode requested."; }
+    if(strcmp(arg, "off") == 0){ v.fpga_req.store(0); return "FPGA spectrum mode off requested."; }
+    return "Usage: /fpga on|off";
+}
+
 // Central 궤도원소 스냅샷 (leo_/all_YYYYMMDD.txt) — central_server.cpp db_subdir_for 와 같은 판정
 static bool is_tle_snapshot(const char* fn){
     size_t n = strlen(fn);
@@ -1731,6 +1742,12 @@ void run_cli_host(){
                 v.net_srv->broadcast_chat("SYSTEM", up ? "Autoscale requested."
                                                        : "No SDR running - start RX first.");
         }
+        // "/fpga on|off" — JOIN 하단바 FPGA 램프 클릭이 이 줄을 보낸다.
+        else if(strncmp(msg, "/fpga", 5) == 0 && (msg[5] == 0 || msg[5] == ' ')){
+            bewe_log_push(0,"[CMD:%s] %s\n", from, msg);
+            const char* r = fpga_command(v, msg + 5);
+            if(v.net_srv) v.net_srv->broadcast_chat("SYSTEM", r);
+        }
         // "/powercycle partial|full" — /chassis 1 reset 이 안 먹을 때의 상위 복구.
         // JOIN 이든 HOST UI 든 여기로 모인다. 실제 동작은 메인 루프가 한다
         // (SDR 재초기화가 캡처 스레드 수명을 건드리므로 네트워크 스레드에선 안 된다).
@@ -2841,7 +2858,8 @@ void run_cli_host(){
                                                cpu_pct, ram_pct, cpu_temp, v.host_antenna, sk,
                                                v.sysmon_bat.load(), up_x100, v.sysmon_bat_ac.load(),
                                                df_st, (int8_t)lrint(v.df_snr_threshold()),
-                                               v.sysmon_uplink_kind.load(), v.sysmon_uplink_bars.load());
+                                               v.sysmon_uplink_kind.load(), v.sysmon_uplink_bars.load(),
+                                               v.fpga_state.load());
             }
         }
 
@@ -3493,6 +3511,9 @@ void run_cli_host(){
                     v.autoscale_req.store(true, std::memory_order_relaxed);
                     bewe_log_push(0,"[CLI] Autoscale requested.\n");
                 }
+            } else if(line.rfind("/fpga", 0) == 0 && (line.size() == 5 || line[5] == ' ')){
+                bewe_log_push(0,"[CMD:CLI] %s\n", line.c_str());
+                bewe_log_push(0,"[CLI] %s\n", fpga_command(v, line.c_str() + 5));
             } else if(line.rfind("/freq", 0) == 0){
                 // /freq <MHz> — 중심 주파수 변경 (HOST 자기 SDR + JOIN sync)
                 const char* arg = line.c_str() + 5;
@@ -3526,8 +3547,9 @@ void run_cli_host(){
                                   v.header.sample_rate/1e6);
                 } else {
                     float msps = (float)atof(arg);
-                    if(msps < 0.1f || msps > 61.44f){
-                        bewe_log_push(0,"  Invalid SR (0.1~61.44 MSPS): %s\n", arg);
+                    const float sr_max = v.hw.type == HWType::BLADERF ? 122.88f : 61.44f;
+                    if(msps < 0.1f || msps > sr_max){
+                        bewe_log_push(0,"  Invalid SR (0.1~%.2f MSPS): %s\n", sr_max, arg);
                     } else {
                         bewe_log_push(0,"[CMD:CLI] /sr -> %.2f MSPS\n", msps);
                         v.pending_sr_msps = msps;
