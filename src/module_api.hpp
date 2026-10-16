@@ -69,6 +69,10 @@ struct BeweModule {
     void (*log_stash)();     // 라이브 log → 임시버퍼 (Hist 진입; log 비움)
     void (*log_restore)();   // 임시버퍼 → log 복원 (Hist 종료; 과거 데이터 폐기)
     void (*on_hist_file)(const char* station, const char* data, size_t n); // 과거 JSONL 1개 파싱→log append
+    // ── HOST: 주기 틱 (bewe_mod_reconcile 안, ~1Hz) + Central 저장 확인(ARCH_ACK) 수신 ──
+    // 일 단위 데이터를 Central 로 올리고 확인을 받은 뒤 로컬을 정리하는 모듈용. nullptr = 미사용.
+    void (*host_tick)(FFTViewer& v);
+    void (*on_arch_ack)(const MpArchAck& a);
 };
 
 void bewe_register_module(const BeweModule& m);
@@ -105,6 +109,9 @@ void bewe_mod_set_avail(const char* id, bool ok);                     // HOST �
 bool bewe_mod_avail(const char* id, const char* station);             // 조회 (""=로컬)
 // 그 기지 그 채널에서 이 모듈이 돌고 있나 (버튼 점등용). station "" = 로컬 host_mask.
 bool bewe_mod_ch_on(const char* id, const char* station, int ch);
+// HOST → Central: 모듈 패킷 1개 송신 (id=모듈, kind=BEWE_MK_*). 송신로가 없으면(JOIN/미접속) false.
+bool bewe_mod_host_send(const char* id, uint8_t kind, const void* d, size_t n);
+bool bewe_mod_host_ready();   // HOST 송신로가 연결돼 있나
 void bewe_mod_rec_request(const char* id, const char* station, int ch, uint64_t rec_id);            // JOIN→HOST: 녹음 WAV 요청
 void bewe_mod_rec_send(const char* id, uint64_t rec_id, uint32_t total, uint32_t off, const void* b, uint32_t n); // HOST→JOIN: WAV 청크 회신
 // HOST 워커 → 디코드 1건 방출: Central 전송(+로컬 뷰 반영). payload = 모듈 정의 레코드

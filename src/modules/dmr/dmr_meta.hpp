@@ -32,7 +32,6 @@ struct DmrRecord {
     int      vframes = 0;       // 통화 종료 요약: 음성 프레임 수 (>0 = 요약 레코드)
     float    ambe_err = -1.f;   // 통화 종료 요약: AMBE 프레임당 평균 오류수
     float    sig_db = -999.f;   // 통화 종료 요약: 채널 신호 평균 (dBFS)
-    bool     no_fetch = false;  // 과거 아카이브 레코드 → WAV 페치 불가 (Play 숨김; JOIN 전용, wire 무)
     char     station[16] = {};  // 복조 기지 표시명 (DGS-2 / LOCAL)
     char     station_id[24] = {};  // 복조 기지 full id (WAV 페치 라우팅용; JOIN 전용, wire 무)
 };

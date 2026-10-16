@@ -297,6 +297,9 @@ struct HostRoom {
     // ── HOST→Central 모듈 전일 JSONL 아카이브 push 수신 (mux_loop 단일 스레드) ─
     struct ArchRx { char date[9]={}; uint32_t total=0, raw=0; std::string buf; bool active=false; };
     std::map<std::string, ArchRx> arch_rx;   // 모듈 id → 수신 중 상태
+    // ── HOST→Central 하루치 통화 녹음(Opus) 묶음 push 수신 (mux_loop 단일 스레드) ─
+    struct RArchRx { char date[9]={}; uint32_t total=0, count=0; std::string buf; bool active=false; };
+    std::map<std::string, RArchRx> rarch_rx;   // 모듈 id → 수신 중 상태
 
     mutable std::mutex                    joins_mtx;
     std::vector<std::shared_ptr<JoinEntry>> joins;

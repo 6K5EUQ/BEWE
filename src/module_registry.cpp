@@ -21,6 +21,9 @@
 #include <thread>
 #include <atomic>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <algorithm>
 
 static int64_t mod_now_ms(){
     return (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -374,11 +377,38 @@ static void host_arch_push_check(){
     const char* home = getenv("HOME");
     std::string base = home ? std::string(home) : std::string(".");
     time_t tnow = time(nullptr);
+    // ACK 를 받는 모듈(on_arch_ack): 날짜 제한 없이 미push 파일 전부 + push 했는데 1시간 넘게 확인(.acked)이
+    // 없는 파일을 다시 보낸다 (Central 재시작·구버전 Central 대비, 덮어쓰기라 안전). 확인 뒤 정리는 모듈이 한다.
+    {
+        struct tm tv{}; KST::to_tm(tnow, tv);
+        char today[9]; snprintf(today,sizeof(today),"%04d%02d%02d",tv.tm_year+1900,tv.tm_mon+1,tv.tm_mday);
+        for(auto& m : reg()){
+            if(!m.on_arch_ack) continue;
+            std::string dir = base + "/BEWE/modules/" + m.id, pre = std::string(m.id) + "_";
+            std::vector<std::string> names;
+            if(DIR* dp=opendir(dir.c_str())){ struct dirent* e;
+                while((e=readdir(dp))){ std::string n=e->d_name;
+                    if(n.size()==pre.size()+14 && n.compare(0,pre.size(),pre)==0 && n.compare(n.size()-6,6,".jsonl")==0) names.push_back(n); }
+                closedir(dp); }
+            std::sort(names.begin(), names.end());
+            for(auto& n : names){
+                std::string d = n.substr(pre.size(), 8);
+                if(d >= today) continue;
+                std::string path = dir + "/" + n;
+                struct stat st{};
+                if(stat((path+".acked").c_str(),&st)==0) continue;
+                if(stat((path+".pushed").c_str(),&st)==0 && tnow - st.st_mtime < 3600) continue;
+                g_arch_pushing=true;
+                std::thread(host_arch_push_file, std::string(m.id), path, d).detach();
+                return;
+            }
+        }
+    }
     for(int back=1; back<=7; back++){                 // 어제~7일 전 (오늘 제외 — 파일 진행 중)
         struct tm tv{}; KST::to_tm(tnow - (time_t)back*86400, tv);
         char d[9]; snprintf(d,sizeof(d),"%04d%02d%02d",tv.tm_year+1900,tv.tm_mon+1,tv.tm_mday);
         for(auto& m : reg()){
-            if(!m.target_modes) continue;
+            if(!m.target_modes || m.on_arch_ack) continue;   // ACK 모듈은 위에서 처리
             std::string path = base + "/BEWE/modules/" + m.id + "/" + m.id + "_" + d + ".jsonl";
             FILE* f=fopen(path.c_str(),"rb"); if(!f) continue; fclose(f);
             FILE* mk=fopen((path+".pushed").c_str(),"rb"); if(mk){ fclose(mk); continue; }
@@ -389,7 +419,11 @@ static void host_arch_push_check(){
     }
 }
 
+bool bewe_mod_host_ready(){ return (bool)g_broadcast; }
+bool bewe_mod_host_send(const char* id, uint8_t kind, const void* d, size_t n){ return bcast(id, kind, d, n); }
+
 void bewe_mod_reconcile(FFTViewer& v){
+    for(auto& m : reg()) if(m.host_tick) m.host_tick(v);   // 일 단위 업로드 등 (모듈이 스스로 주기 제한)
     host_arch_push_check();                            // 00시 롤오버/미push 회수 (SDR 에러와 무관)
     // 자기무장 모듈(host_poll)은 SDR 에러 중에도 돌린다 — 채널이 사라지거나 detect 가
     // 꺼진 걸 반영해 **해제**하는 일도 여기서 하기 때문이다. 아래 재장전만 에러 시 건너뛴다.
@@ -975,6 +1009,8 @@ void bewe_mod_route(FFTViewer& v, bool host_side, const uint8_t* payload, size_t
             char stn[25]={}; memcpy(stn, r->station, 24);
             if(g_my_station[0] && strncmp(stn, g_my_station, 24)!=0) return;
             if(m->on_rec_req) m->on_rec_req(v, r->ch, r->rec_id);
+        } else if(h->kind == BEWE_MK_ARCH_ACK && n >= sizeof(MpArchAck)){     // Central 저장 완료 확인
+            if(m->on_arch_ack) m->on_arch_ack(*reinterpret_cast<const MpArchAck*>(d));
         }
         return;
     }

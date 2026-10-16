@@ -90,7 +90,7 @@ struct Sess {
     int64_t  up=0, down=0;
     int      flco=-1, csbko=-1, dtype=-1;
     bool     voice=false, enc=false, ended=false;   // ended = 종료 신호(Term LC) 또는 통화 요약 수신
-    uint64_t rec_id=0; bool no_fetch=false;
+    uint64_t rec_id=0;
     float    freq=0.f;                               // 채널 중심 MHz
     int      vf=0;                                   // 통화 요약의 AMBE 프레임 수 (x20ms = 실제 통화 길이)
     int      fid=-1, svc=-1, alg=-1, key=-1, dpf=-1, sap=-1, blocks=-1;
@@ -217,7 +217,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 S.up=S.down=m.t_ms; S.ch=m.ch; S.freq=m.freq;
                 strncpy(S.station, m.station_id, sizeof(S.station)-1);
                 strncpy(S.disp, m.station, sizeof(S.disp)-1);
-                S.rec_id=m.rec_id; S.no_fetch=m.no_fetch; S.vf=m.vframes;
+                S.rec_id=m.rec_id; S.vf=m.vframes;
                 S.q=m.ambe_err; S.ended=true; S.enc=m.enc;
                 sess_from(S, m);
                 ridx[m.rec_id]=(int)sv.size(); sv.push_back(S);
@@ -394,7 +394,7 @@ void draw_content(FFTViewer& v, bool just_opened){
             // col1: Play / 품질 점
             ImGui::TableSetColumnIndex(1);
             std::string rpath; int rst=0; bool playing=false;
-            bool can_play = S.rec_id && !S.no_fetch && S.voice;
+            bool can_play = S.rec_id && S.voice;
             if(can_play){
                 rst = dmr_rec_state(S.rec_id, rpath);
                 playing = rst==2 && !rpath.empty() && v.audio_player && v.audio_player->active() && v.audio_player->path()==rpath;

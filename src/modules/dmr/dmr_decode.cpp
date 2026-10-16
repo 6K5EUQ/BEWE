@@ -96,11 +96,8 @@ void worker(FFTViewer& v, int ch_idx){
     };
     auto rec_open = [&](){
         rec_close();
-        std::string dir = BEWEPaths::data_dir()+"/modules/dmr/rec";
-        mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
-        mkdir((BEWEPaths::data_dir()+"/modules/dmr").c_str(),0755);
-        mkdir(dir.c_str(),0755);
         cur_rec_id=(uint64_t)now_ms();
+        std::string dir = rec_day_dir_ms((int64_t)cur_rec_id);   // YYYY-MM-DD (KST) 일자 폴더
         char fn[192]; snprintf(fn,sizeof(fn),"%s/dmr_%llu_%u_%u_%d.wav", dir.c_str(),
             (unsigned long long)cur_rec_id, pend_src, pend_dst, pend_slot);
         rec_fp=fopen(fn,"wb"); rec_frames=0;

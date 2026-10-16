@@ -5,6 +5,7 @@
 #include "fft_viewer.hpp"
 #include "bewe_paths.hpp"
 #include "kst_time.hpp"
+#include "dmr_rec_codec.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,9 @@
 #include <algorithm>
 #include <vector>
 #include <string>
+#include <set>
+#include <thread>
+#include <unistd.h>
 
 namespace dmr_mod {
 
@@ -247,7 +251,6 @@ static void on_hist_file(const char* station, const char* data, size_t n){
     store_parse_jsonl(data, n, parsed);
     for(auto& m : parsed){
         strncpy(m.station, station, sizeof(m.station)-1); m.station[sizeof(m.station)-1]=0;
-        m.no_fetch = true;   // 과거 아카이브: station_id 없어 WAV 페치 불가 → Play 숨김(무한 loading 방지). rec_id 는 품질 요약 연결용으로 유지
     }
     std::lock_guard<std::mutex> lk(mtx);
     log.insert(log.end(), parsed.begin(), parsed.end());
@@ -270,20 +273,44 @@ void local_load_today(FFTViewer& v){
 }
 #endif
 
-// ── 온디맨드 통화 녹음(WAV) 페치 ───────────────────────────────────────────
-static std::string rec_dir(){     return BEWEPaths::data_dir() + "/modules/dmr/rec"; }
+// ── 통화 녹음: 일자 폴더 + 온디맨드 페치 ───────────────────────────────────────
+static std::string rec_dir(){     return BEWEPaths::data_dir() + "/modules/dmr/rec"; }   // 구 단일 폴더 (이전 파일 호환)
 static std::string rec_tmp_dir(){ return BEWEPaths::data_dir() + "/tmp/dmr_rec"; }
 
-// HOST: rec_id 에 해당하는 WAV(dmr_<recid>_*.wav) 찾아 청크로 회신. 없으면 total=0.
+static std::string day_ymd_of_ms(int64_t t_ms){
+    char d[11]; time_t t=(time_t)(t_ms/1000); struct tm tv; KST::to_tm(t, tv);
+    snprintf(d,sizeof(d),"%04d-%02d-%02d",tv.tm_year+1900,tv.tm_mon+1,tv.tm_mday);
+    return d;
+}
+std::string rec_day_dir_path(int64_t t_ms){ return store_dir() + "/" + day_ymd_of_ms(t_ms); }
+std::string rec_day_dir_ms(int64_t t_ms){
+    mkdirs(store_dir());
+    std::string d = rec_day_dir_path(t_ms); mkdir(d.c_str(),0755); return d;
+}
+
+// 파일명이 dmr_<rec_id>_ 로 시작하는 파일 (확장자 .opus/.wav 무관)
+static std::string find_rec_file(uint64_t rec_id){
+    char pref[48]; int pl=snprintf(pref,sizeof(pref),"dmr_%llu_",(unsigned long long)rec_id);
+    for(const std::string& dir : { rec_day_dir_path((int64_t)rec_id), rec_dir() }){
+        DIR* dp=opendir(dir.c_str()); if(!dp) continue;
+        struct dirent* e; std::string hit;
+        while((e=readdir(dp))){
+            size_t l=strlen(e->d_name);
+            const bool is_wav  = l>4 && !strcmp(e->d_name+l-4,".wav");
+            const bool is_opus = l>5 && !strcmp(e->d_name+l-5,".opus");
+            if(strncmp(e->d_name,pref,(size_t)pl)==0 && (is_wav||is_opus)){ hit=dir+"/"+e->d_name; break; }
+        }
+        closedir(dp);
+        if(!hit.empty()) return hit;
+    }
+    return "";
+}
+
+// HOST: rec_id 에 해당하는 녹음(WAV 또는 변환된 BDO1)을 찾아 청크로 회신. 없으면 total=0.
+// 이미 Central 로 올라가 기지에서 지워진 통화는 JOIN 이 Central 에 직접 요청하므로 여기 오지 않는다.
 static void rec_on_req(FFTViewer& v, int ch, uint64_t rec_id){
     (void)v; (void)ch;
-    char pref[48]; int pl=snprintf(pref,sizeof(pref),"dmr_%llu_",(unsigned long long)rec_id);
-    std::string path;
-    if(DIR* dp=opendir(rec_dir().c_str())){
-        struct dirent* e;
-        while((e=readdir(dp))){ if(strncmp(e->d_name,pref,(size_t)pl)==0){ path=rec_dir()+"/"+e->d_name; break; } }
-        closedir(dp);
-    }
+    std::string path = find_rec_file(rec_id);
     FILE* f = path.empty()?nullptr:fopen(path.c_str(),"rb");
     if(!f){ bewe_mod_rec_send("dmr", rec_id, 0, 0, nullptr, 0); return; }   // 파일없음
     fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
@@ -313,8 +340,14 @@ static void rec_on_data(FFTViewer& v, uint64_t rec_id, uint32_t total, uint32_t 
     if(g_rec_got[rec_id]>=total){
         mkdir((BEWEPaths::data_dir()+"/tmp").c_str(),0755); mkdir(rec_tmp_dir().c_str(),0755);
         char fn[176]; snprintf(fn,sizeof(fn),"%s/dmr_%llu.wav", rec_tmp_dir().c_str(),(unsigned long long)rec_id);
+        // Central 보관본은 Opus 컨테이너(BDO1) — 기존 플레이어가 읽도록 WAV 로 풀어 쓴다. 기지가 보낸 WAV 는 그대로.
+        std::vector<uint8_t> wavbuf; const uint8_t* wp=acc.data(); size_t wn=acc.size();
+        if(acc.size()>=4 && !memcmp(acc.data(),"BDO1",4)){
+            if(bdo_to_wav(acc.data(), acc.size(), wavbuf)){ wp=wavbuf.data(); wn=wavbuf.size(); }
+            else { g_rec_ready[rec_id]=""; g_rec_acc.erase(rec_id); g_rec_got.erase(rec_id); return; }
+        }
         FILE* f=fopen(fn,"wb");
-        if(f){ fwrite(acc.data(),1,acc.size(),f); fclose(f); g_rec_ready[rec_id]=fn; g_rec_tmp_files.push_back(fn); }
+        if(f){ fwrite(wp,1,wn,f); fclose(f); g_rec_ready[rec_id]=fn; g_rec_tmp_files.push_back(fn); }
         g_rec_acc.erase(rec_id); g_rec_got.erase(rec_id);
     }
 }
@@ -332,6 +365,182 @@ void dmr_rec_cleanup(){
     std::lock_guard<std::mutex> lk(g_rec_mtx);
     for(auto& p : g_rec_tmp_files) ::remove(p.c_str());
     g_rec_tmp_files.clear(); g_rec_ready.clear(); g_rec_acc.clear(); g_rec_got.clear();
+}
+
+// ── 일 단위 Central 업로드 (HOST) ───────────────────────────────────────────────
+// 날짜 D 의 폴더는 (D+1일 00:30 KST) 이후 올린다. 기지가 꺼져 있었다면 켜진 뒤 첫 틱에 못 올린 이전 날짜를
+// 전부 올린다. 흐름: 빈 통화(2KB 미만) 정리 → WAV→Opus → 하루치 묶음 전송 → Central ACK → 로컬 삭제.
+// 삭제는 ACK 를 받은 뒤에만 한다. 처음에는 삭제하지 않고 로그만 남기는 시험 모드 —
+// <data>/modules/dmr/.delete_enabled 파일을 만들면 실제로 삭제한다.
+static std::atomic<bool> g_day_busy{false};
+static std::mutex g_day_mtx;
+static std::map<std::string,uint32_t> g_expect;     // date8 → 보낸 파일 수
+static std::map<std::string,int64_t>  g_next_try;   // date8 → 다음 시도(ms)
+static std::set<std::string>          g_dry_logged;
+static constexpr off_t EMPTY_CALL_BYTES = 2048;
+
+static int64_t wall_ms(){ return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+static bool delete_enabled(){ return access((store_dir()+"/.delete_enabled").c_str(), F_OK)==0; }
+static bool is_ymd(const char* n){
+    if(strlen(n)!=10) return false;
+    for(int i=0;i<10;i++){ if(i==4||i==7){ if(n[i]!='-') return false; } else if(n[i]<'0'||n[i]>'9') return false; }
+    return true;
+}
+static std::string ymd_to_d8(const std::string& y){ return y.substr(0,4)+y.substr(5,2)+y.substr(8,2); }
+// D 의 업로드 가능 시각 = D+1일 00:30 KST
+static bool day_due(const std::string& ymd, int64_t now_ms){
+    struct tm t{}; t.tm_year=atoi(ymd.c_str())-1900; t.tm_mon=atoi(ymd.c_str()+5)-1; t.tm_mday=atoi(ymd.c_str()+8);
+    int64_t kst_midnight = (int64_t)timegm(&t) - 9*3600;
+    return now_ms/1000 >= kst_midnight + 86400 + 1800;
+}
+static std::vector<std::string> list_names(const std::string& dir, const char* suffix){
+    std::vector<std::string> v; DIR* dp=opendir(dir.c_str()); if(!dp) return v;
+    struct dirent* e; size_t sl=strlen(suffix);
+    while((e=readdir(dp))){ size_t l=strlen(e->d_name); if(l>sl && !strcmp(e->d_name+l-sl,suffix)) v.push_back(e->d_name); }
+    closedir(dp); std::sort(v.begin(),v.end()); return v;
+}
+static bool read_file(const std::string& p, std::vector<uint8_t>& out){
+    FILE* f=fopen(p.c_str(),"rb"); if(!f) return false;
+    uint8_t b[65536]; size_t n; out.clear(); while((n=fread(b,1,sizeof b,f))>0) out.insert(out.end(),b,b+n);
+    fclose(f); return true;
+}
+// 날짜 폴더의 미디어를 지운다 (del=false 면 시험 모드: 한 번만 로그)
+static void cleanup_day(const std::string& dir, const std::string& ymd, bool del){
+    size_t n=0; uint64_t bytes=0; DIR* dp=opendir(dir.c_str()); if(!dp) return;
+    struct dirent* e; std::vector<std::string> files;
+    while((e=readdir(dp))){ if(e->d_name[0]=='.') { if(strcmp(e->d_name,".uploaded")==0) files.push_back(e->d_name); continue; } files.push_back(e->d_name); }
+    closedir(dp);
+    for(auto& f : files){ struct stat st{}; if(stat((dir+"/"+f).c_str(),&st)==0){ n++; bytes+=(uint64_t)st.st_size; } }
+    if(!del){
+        std::lock_guard<std::mutex> lk(g_day_mtx);
+        if(g_dry_logged.insert("rec:"+ymd).second)
+            bewe_log_push(0,"[DMR-ARCH] (시험모드) %s 는 Central 저장 확인됨 — 삭제 예정 %zu개 %.1f MB. 삭제를 켜려면 %s/.delete_enabled 를 만드세요\n",
+                          ymd.c_str(), n, bytes/1048576.0, store_dir().c_str());
+        return;
+    }
+    for(auto& f : files) ::remove((dir+"/"+f).c_str());
+    rmdir(dir.c_str());
+    bewe_log_push(0,"[DMR-ARCH] %s 로컬 삭제 %zu개 %.1f MB (Central 저장 확인됨)\n", ymd.c_str(), n, bytes/1048576.0);
+}
+
+static void day_process(const std::string& ymd, int64_t now){
+    std::string dir = store_dir()+"/"+ymd, d8 = ymd_to_d8(ymd);
+    bool del = delete_enabled();
+    if(access((dir+"/.uploaded").c_str(),F_OK)==0){ cleanup_day(dir, ymd, del); return; }
+    { std::lock_guard<std::mutex> lk(g_day_mtx); auto it=g_next_try.find(d8); if(it!=g_next_try.end() && it->second>now) return; }
+    // 1) 빈 통화 정리 + WAV → Opus 변환
+    int empty=0, conv=0, fail=0;
+    for(auto& wn : list_names(dir, ".wav")){
+        std::string wp = dir+"/"+wn; struct stat st{};
+        if(stat(wp.c_str(),&st)!=0) continue;
+        if(st.st_size < EMPTY_CALL_BYTES){ empty++; if(del) ::remove(wp.c_str()); continue; }
+        std::string op = wp.substr(0,wp.size()-4)+".opus";
+        if(access(op.c_str(),F_OK)==0) continue;
+        std::vector<uint8_t> wav; std::string bdo;
+        if(!read_file(wp,wav) || !wav_to_bdo(wav,bdo)){ fail++; continue; }
+        std::string tmp=op+".tmp"; FILE* f=fopen(tmp.c_str(),"wb");
+        if(!f){ fail++; continue; }
+        size_t wr=fwrite(bdo.data(),1,bdo.size(),f); bool ok=(fclose(f)==0)&&wr==bdo.size();
+        if(ok && rename(tmp.c_str(),op.c_str())==0) conv++; else { ::remove(tmp.c_str()); fail++; }
+    }
+    // 2) 묶음 만들기 — .opus 전부 + 변환 실패한 WAV 원본(짝 .opus 없음, 빈 통화 아님). 하나라도 못 담으면 이번엔 안 보낸다.
+    auto opus = list_names(dir, ".opus");
+    for(auto& wn : list_names(dir, ".wav")){
+        std::string wp = dir+"/"+wn; struct stat st{};
+        if(stat(wp.c_str(),&st)!=0 || st.st_size < EMPTY_CALL_BYTES) continue;
+        if(access((wp.substr(0,wp.size()-4)+".opus").c_str(),F_OK)!=0) opus.push_back(wn);
+    }
+    if(opus.empty()){
+        if(empty && !del){ std::lock_guard<std::mutex> lk(g_day_mtx);
+            if(g_dry_logged.insert("empty:"+ymd).second) bewe_log_push(0,"[DMR-ARCH] (시험모드) %s: 업로드할 통화 없음, 빈 통화 %d개 삭제 예정\n", ymd.c_str(), empty); }
+        if(del){ for(auto& f : list_names(dir,".wav")) ::remove((dir+"/"+f).c_str()); rmdir(dir.c_str()); }
+        return;
+    }
+    std::string body("BRA1",4); uint32_t cnt=0; body.append("\0\0\0\0",4);
+    for(auto& n : opus){
+        std::vector<uint8_t> b; if(!read_file(dir+"/"+n,b) || n.size()>120 || b.size()>8u*1024*1024) return;
+        body.push_back((char)(uint8_t)n.size()); body.append(n);
+        uint32_t sz=(uint32_t)b.size(); body.append((const char*)&sz,4); body.append((const char*)b.data(),b.size()); cnt++;
+    }
+    memcpy(&body[4], &cnt, 4);
+    if(cnt==0) return;
+    { std::lock_guard<std::mutex> lk(g_day_mtx); g_expect[d8]=cnt; }
+    // 3) 전송 (META → CHUNK* → DONE). 송신큐 보호용으로 청크마다 잠깐 쉰다.
+    MpRArchMeta meta{}; memcpy(meta.date,d8.c_str(),8); meta.total_bytes=(uint32_t)body.size(); meta.count=cnt;
+    bool sent = bewe_mod_host_send("dmr", BEWE_MK_RARCH_META, &meta, sizeof(meta));
+    constexpr size_t CHUNK=8192;
+    for(size_t off=0; sent && off<body.size(); off+=CHUNK){
+        size_t len=std::min(CHUNK, body.size()-off);
+        sent = bewe_mod_host_send("dmr", BEWE_MK_RARCH_CHUNK, body.data()+off, len);
+        usleep(10000);
+    }
+    if(sent) sent = bewe_mod_host_send("dmr", BEWE_MK_RARCH_DONE, nullptr, 0);
+    bewe_log_push(0,"[DMR-ARCH] %s 업로드 %s: 통화 %u개 %.2f MB (변환 %d, 빈 통화 %d, 변환실패 %d)\n",
+                  ymd.c_str(), sent?"전송":"실패", cnt, body.size()/1048576.0, conv, empty, fail);
+    // 4) Central ACK 대기 (최대 120초). 구 Central 은 ACK 를 안 보낸다 → 삭제 없이 30분 뒤 재시도.
+    for(int i=0; sent && i<120; i++){
+        if(access((dir+"/.uploaded").c_str(),F_OK)==0){ cleanup_day(dir, ymd, del); return; }
+        sleep(1);
+    }
+    { std::lock_guard<std::mutex> lk(g_day_mtx); g_next_try[d8]=wall_ms()+30*60*1000; }
+    bewe_log_push(2,"[DMR-ARCH] %s: Central 확인(ACK) 없음 — 로컬 보관, 30분 뒤 재시도\n", ymd.c_str());
+}
+
+static void day_worker(){
+    const std::string base = store_dir();
+    int64_t now = wall_ms();
+    // 0) 구 단일 폴더(rec/) 파일을 날짜 폴더로 옮긴다 (파일명의 rec_id → KST 날짜). 방금 쓴 것(10분 이내)은 건드리지 않는다.
+    for(auto& wn : list_names(rec_dir(), ".wav")){
+        unsigned long long rid = strtoull(wn.c_str()+4, nullptr, 10);
+        if(wn.compare(0,4,"dmr_")!=0 || rid==0) continue;
+        std::string from = rec_dir()+"/"+wn; struct stat st{};
+        if(stat(from.c_str(),&st)!=0 || now - (int64_t)st.st_mtime*1000 < 10*60*1000) continue;
+        std::string to = rec_day_dir_ms((int64_t)rid)+"/"+wn;
+        rename(from.c_str(), to.c_str());
+    }
+    rmdir(rec_dir().c_str());   // 비었을 때만 지워진다
+    // 1) 날짜 폴더 (오래된 것부터)
+    std::vector<std::string> days;
+    if(DIR* dp=opendir(base.c_str())){ struct dirent* e; while((e=readdir(dp))) if(is_ymd(e->d_name)) days.push_back(e->d_name); closedir(dp); }
+    std::sort(days.begin(), days.end());
+    for(auto& ymd : days){ if(day_due(ymd, now)) day_process(ymd, now); }
+    // 2) ACK 받은 JSONL 정리 (오늘 파일은 절대 건드리지 않는다)
+    char today[9]; kst_date_of(now, today);
+    for(auto& n : list_names(base, ".jsonl.acked")){      // dmr_YYYYMMDD.jsonl.acked
+        if(n.size()<20 || n.compare(0,4,"dmr_")!=0) continue;
+        std::string d8 = n.substr(4,8);
+        if(d8 >= today) continue;
+        std::string jp = base+"/dmr_"+d8+".jsonl";
+        if(delete_enabled()){
+            ::remove(jp.c_str()); ::remove((jp+".pushed").c_str()); ::remove((base+"/"+n).c_str());
+            bewe_log_push(0,"[DMR-ARCH] %s JSONL 로컬 삭제 (Central 저장 확인됨)\n", d8.c_str());
+        } else {
+            std::lock_guard<std::mutex> lk(g_day_mtx);
+            if(g_dry_logged.insert("jsonl:"+d8).second)
+                bewe_log_push(0,"[DMR-ARCH] (시험모드) %s JSONL 은 Central 저장 확인됨 — 삭제 예정\n", d8.c_str());
+        }
+    }
+}
+static void host_tick(FFTViewer&){
+    static int64_t last=0; int64_t now=wall_ms();
+    if(now-last < 60000) return; last=now;
+    if(!bewe_mod_host_ready()) return;
+    if(g_day_busy.exchange(true)) return;           // 한 번에 하나
+    std::thread([]{ day_worker(); g_day_busy.store(false); }).detach();
+}
+// Central 저장 확인 수신 (net 스레드): 표식 파일만 만들고 실제 삭제는 day_worker 가 한다.
+static void on_arch_ack(const MpArchAck& a){
+    char d8[9]={}; memcpy(d8,a.date,8);
+    if(a.what==1){
+        if(!a.ok){ bewe_log_push(2,"[DMR-ARCH] %s: Central 저장 실패 보고 — 로컬 보관, 재시도\n", d8); return; }
+        uint32_t exp=0; { std::lock_guard<std::mutex> lk(g_day_mtx); auto it=g_expect.find(d8); if(it!=g_expect.end()) exp=it->second; }
+        if(exp && a.count==exp){
+            std::string ymd = std::string(d8,4)+"-"+std::string(d8+4,2)+"-"+std::string(d8+6,2);
+            if(FILE* f=fopen((store_dir()+"/"+ymd+"/.uploaded").c_str(),"wb")){ fprintf(f,"%u",a.count); fclose(f); }
+        } else bewe_log_push(2,"[DMR-ARCH] %s: ACK 파일 수 불일치 (보냄 %u / 확인 %u) — 로컬 보관\n", d8, exp, a.count);
+    } else if(a.what==0 && a.ok){
+        if(FILE* f=fopen((store_dir()+"/dmr_"+d8+".jsonl.acked").c_str(),"wb")){ fputs(d8,f); fclose(f); }
+    }
 }
 
 // ── 모듈 등록 (static-init) ────────────────────────────────────────────────
@@ -355,6 +564,8 @@ static bool s_registered = [](){
     m.log_stash    = &log_stash;
     m.log_restore  = &log_restore;
     m.on_hist_file = &on_hist_file;
+    m.host_tick   = &host_tick;      // HOST: 일 단위 Central 업로드
+    m.on_arch_ack = &on_arch_ack;    // HOST: Central 저장 확인
     bewe_register_module(m);
     return true;
 }();

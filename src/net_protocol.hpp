@@ -180,8 +180,12 @@ struct __attribute__((packed)) PktModulePipe {
 };
 
 // framework kind (코어/Central 이 처리; 모듈은 payload 포맷만 소유)
-// 0xF0~0xFF 소진 → 0xEA~0xEF 도 framework 예약 (모듈 자체 kind 는 0x01~0xE9)
+// 0xF0~0xFF 소진 → 0xE6~0xEF 도 framework 예약 (모듈 자체 kind 는 0x01~0xE5)
 enum : uint8_t {
+    BEWE_MK_RARCH_META  = 0xE6,  // HOST→Central: MpRArchMeta — 하루치 통화 녹음(Opus) 묶음 push 시작
+    BEWE_MK_RARCH_CHUNK = 0xE7,  // HOST→Central: 묶음 바이트 청크 (이미 Opus 압축 — zlib 안 씀)
+    BEWE_MK_RARCH_DONE  = 0xE8,  // HOST→Central: 끝 → Central 이 날짜/기지별 폴더에 풀어 저장 후 ARCH_ACK
+    BEWE_MK_ARCH_ACK    = 0xE9,  // Central→HOST: MpArchAck — 저장 완료 확인 (이게 와야 HOST 가 로컬 삭제)
     BEWE_MK_ARCH_META   = 0xEA,  // HOST→Central: MpArchMeta — 전일 JSONL 아카이브 push 시작
     BEWE_MK_ARCH_CHUNK  = 0xEB,  // HOST→Central: (zlib 압축) 파일 바이트 청크
     BEWE_MK_ARCH_DONE   = 0xEC,  // HOST→Central: push 끝 → Central 이 기지별/날짜별 저장
@@ -221,6 +225,10 @@ struct __attribute__((packed)) MpRecv     { uint8_t on; };
 struct __attribute__((packed)) MpHistMeta { uint32_t total_bytes; uint32_t raw_bytes; uint32_t stream_kind; uint32_t req_id; };
 // ── 과거 데이터 아카이브 (HOST 00시 push + JOIN 과거 조회) ──
 struct __attribute__((packed)) MpArchMeta { char date[9]; uint8_t _r[3]; uint32_t total_bytes; uint32_t raw_bytes; }; // date="YYYYMMDD"
+// 통화 녹음 하루치 묶음: 본문 = ("BRA1"[4] u32 count) 뒤에 (u8 namelen, name, u32 size, 데이터)*count. date="YYYYMMDD"(KST)
+struct __attribute__((packed)) MpRArchMeta { char date[9]; uint8_t _r[3]; uint32_t total_bytes; uint32_t count; };
+// what: 0=JSONL 아카이브(ARCH_DONE 응답) 1=녹음 묶음(RARCH_DONE 응답). ok=1 저장 성공. count=저장한 파일 수(JSONL 은 1)
+struct __attribute__((packed)) MpArchAck  { char date[9]; uint8_t what; uint8_t ok; uint8_t _r; uint32_t count; uint32_t bytes; };
 struct __attribute__((packed)) MpHistDate { char date[9]; uint8_t stations; uint8_t _r[2]; uint32_t bytes; };        // 날짜별 보유 요약
 struct __attribute__((packed)) MpHFetch   { char date[9]; uint8_t _r[3]; uint32_t gen; };   // gen=클라 요청 세대
 struct __attribute__((packed)) MpVHistReq { uint32_t key; };  // 대상 키 (AIS=MMSI). 그 대상의 오늘 전체 이력 요청

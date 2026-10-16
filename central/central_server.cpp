@@ -2063,6 +2063,48 @@ static void arch_station_disp(const std::string& sid, char* out, size_t cap){
     out[o]=0;
 }
 
+// ── 통화 녹음(Opus) 영구 보관: ~/BEWE/modules/<mod>/<YYYY-MM-DD>/<기지>/<파일> ──
+// 일자 폴더는 KST. 지우지 않는다 (보관기간 없음 — 사용자 지시 2026-10-16).
+static std::string rec_dir_for(const char* mod, const char* date8, const char* stn, bool create){
+    const char* home = getenv("HOME");
+    std::string dir = std::string(home?home:".") + "/BEWE/modules/" + mod;
+    char dd[11]; snprintf(dd, sizeof(dd), "%.4s-%.2s-%.2s", date8, date8+4, date8+6);
+    std::string full = dir + "/" + dd + "/" + stn;
+    if(create){
+        std::string p;
+        for(char c : full){ p += c; if(c=='/' && p.size()>1) mkdir(p.c_str(), 0755); }
+        mkdir(full.c_str(), 0755);
+    }
+    return full;
+}
+// rec_id(epoch ms, UTC) → KST "YYYYMMDD"
+static void kst_date8_from_ms(uint64_t ms, char out[9]){
+    time_t t = (time_t)(ms/1000) + 9*3600; struct tm tv; gmtime_r(&t, &tv);
+    snprintf(out, 9, "%04d%02d%02d", tv.tm_year+1900, tv.tm_mon+1, tv.tm_mday);
+}
+// 묶음 안 파일명 검증: 경로 주입 방어 (영숫자 . _ - 만, 점으로 시작 금지, .opus/.wav 만)
+static bool safe_rec_name(const std::string& n){
+    if(n.empty() || n.size()>120 || n[0]=='.') return false;
+    for(char c : n){
+        bool ok = (c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='.'||c=='_'||c=='-';
+        if(!ok) return false;
+    }
+    auto ends = [&](const char* e){ size_t l=strlen(e); return n.size()>l && n.compare(n.size()-l,l,e)==0; };
+    return ends(".opus") || ends(".wav");
+}
+// Central→HOST: 저장 완료 확인. HOST 는 이 확인을 받은 뒤에만 로컬 파일을 지운다.
+static void send_arch_ack(std::shared_ptr<HostRoom>& room, const char* mod, const char* date8,
+                          uint8_t what, bool ok, uint32_t count, uint32_t bytes){
+    MpArchAck a{}; memcpy(a.date, date8, 8); a.what=what; a.ok=ok?1:0; a.count=count; a.bytes=bytes;
+    std::vector<uint8_t> body(sizeof(PktModulePipe)+sizeof(a));
+    auto* mh = reinterpret_cast<PktModulePipe*>(body.data());
+    memset(mh, 0, sizeof(*mh)); strncpy(mh->mod_id, mod, 8);
+    mh->kind = BEWE_MK_ARCH_ACK; mh->data_len = sizeof(a);
+    memcpy(body.data()+sizeof(PktModulePipe), &a, sizeof(a));
+    auto pkt = make_packet(PacketType::MODULE_PIPE, body.data(), (uint32_t)body.size());
+    enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA, pkt.data(), (uint32_t)pkt.size());
+}
+
 // 오늘 .dat 전체를 out 으로 읽기
 static bool module_read_today(const char* mod, std::string& out){
     FILE* f = fopen(module_store_today(mod).c_str(), "rb");
@@ -2224,8 +2266,64 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         char stn[24]; arch_station_disp(room->station_id, stn, sizeof(stn));
         std::string path = module_archive_dir(mod, rx.date) + "/" + stn + ".jsonl";
         FILE* f = fopen(path.c_str(), "wb");        // 재push = 교체
-        if(f){ fwrite(body.data(),1,body.size(),f); fclose(f);
-               printf("[ARCH] %s %s %s: %zu bytes 저장\n", mod, rx.date, stn, body.size()); }
+        if(f){ size_t wr = fwrite(body.data(),1,body.size(),f); bool ok = (fclose(f)==0) && wr==body.size();
+               printf("[ARCH] %s %s %s: %zu bytes 저장\n", mod, rx.date, stn, body.size());
+               send_arch_ack(room, mod, rx.date, 0, ok, 1, (uint32_t)body.size()); }
+        return;
+    }
+    // ── HOST 하루치 통화 녹음(Opus) 묶음 push → 날짜/기지 폴더에 풀어 저장 → ACK ──
+    if(h->kind == BEWE_MK_RARCH_META && h->data_len >= sizeof(MpRArchMeta)){
+        auto* am = reinterpret_cast<const MpRArchMeta*>(d);
+        char date8[9]={}; memcpy(date8, am->date, 8);
+        if(!valid_date8(date8)) return;
+        auto& rx = room->rarch_rx[mod];
+        rx = HostRoom::RArchRx{};
+        memcpy(rx.date, date8, 9);
+        rx.total = am->total_bytes; rx.count = am->count;
+        if(rx.total > 256u*1024*1024 || rx.total < 8) return;   // 폭주 방어
+        rx.buf.reserve(rx.total); rx.active = true;
+        return;
+    }
+    if(h->kind == BEWE_MK_RARCH_CHUNK){
+        auto it = room->rarch_rx.find(mod);
+        if(it==room->rarch_rx.end() || !it->second.active) return;
+        auto& rx = it->second;
+        if(rx.buf.size() + h->data_len > rx.total){ rx.active=false; rx.buf.clear(); return; }
+        rx.buf.append((const char*)d, h->data_len);
+        return;
+    }
+    if(h->kind == BEWE_MK_RARCH_DONE){
+        auto it = room->rarch_rx.find(mod);
+        if(it==room->rarch_rx.end() || !it->second.active) return;
+        auto& rx = it->second;
+        rx.active = false;
+        std::string body; body.swap(rx.buf);
+        char stn[24]; arch_station_disp(room->station_id, stn, sizeof(stn));
+        uint32_t saved = 0; uint64_t bytes = 0; bool ok = false;
+        if(body.size() == rx.total && body.size() >= 8 && memcmp(body.data(), "BRA1", 4)==0){
+            uint32_t cnt; memcpy(&cnt, body.data()+4, 4);
+            std::string dir = rec_dir_for(mod, rx.date, stn, true);
+            size_t pos = 8; bool bad = false;
+            for(uint32_t i=0; i<cnt && !bad; i++){
+                if(pos+1 > body.size()){ bad=true; break; }
+                size_t nl = (uint8_t)body[pos++];
+                if(pos+nl+4 > body.size()){ bad=true; break; }
+                std::string name(body.data()+pos, nl); pos += nl;
+                uint32_t sz; memcpy(&sz, body.data()+pos, 4); pos += 4;
+                if(pos+sz > body.size() || sz > 8u*1024*1024 || !safe_rec_name(name)){ bad=true; break; }
+                std::string fp = dir + "/" + name, tmp = fp + ".tmp";
+                FILE* f = fopen(tmp.c_str(), "wb");
+                if(!f){ bad=true; break; }
+                size_t wr = fwrite(body.data()+pos, 1, sz, f);
+                bool cok = (fclose(f)==0) && wr==sz;
+                if(!cok || rename(tmp.c_str(), fp.c_str())!=0){ ::remove(tmp.c_str()); bad=true; break; }
+                pos += sz; saved++; bytes += sz;
+            }
+            ok = !bad && saved==cnt && cnt==rx.count;
+        }
+        printf("[RARCH] %s %s %s: %u files %llu bytes %s\n", mod, rx.date, stn, saved,
+               (unsigned long long)bytes, ok ? "저장" : "실패");
+        send_arch_ack(room, mod, rx.date, 1, ok, saved, (uint32_t)std::min<uint64_t>(bytes, 0xFFFFFFFFu));
         return;
     }
 }
@@ -2451,15 +2549,60 @@ void CentralServer::handle_join_module_pipe(std::shared_ptr<JoinEntry> je,
         return;
     }
 
-    if(h->kind == BEWE_MK_REC_REQ && h->data_len >= sizeof(MpRecReq)){   // 녹음 WAV 요청 → 그 기지 HOST
+    if(h->kind == BEWE_MK_REC_REQ && h->data_len >= sizeof(MpRecReq)){   // 녹음 요청 → Central 보관본 우선, 없으면 그 기지 HOST
         auto* rq = reinterpret_cast<const MpRecReq*>(d);
         std::string stn(rq->station, strnlen(rq->station, sizeof(rq->station)));
-        std::lock_guard<std::mutex> rlk(rooms_mtx_);
-        for(auto& r : rooms_){
-            if(!r->alive.load() || r->fd < 0) continue;
-            if(r->station_id != stn) continue;
-            enqueue_host_send(r, 0xFFFF, CentralMuxType::DATA, bewe_pkt, (uint32_t)bewe_len);
-            break;
+        {   // Central 에 이미 올라온 통화면 기지를 거치지 않고 직접 응답 (기지가 꺼져 있어도 재생됨)
+            char date8[9], stn_disp[24]; kst_date8_from_ms(rq->rec_id, date8);
+            arch_station_disp(stn, stn_disp, sizeof(stn_disp));
+            std::string dir = rec_dir_for(mod, date8, stn_disp, false);
+            char pref[48]; int pl = snprintf(pref, sizeof(pref), "%s_%llu_", mod, (unsigned long long)rq->rec_id);
+            std::string found;
+            if(DIR* dp = opendir(dir.c_str())){
+                struct dirent* de;
+                while((de = readdir(dp))){
+                    size_t l = strlen(de->d_name);
+                    bool med = (l>5 && !strcmp(de->d_name+l-5, ".opus")) || (l>4 && !strcmp(de->d_name+l-4, ".wav"));   // 변환 실패분은 WAV 원본
+                    if(strncmp(de->d_name, pref, (size_t)pl)==0 && med){ found = dir + "/" + de->d_name; break; }
+                }
+                closedir(dp);
+            }
+            if(!found.empty()){
+                std::string bytes;
+                if(FILE* f = fopen(found.c_str(), "rb")){
+                    char b[8192]; size_t n; while((n=fread(b,1,sizeof(b),f))>0) bytes.append(b,n);
+                    fclose(f);
+                }
+                if(!bytes.empty()){
+                    constexpr size_t RCH = 8000;
+                    for(size_t off=0; off<bytes.size(); off+=RCH){
+                        size_t len = std::min(RCH, bytes.size()-off);
+                        std::vector<uint8_t> body(sizeof(MpRecData)+len);
+                        auto* rd = reinterpret_cast<MpRecData*>(body.data());
+                        rd->rec_id = rq->rec_id; rd->total = (uint32_t)bytes.size(); rd->offset = (uint32_t)off; rd->n = (uint32_t)len;
+                        memcpy(body.data()+sizeof(MpRecData), bytes.data()+off, len);
+                        auto cp = make_mp(BEWE_MK_REC_DATA, body.data(), body.size());
+                        je->enqueue_ctrl(cp.data(), cp.size());
+                    }
+                    return;
+                }
+            }
+        }
+        bool routed = false;
+        {
+            std::lock_guard<std::mutex> rlk(rooms_mtx_);
+            for(auto& r : rooms_){
+                if(!r->alive.load() || r->fd < 0) continue;
+                if(r->station_id != stn) continue;
+                enqueue_host_send(r, 0xFFFF, CentralMuxType::DATA, bewe_pkt, (uint32_t)bewe_len);
+                routed = true;
+                break;
+            }
+        }
+        if(!routed){   // Central 에도 없고 그 기지도 없음(꺼짐/과거 조회의 표시명) → 파일없음 회신 (JOIN 무한 대기 방지)
+            MpRecData nf{}; nf.rec_id = rq->rec_id;
+            auto cp = make_mp(BEWE_MK_REC_DATA, &nf, sizeof(nf));
+            je->enqueue_ctrl(cp.data(), cp.size());
         }
         return;
     }
