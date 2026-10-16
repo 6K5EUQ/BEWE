@@ -251,6 +251,7 @@ static void on_hist_file(const char* station, const char* data, size_t n){
     store_parse_jsonl(data, n, parsed);
     for(auto& m : parsed){
         strncpy(m.station, station, sizeof(m.station)-1); m.station[sizeof(m.station)-1]=0;
+        strncpy(m.station_id, station, sizeof(m.station_id)-1);   // 표시명 그대로 — Central 이 보관본을 표시명 폴더로 찾는다
     }
     std::lock_guard<std::mutex> lk(mtx);
     log.insert(log.end(), parsed.begin(), parsed.end());
