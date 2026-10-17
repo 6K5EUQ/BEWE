@@ -182,7 +182,7 @@ Result trim(const std::string& path, const std::function<double(double)>& dop_fn
     // ── 4) 재절단: 중심을 0 으로 옮기고 BW x1.25 로 LPF + 정수 decim ─────────
     const double bw_rec    = R.occ_bw_hz * 1.25;
     const double target_sr = std::max(bw_rec * 1.25, 2000.0);
-    const int    decim     = std::max(1, (int)floor(sr / target_sr));
+    const int    decim     = (int)SigMF::exact_decim(sr, (uint32_t)std::max(1, (int)floor(sr / target_sr)));
     if(decim < 2){ munmap(map, (size_t)st.st_size); R.why = "already narrow"; return R; }
     R.sr_out = sr / decim;
     const int    L  = 8*decim + 1;                    // Blackman 윈도 sinc

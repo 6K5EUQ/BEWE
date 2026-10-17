@@ -289,7 +289,7 @@ void FFTViewer::rec_worker(){
     uint32_t msr=header.sample_rate;
     float off=(rec_cf_mhz-(float)(header.center_frequency/1e6f))*1e6f;
     uint32_t safe_sr=std::max(1u,rec_sr);
-    uint32_t decim=std::max(1u,msr/safe_sr), actual_sr=msr/decim;
+    uint32_t decim=SigMF::exact_decim(msr,std::max(1u,msr/safe_sr)), actual_sr=msr/decim;
     WAVWriter wav;
     if(!wav.open(rec_filename,actual_sr)){ rec_on.store(false); return; }
     bewe_log("REC IQ: %.4f MHz  off=%.0fHz  decim=%u  SR=%u\n",rec_cf_mhz,off,decim,actual_sr);
@@ -523,6 +523,7 @@ void FFTViewer::iq_only_worker(int ch_idx){
     if(target_sr < 8000.f) target_sr = 8000.f;
     uint32_t decim = (uint32_t)ceilf((float)msr / target_sr);
     if(decim < 1) decim = 1;
+    decim = SigMF::exact_decim(msr, decim);
     uint32_t actual_sr = msr / decim;
     ch.iq_rec_sr = actual_sr;
 
@@ -610,6 +611,7 @@ void FFTViewer::start_iq_rec(int ch_idx){
         if(target_sr < 8000.f) target_sr = 8000.f;
         uint32_t decim = (uint32_t)ceilf((float)header.sample_rate / target_sr);
         if(decim < 1) decim = 1;
+        decim = SigMF::exact_decim(header.sample_rate, decim);
         actual_inter = header.sample_rate / decim;
     } else {
         uint32_t inter_sr,audio_decim,cap_decim;

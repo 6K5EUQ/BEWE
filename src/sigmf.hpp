@@ -23,6 +23,17 @@
 
 namespace SigMF {
 
+// Decimation factor for an output that is stored as an integer sample rate.
+// sr / decim must be exact, or the written core:sample_rate is truncated
+// (250 kHz / 29 = 8620.69 stored as 8620, -80 ppm on the time axis).
+// Returns the largest divisor of sr in [2, want]; if there is none, want itself
+// (old behaviour), so callers never lose the decimation they asked for.
+inline uint32_t exact_decim(uint32_t sr, uint32_t want){
+    if(want < 2 || sr == 0) return want;
+    for(uint32_t d = want; d >= 2; d--) if(sr % d == 0) return d;
+    return want;
+}
+
 // Metadata carried for one IQ recording (was bewe chunk + .info sidecar).
 struct Meta {
     uint32_t    sample_rate    = 0;

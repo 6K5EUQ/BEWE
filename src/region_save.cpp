@@ -2,6 +2,7 @@
 #include "bewe_paths.hpp"
 #include "login.hpp"
 #include "kst_time.hpp"
+#include "sigmf.hpp"
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cmath>
@@ -137,7 +138,7 @@ std::string FFTViewer::do_region_save_work(){
     // 데시메이션 비율: sr / bw_hz (정수)
     uint32_t bw_hz = (uint32_t)(bw_mhz * 1e6f);
     if(bw_hz < 1000) bw_hz = 1000;
-    int decim = std::max(1, (int)((float)sr / (float)bw_hz));
+    int decim = (int)SigMF::exact_decim(sr, (uint32_t)std::max(1, (int)((float)sr / (float)bw_hz)));
     uint32_t out_sr = sr / decim;
 
     // Kaiser FIR LPF (데시메이션 비율에 따라 탭 수·beta 결정)

@@ -722,7 +722,7 @@ std::string FFTViewer::eid_iq_demod_tempwav(int am_fm){
     size_t N = std::min(eid_ch_i.size(), eid_ch_q.size());
     uint32_t sr_in = eid_sample_rate;
     if(N < 2 || sr_in == 0) return "";
-    uint32_t decim = std::max(1u, (uint32_t)llround((double)sr_in / (double)AUDIO_SR));
+    uint32_t decim = SigMF::exact_decim(sr_in, std::max(1u, (uint32_t)llround((double)sr_in / (double)AUDIO_SR)));
     uint32_t asr   = std::max(1u, sr_in / decim);   // 출력 SR (≈48k)
 
     float am_dc=0.f, am_dc_alpha = 1.0f - expf(-2.0f*(float)M_PI*30.0f/(float)sr_in);
