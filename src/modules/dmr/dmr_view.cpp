@@ -182,12 +182,16 @@ void draw_content(FFTViewer& v, bool just_opened){
         ((io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F,false)) || ImGui::IsKeyPressed(ImGuiKey_Tab,false));
 
     int total; { std::lock_guard<std::mutex> lk(mtx); total=(int)log.size(); }
-    modview::header_bar(v, "dmr", filter, sizeof(filter), total, remote, focus_filter, on_clear);
+    static bool net_show=false; bool net_toggle=false;
+    modview::header_bar(v, "dmr", filter, sizeof(filter), total, remote, focus_filter, on_clear,
+                        false, false, nullptr, true, net_show, &net_toggle, true, "NETWORK", true);
+    if(net_toggle) net_show=!net_show;
 
     // ── 세션/TG 집계 (캐시: n/last_t/filter/정렬 게이팅) ──
     static std::vector<Sess> sess;
     static std::vector<Tg>   tgs;
     static int64_t last_rec_t=0;
+    static uint64_t agg_gen=0;
     bool hist = remote && bewe_mod_hist_mode("dmr", nullptr);
     {
         static size_t c_n=(size_t)-1; static int64_t c_last=-1; static char c_filter[64]={'\xff'};
@@ -253,7 +257,20 @@ void draw_content(FFTViewer& v, bool just_opened){
             focus_idx=-1;
             if(!focus_key.empty()) for(int i=(int)sess.size()-1;i>=0;i--) if(sess_key(sess[i])==focus_key){ focus_idx=i; break; }
             last_rec_t=last_t;
+            agg_gen++;
         }
+    }
+    if(net_show){
+        static std::vector<NetCall> calls; static uint64_t calls_gen=0;
+        if(calls_gen!=agg_gen){
+            calls.clear();
+            for(const Sess& S : sess) if(S.src && S.tg && (S.voice || S.data()))
+                calls.push_back({S.src, S.tg, S.ctype==1, S.enc, S.voice ? S.down-S.up : 0});
+            calls_gen=agg_gen;
+        }
+        ImVec2 a=ImGui::GetContentRegionAvail();
+        draw_net(calls, agg_gen, a.x, a.y);
+        return;
     }
     // 기준 시각: 라이브 = 현재 시각, 과거조회 = 그 날 마지막 레코드
     int64_t now = hist ? last_rec_t : (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(

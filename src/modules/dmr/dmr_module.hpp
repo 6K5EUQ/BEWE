@@ -44,6 +44,9 @@ void dmr_rec_cleanup();                                   // bewe 종료 시 임
 #ifndef BEWE_HEADLESS
 void draw_content(FFTViewer& v, bool just_opened);
 void local_load_today(FFTViewer& v);
+// 통화 네트워크 그래프 (dmr_net_view.cpp): 무전기(src) - TG(dst) force-directed
+struct NetCall { uint32_t src, tg; bool priv, enc; int64_t talk_ms; };
+void draw_net(const std::vector<NetCall>& calls, uint64_t gen, float w, float h);
 #endif
 
 } // namespace dmr_mod

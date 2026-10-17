@@ -102,7 +102,8 @@ inline void header_bar(FFTViewer& v, const char* id, char* filter, size_t cap,
                        bool nav_show=false, bool can_back=false,
                        bool* nav_back=nullptr,
                        bool pb_show=false, bool pb_active=false, bool* pb_toggle=nullptr,
-                       bool show_filter=true){
+                       bool show_filter=true,
+                       const char* pb_label="PLAYBACK", bool pb_local=false){
     float W = ImGui::GetContentRegionAvail().x;
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f,0.12f,0.16f,1.f));
     char cid[40]; snprintf(cid,sizeof(cid),"##%s_hdr",id);
@@ -146,7 +147,7 @@ inline void header_bar(FFTViewer& v, const char* id, char* filter, size_t cap,
     float rwb=ImGui::CalcTextSize("RECV OFF").x+pad2;   // ON/OFF 넓은쪽 고정 → 전환 시 안 흔들림
     bool  hsup = remote && bewe_mod_hist_supported(id);
     float hwb  = hsup ? ImGui::CalcTextSize("DB").x+pad2+6.f : 0.f;
-    float pwb  = pb_show ? ImGui::CalcTextSize("PLAYBACK").x+pad2 : 0.f;
+    float pwb  = pb_show ? ImGui::CalcTextSize(pb_label).x+pad2 : 0.f;
     if(remote){
         float total = rwb + (hsup? GAP+hwb : 0.f) + (pb_show? GAP+pwb : 0.f) + GAP + cwb;
         ImGui::SameLine(); ImGui::SetCursorPos(ImVec2(W-total-RMARGIN, fy));
@@ -213,9 +214,16 @@ inline void header_bar(FFTViewer& v, const char* id, char* filter, size_t cap,
         if(pb_show){
             ImGui::SameLine(0,GAP); ImGui::SetCursorPosY(fy);
             if(pb_active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f,0.55f,0.2f,1.f));
-            if(ImGui::Button("PLAYBACK", ImVec2(pwb,0)) && pb_toggle) *pb_toggle=true;
+            if(ImGui::Button(pb_label, ImVec2(pwb,0)) && pb_toggle) *pb_toggle=true;
             if(pb_active) ImGui::PopStyleColor();
         }
+        ImGui::SameLine(0,GAP); ImGui::SetCursorPosY(fy);
+        if(ImGui::Button("CLEAR", ImVec2(cwb,0))) on_clear();
+    } else if(pb_show && pb_local){
+        ImGui::SameLine(); ImGui::SetCursorPos(ImVec2(W-pwb-GAP-cwb-RMARGIN, fy));
+        if(pb_active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f,0.55f,0.2f,1.f));
+        if(ImGui::Button(pb_label, ImVec2(pwb,0)) && pb_toggle) *pb_toggle=true;
+        if(pb_active) ImGui::PopStyleColor();
         ImGui::SameLine(0,GAP); ImGui::SetCursorPosY(fy);
         if(ImGui::Button("CLEAR", ImVec2(cwb,0))) on_clear();
     } else {
