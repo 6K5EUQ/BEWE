@@ -21,16 +21,16 @@
 # ------
 #   bewe-start.sh <STATION> <TIER> <PRESET> <FIFO> <CLI_DIR>
 #
-#   STATION  로그인 ID (= 기지 이름).  예: DGS-3
+#   STATION  로그인 ID (= 기지 이름).  예: DGS-2
 #   TIER     로그인 tier.               예: 1
 #   PRESET   위치번호 (cli_host.cpp presets[]). 프리셋을 추가/제거하면 바뀐다.
-#   FIFO     명령 주입용 FIFO 경로.     예: /tmp/bewe-dgs3.cmd
-#   CLI_DIR  cli_host 빌드 디렉토리.    예: /home/raspb1/BEWE/build-cli
+#   FIFO     명령 주입용 FIFO 경로.     예: /tmp/bewe-dgs2.cmd
+#   CLI_DIR  cli_host 빌드 디렉토리.    예: /home/dsa/BEWE/build-cli
 #
 # screen 과 함께 쓰는 예:
-#   screen -dmS bewe /path/to/bewe-start.sh DGS-3 1 3 /tmp/bewe-dgs3.cmd ~/BEWE/build-cli
+#   screen -dmS bewe /path/to/bewe-start.sh DGS-2 1 2 /tmp/bewe-dgs2.cmd ~/BEWE/build-cli
 #
-# systemd 기지(DGS-X)는 이 스크립트 없이 유닛의 ExecStart 에 같은 구조가 박혀
+# systemd 기지는 이 스크립트 없이 유닛의 ExecStart 에 같은 구조가 박혀
 # 있다. 둘 중 무엇을 쓰든 stdin 배관은 동일하다 — screen/systemd 는 "누가
 # 프로세스를 띄우고 살려두나"의 문제이고, FIFO 는 "stdin 에 뭘 연결하나"의
 # 문제라 서로 직교한다.

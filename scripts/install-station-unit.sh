@@ -13,7 +13,7 @@
 #   예: sudo scripts/install-station-unit.sh DGS-2 1 2
 #
 # 위치번호(PRESET)는 cli_host.cpp 의 presets[] 순서다:
-#   1=DGS-1  2=DGS-2  3=DGS-3  4=DGS-X  5=ETC
+#   1=DGS-1  2=DGS-2  3=ETC
 # 프리셋을 추가/제거하면 이 숫자가 밀린다 — 그때는 이 스크립트 호출부도 같이 고칠 것.
 set -euo pipefail
 
