@@ -159,4 +159,17 @@ inline bool rs12_9_ok(const uint8_t b[12], uint8_t mask){
     return (uint8_t)(b[9]^mask)==p[2] && (uint8_t)(b[10]^mask)==p[1] && (uint8_t)(b[11]^mask)==p[0];
 }
 
+// ── CACH TACT → 타임슬롯 (중계기 하향 버스트 앞 12심볼). raw = 전송순 24비트.
+//    디인터리브 후 TACT 7비트 Hamming(7,4) (H 행 = {1110100, 0111010, 1101001}, dmr_voice 와 동일).
+//    반환: 1/2 = TS1/TS2, 0 = 판정 실패.
+inline int cach_slot(const uint8_t* raw){
+    static const int CI[24]={0,7,8,9,1,10,11,12,2,13,14,15,3,16,4,17,18,19,5,20,21,22,6,23};
+    uint8_t c[24]; for(int i=0;i<24;i++) c[CI[i]]=raw[i]&1;
+    static const uint8_t H[3][7]={{1,1,1,0,1,0,0},{0,1,1,1,0,1,0},{1,1,0,1,0,0,1}};
+    int s=0; for(int r=0;r<3;r++){ int x=0; for(int i=0;i<7;i++) x^=c[i]&H[r][i]; s=(s<<1)|x; }
+    if(s){ int k=-1; for(int i=0;i<7;i++) if(((H[0][i]<<2)|(H[1][i]<<1)|H[2][i])==s){ k=i; break; }
+           if(k<0) return 0; c[k]^=1; }
+    return c[1]+1;
+}
+
 } // namespace dmr

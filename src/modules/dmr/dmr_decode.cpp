@@ -51,16 +51,27 @@ void worker(FFTViewer& v, int ch_idx){
     DmrDecoder dec; dec.configure((double)out_sr);
     long frames=0;
     // ── 통화별 음성 녹음 (8kHz mono int16 WAV; rec_id = 파일명 키 = 음성레코드에 부착) ──
-    FILE*    rec_fp=nullptr; uint64_t rec_frames=0, cur_rec_id=0;
-    uint32_t pend_src=0, pend_dst=0; int pend_slot=0;
-    bool meta_enc=false;   // 메타 디코더의 현재 통화 암호 판정 (음성 헤더 못 본 늦은 진입용)
+    // 중계기는 TS1/TS2 두 통화를 동시에 나르므로 통화 상태(녹음·품질·신원)는 슬롯별로 따로 둔다.
+    // 신원은 같은 슬롯의 Voice LC Header(또는 늦은 진입이면 Term LC)에서만 가져온다.
+    struct Call {
+        FILE*     fp=nullptr; uint64_t rec_id=0, frames=0;
+        int       q_frames=0; double q_err=0, q_sig=0;
+        DmrRecord ctx{}; bool ctx_ok=false; int64_t ctx_ms=0;   // 이 슬롯 통화 신원 (헤더 수신 시각)
+        int64_t   last_ms=0;                                    // 마지막 음성 프레임
+        int64_t   term_ms=0;                                    // 마지막 Term LC 로 닫은 시각
+        bool      meta_enc=false;                               // 메타 디코더 암호 판정 (헤더 못 본 늦은 진입용)
+        float     agc_env=0.f; bool agc_first=true;          // 통화 첫 프레임 크기에서 출발 (0 에서 시작하면 첫 프레임 이득이 x30 으로 튄다)
+    };
+    Call cs[2];
+    uint64_t last_rec_id=0;
+    constexpr int64_t CALL_GAP_MS = 500;    // 같은 슬롯 음성 공백이 이보다 길면 새 통화
+    constexpr int64_t HDR_TTL_MS  = 3000;   // 헤더 후 이 안에 음성이 시작해야 그 통화 신원으로 인정
 
     // ── 음성: DmrVoice(워커 스레드 안에서 동기 처리) → 8 kHz PCM → 8k→out_sr 리샘플 → 채널 오디오 ring ──
     // 음성 프레임 올 때만 push → 음성 없으면 무음(스컬치). FM 오디오는 ext_audio 로 억제.
     dmr::DmrVoice vdec; vdec.configure((double)out_sr);
     // 음성 AGC: 합성 PCM 레벨이 송신기·수신세기마다 크게 다름(실측 피크 1.5k~30k).
     // 프레임 RMS 엔벨로프(attack 0.3, ~2.8 s 반감 decay) 를 0.3 으로 맞추고 tanh 로 스파이크 제한. 최대 ×30.
-    float agc_env = 0.f; bool agc_first = true;   // 통화 첫 프레임 크기에서 출발 (0 에서 시작하면 첫 프레임 이득이 x30 으로 튄다)
     const int up = std::max(1, (int)llround((double)out_sr/8000.0));   // 8k→out_sr 정수배
     float a_prev = 0.f;
     std::vector<float> nbuf; nbuf.reserve(256);
@@ -76,68 +87,92 @@ void worker(FFTViewer& v, int ch_idx){
         }
 #endif
     };
-    // 통화 품질 누적 (음성 프레임 단위) → 통화 종료 시 요약 레코드 1건
-    int q_frames=0; double q_err=0, q_sig=0;
-    // 통화 컨텍스트: Voice LC Header(RS 통과분)에서 모은 신원·플래그. 레코드로는 내보내지 않고 통화 종료 요약에 싣는다.
-    DmrRecord ctx{}; bool ctx_ok=false;
-    // 녹음 종료(헤더 frames 갱신 후 닫기) / 시작(통화별 새 WAV)
-    auto rec_close = [&](){
-        if(rec_fp){ fseek(rec_fp,0,SEEK_SET); ch.audio_rec_write_wav_hdr(rec_fp,8000,rec_frames); fclose(rec_fp); rec_fp=nullptr; }
-        if(cur_rec_id && q_frames>0){
-            DmrRecord s{}; if(ctx_ok) s=ctx;                       // 신원·암호·비상 등은 헤더 컨텍스트에서
-            s.ch=ch_idx; s.is_voice=true; s.rec_id=cur_rec_id; s.data_type=-1; s.csbko=-1; s.crc_ok=false;
-            if(s.slot<=0) s.slot=pend_slot;
-            s.vframes=q_frames; s.ambe_err=(float)(q_err/q_frames); s.sig_db=(float)(q_sig/q_frames);
+    // 통화 1건 = 슬롯 하나의 음성 구간. 경계 = 같은 슬롯 Voice LC Header / Term LC / 음성 공백(>500 ms).
+    // 종료 시 요약 레코드 1건 (신원·암호·비상 등은 그 슬롯 헤더 컨텍스트에서).
+    DmrRecord orphan{}; int64_t orphan_ms=0;   // 슬롯 판정 실패 헤더 — 다음에 열리는 통화가 신원 없으면 물려받음
+    auto rec_close = [&](Call& c, int sl){
+        if(!c.rec_id && !c.fp) return;
+        if(c.fp){ fseek(c.fp,0,SEEK_SET); ch.audio_rec_write_wav_hdr(c.fp,8000,c.frames); fclose(c.fp); c.fp=nullptr; }
+        if(c.rec_id && c.q_frames>0){
+            DmrRecord s{}; if(c.ctx_ok) s=c.ctx;
+            s.ch=ch_idx; s.is_voice=true; s.rec_id=c.rec_id; s.data_type=-1; s.csbko=-1; s.crc_ok=false;
+            s.slot=sl+1;                                          // 음성 프레임의 슬롯 (CACH)
+            s.vframes=c.q_frames; s.ambe_err=(float)(c.q_err/c.q_frames); s.sig_db=(float)(c.q_sig/c.q_frames);
             host_emit(v, s);
         }
-        if(cur_rec_id){ ctx_ok=false; ctx=DmrRecord{}; pend_src=pend_dst=0; }   // 다음 통화에 묵은 신원을 물리지 않는다
-        q_frames=0; q_err=q_sig=0;
-        rec_frames=0; cur_rec_id=0;
+        c.ctx_ok=false; c.ctx=DmrRecord{}; c.meta_enc=false;     // 다음 통화에 묵은 신원을 물리지 않는다
+        c.q_frames=0; c.q_err=c.q_sig=0; c.frames=0; c.rec_id=0;
     };
-    auto rec_open = [&](){
-        rec_close();
-        cur_rec_id=(uint64_t)now_ms();
-        std::string dir = rec_day_dir_ms((int64_t)cur_rec_id);   // YYYY-MM-DD (KST) 일자 폴더
+    auto rec_open = [&](Call& c, int sl, int64_t t){
+        rec_close(c, sl);
+        if(c.ctx_ok && t - c.ctx_ms > HDR_TTL_MS){ c.ctx_ok=false; c.ctx=DmrRecord{}; }
+        if(!c.ctx_ok && orphan_ms && t - orphan_ms <= HDR_TTL_MS){ c.ctx=orphan; c.ctx_ok=true; c.ctx_ms=orphan_ms; orphan_ms=0; }
+        c.rec_id = std::max((uint64_t)t, last_rec_id+1); last_rec_id=c.rec_id;   // 두 슬롯 동시 시작에도 파일명 유일
+        std::string dir = rec_day_dir_ms((int64_t)c.rec_id);    // YYYY-MM-DD (KST) 일자 폴더
         char fn[192]; snprintf(fn,sizeof(fn),"%s/dmr_%llu_%u_%u_%d.wav", dir.c_str(),
-            (unsigned long long)cur_rec_id, pend_src, pend_dst, pend_slot);
-        rec_fp=fopen(fn,"wb"); rec_frames=0;
-        if(rec_fp) ch.audio_rec_write_wav_hdr(rec_fp,8000,0);   // 자리표시 헤더
+            (unsigned long long)c.rec_id, c.ctx_ok?c.ctx.src_id:0u, c.ctx_ok?c.ctx.dst_id:0u, sl+1);
+        c.fp=fopen(fn,"wb"); c.frames=0;
+        if(c.fp) ch.audio_rec_write_wav_hdr(c.fp,8000,0);       // 자리표시 헤더
+        c.agc_env=0.f; c.agc_first=true;
+    };
+    int act_slot = -1;                          // 재생 슬롯: 두 슬롯 동시 통화면 먼저 시작한 쪽만 재생
+    auto close_all = [&](){
+        for(int i=0;i<2;i++){ rec_close(cs[i], i); cs[i].ctx_ok=false; cs[i].meta_enc=false; cs[i].term_ms=0; }
+        orphan_ms=0; act_slot=-1;
+    };
+    // 슬롯 판정 실패 메타 레코드: 지금 통화 중인 슬롯이 하나뿐이면 그 슬롯으로
+    auto guess_slot = [&](int64_t t)->int{
+        bool a0 = cs[0].rec_id && t - cs[0].last_ms <= CALL_GAP_MS, a1 = cs[1].rec_id && t - cs[1].last_ms <= CALL_GAP_MS;
+        return a0==a1 ? -1 : (a0 ? 0 : 1);
     };
     // 사람이 읽을 수 있는 정보만 기록한다: LC/CSBK/데이터 헤더/음성 활동 조각은 레코드로 내보내지 않고
     // 통화 컨텍스트로만 모았다가 통화 종료 요약 1건(음성 녹음 있는 통화)에 싣는다.
     dec.on_record = [&](const DmrRecord& r){
         frames++; DmrRecord m=r; m.ch=ch_idx;
         if(!m.is_voice) return;
-        meta_enc = m.enc || (m.svc>=0 && (m.svc&0x40));
-        if(m.data_type==1){                              // Voice LC Header = 새 통화 시작
-            if(rec_fp) rec_close();                      // 직전 통화가 안 닫혔으면 먼저 요약 방출
-            ctx=m; ctx_ok=true;
-            pend_src=m.src_id; pend_dst=m.dst_id; if(m.slot>0) pend_slot=m.slot;
-        } else if(m.data_type==2 && rec_fp && !ctx_ok){  // 헤더를 못 본(늦은 진입) 통화는 종료 LC 로 신원 보충
-            ctx=m; ctx_ok=true;
-            pend_src=m.src_id; pend_dst=m.dst_id; if(m.slot>0) pend_slot=m.slot;
+        int64_t t = now_ms();
+        int sl = (m.slot==1||m.slot==2) ? m.slot-1 : guess_slot(t);
+        bool enc = m.enc || (m.svc>=0 && (m.svc&0x40));
+        if(m.data_type==1){                              // Voice LC Header = 이 슬롯 새 통화 시작
+            if(sl<0){ orphan=m; orphan_ms=t; return; }
+            Call& c=cs[sl];
+            if(c.rec_id) rec_close(c, sl);               // 이 슬롯 직전 통화가 안 닫혔으면 먼저 요약 방출
+            c.ctx=m; c.ctx_ok=true; c.ctx_ms=t; c.meta_enc=enc;
+        } else if(m.data_type==2){                       // Term LC = 이 슬롯 통화 끝
+            if(sl<0) return;
+            Call& c=cs[sl];
+            if(c.rec_id){
+                // 헤더를 못 봤거나(늦은 진입) 헤더 신원이 종료 LC 와 다르면 종료 LC 가 이 통화의 신원
+                if(!c.ctx_ok || c.ctx.src_id!=m.src_id || c.ctx.dst_id!=m.dst_id){ c.ctx=m; c.ctx_ok=true; c.ctx_ms=t; }
+                rec_close(c, sl); c.term_ms=t;
+            } else { c.ctx_ok=false; c.meta_enc=false; }
+        } else {
+            if(sl>=0) cs[sl].meta_enc = cs[sl].meta_enc || enc;
         }
     };
-    // 통화 경계 = 음성 프레임 공백(>500 ms). 두 슬롯 동시 통화면 먼저 시작한 슬롯만 재생.
-    int act_slot = -1; int64_t last_voice_ms[2] = {0, 0};
     vdec.on_frame = [&](const dmr::DmrVoice::Frame& r){
         int64_t t = now_ms(); int sl = r.slot & 1;
-        bool active = act_slot >= 0 && t - last_voice_ms[act_slot] <= 500;
-        last_voice_ms[sl] = t;
-        if(!active){ act_slot = sl; pend_slot = sl + 1; rec_open(); agc_env = 0.f; agc_first = true; }   // 새 통화 → 새 WAV
-        else if(sl != act_slot) return;
-        q_frames++; q_err += r.errs2; q_sig += ch.sq_sig.load(std::memory_order_relaxed);
-        bool muted = r.enc==1 || (r.enc<0 && meta_enc);               // 헤더 못 본 통화(늦은 진입)는 메타 판정
+        Call& c = cs[sl];
+        if(!c.rec_id || t - c.last_ms > CALL_GAP_MS){
+            if(c.term_ms && t - c.term_ms < 120) return;  // 종료 LC 직후 남은 프레임 — 새 통화로 열지 않는다
+            rec_open(c, sl, t);                           // 새 통화 → 새 WAV
+        }
+        c.last_ms = t;
+        bool play = !(act_slot>=0 && act_slot!=sl && t - cs[act_slot].last_ms <= CALL_GAP_MS);
+        if(play) act_slot = sl;
+        c.q_frames++; c.q_err += r.errs2; c.q_sig += ch.sq_sig.load(std::memory_order_relaxed);
+        bool muted = r.enc==1 || (r.enc<0 && c.meta_enc);             // 헤더 못 본 통화(늦은 진입)는 메타 판정
         if(muted) return;                                             // 암호화 → 무음
         float e2 = 0.f;
         for(int i=0;i<160;i++){ float a = r.pcm[i] * (1.f/32768.f); e2 += a*a; }
         float rms = sqrtf(e2/160.f);
-        if(agc_first){ agc_env = rms; agc_first = false; }
-        agc_env = rms > agc_env ? agc_env + 0.3f*(rms-agc_env) : agc_env*0.995f;
-        const float g = std::min(30.f, std::max(1.f, 0.3f / std::max(agc_env, 1e-6f)));
+        if(c.agc_first){ c.agc_env = rms; c.agc_first = false; }
+        c.agc_env = rms > c.agc_env ? c.agc_env + 0.3f*(rms-c.agc_env) : c.agc_env*0.995f;
+        const float g = std::min(30.f, std::max(1.f, 0.3f / std::max(c.agc_env, 1e-6f)));
         short pcm[160];
         for(int i=0;i<160;i++) pcm[i] = (short)(32767.f * tanhf(r.pcm[i] * (g/32768.f)));
-        if(rec_fp){ fwrite(pcm,sizeof(short),160,rec_fp); rec_frames+=160; }   // 8kHz mono int16 녹음
+        if(c.fp){ fwrite(pcm,sizeof(short),160,c.fp); c.frames+=160; }   // 8kHz mono int16 녹음
+        if(!play) return;
         for(int i=0;i<160;i++){
             float s = pcm[i] * (1.f/32768.f);
             if(s>1.f)s=1.f; else if(s<-1.f)s=-1.f;
@@ -180,8 +215,8 @@ void worker(FFTViewer& v, int ch_idx){
         if(hold != hold_prev){
             bewe_mod_host_ch_hold(ch_idx, hold);
             if(hold){   // 진입 엣지 1회만 리셋 — hold 중엔 feed() 없고 reset 멱등이라 매 20ms 반복 불필요
-                if(gate_prev){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_prev=false; gate_off_ms=0; }
-                dec.reset(); vdec.reset(); meta_enc=false;
+                if(gate_prev){ dec.clear_voice(); a_prev=0.f; gate_prev=false; gate_off_ms=0; }
+                close_all(); dec.reset(); vdec.reset();
             }
             hold_prev=hold;
         }
@@ -206,7 +241,7 @@ void worker(FFTViewer& v, int ch_idx){
             if(!gate_off_ms) gate_off_ms = tn;
             if(tn - gate_off_ms < TAIL_HANG_MS) gate = true;
         }
-        if(gate_prev && !gate){ dec.clear_voice(); a_prev=0.f; rec_close(); act_slot=-1; gate_off_ms=0; }  // 통화 끝 → WAV 닫기
+        if(gate_prev && !gate){ dec.clear_voice(); a_prev=0.f; close_all(); gate_off_ms=0; }  // 통화 끝 → WAV 닫기
         gate_prev = gate;
 
         // 무신호 → 무거운 per-sample DSP(혼합/8단 IIR/atan2) 스킵 (demod.cpp 와 동형).
@@ -270,7 +305,7 @@ void worker(FFTViewer& v, int ch_idx){
             last_diag=t;
         }
     }
-    rec_close();                                            // 종료 시 녹음 마무리
+    close_all();                                            // 종료 시 녹음 마무리
     ch.ext_audio.store(false, std::memory_order_relaxed);   // FM 오디오 복귀
     if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx);
     bewe_log_push(0,"DMR[%d] stop\n",ch_idx);

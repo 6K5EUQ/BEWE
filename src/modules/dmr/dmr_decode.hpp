@@ -173,7 +173,10 @@ private:
         // voice/data 판별은 Slot Type Golay 성공여부로 (robust). syncErr 게이트 폐기.
 
         DmrRecord m{};
-        m.slot = dmr::sync_direct_slot(stype);      // direct 만; repeater=0(CACH 미구현)
+        m.slot = dmr::sync_direct_slot(stype);      // direct: sync 패턴으로
+        if(m.slot==0){                              // repeater: 버스트 앞 CACH(burst-sym -12..-1) TACT 로
+            uint8_t cr[24]; bitsAt(-12,12,pol,cr); m.slot=dmr::cach_slot(cr);
+        }
         bool voiceSync = dmr::sync_is_voice(stype); // 부호기반 타입 → voice/data 분류
 
         // Slot Type: burst-sym 49..53 + 78..82 → Golay(20,8). 성공 = DATA, 실패 = VOICE.
