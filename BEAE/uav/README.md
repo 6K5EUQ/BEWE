@@ -34,13 +34,14 @@ a 2^16 search over UID[2], UID[3] — seconds — to recover the whole UID.
 - **Coverage.** 61.44 MSPS covers ~50–60 of the 80 × 1 MHz channels (band is
   79 MHz). That is plenty: `test_solve_sim` shows unique UID recovery from
   ≤20 observed hops even at 40/80 coverage, once UID[4], UID[5] are known.
-- **SX1280 "LI" coding rate.** The ELRS 2.4 GHz LoRa rates use the chip's
-  long-interleaved coding, which is **not in the ExpressLRS source** (it is in
-  the SX1280 silicon). The chirp/FFT **symbol** demod here is generic and
-  correct; the symbol→byte interleaver is the *classic* LoRa mapping, proven
-  by round-trip. The exact SX1280 LI byte mapping must be calibrated against a
-  real SYNC burst (known-plaintext) — `lora.solve_interleaver_from_known()` is
-  the hook. Until then Phase C is validated on self-generated frames.
+- **SX1280 "LI" coding rate.** The ELRS 2.4 GHz LoRa rates use
+  `CR_LI_4_8` (reg 0x07), a dedicated long-interleaving mode that differs from
+  classic `CR_4_8` and is **not in the ExpressLRS source** (it is in the SX1280
+  silicon); no public decoder (gr-lora_sdr, LoRaPHY) supports it. The
+  chirp/FFT **symbol** demod here is generic and correct; the symbol→byte
+  interleaver in `lora.py` is the *classic* mapping. Real captures show the LI
+  map is **linear over GF(2)** (0 inconsistent rows), so it can be inverted
+  from known plaintext — `lora.solve_interleaver_from_known()` is the hook.
 
 - **LoRa frame sync (Phase C, real captures).** `demodulate_symbols` is exact
   when given an explicit symbol `start` (all pipeline tests do). `find_preamble`
@@ -70,20 +71,16 @@ PLAN.md           design + phase gates
 
 ## Verification
 
-- `tests/*.py` — 23 unit tests. Symbol/packet/frame round-trips, solve
+- `tests/*.py` — 25 unit tests. Symbol/packet/frame round-trips, solve
   uniqueness sweep, channelizer detection.
 - `tests/xcheck.c` + `compare_xcheck.py` — transcribes the exact ExpressLRS C
   (LCG, sequence build, Crc2Byte) and asserts **byte-identical** output vs the
   Python port for several seeds and CRCs. This is the decisive check that the
   numeric ports are exact, not just self-consistent.
 
-An adversarial audit (independent agents comparing each module to the source,
-each finding then re-checked by a skeptic) surfaced and drove fixes for: a
-`base_chirp` oversampling bug (chirp widened with os; real captures oversample
-— fixed, now exact os = 1–4), the missing STO handling in `find_preamble`
-(integer STO added; CFO/fractional flagged), a `channel_hz` register-vs-Hz
-truncation (< 327 Hz, documented; `exact_channel_hz` added), the missing
-numeric-UID shortcut in `bind_phrase_to_uid` (added), and a docstring line ref.
+An adversarial source audit fixed five findings (`base_chirp` oversampling,
+integer STO in `find_preamble`, `channel_hz` truncation → `exact_channel_hz`,
+numeric-UID shortcut, a docstring ref).
 
 ```bash
 python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
@@ -92,12 +89,21 @@ gcc -O2 tests/xcheck.c -o /tmp/xcheck && /tmp/xcheck | python tests/compare_xche
 python end_to_end.py
 ```
 
-## When real IQ arrives (next, not done here)
+## Real-capture status (2026-10-05)
 
-1. Confirm which SDR actually sustains 61.44 MSPS (BladeRF likely; RTL can't
-   reach 2.4 GHz; Pluto USB may bottleneck).
-2. Feed the recording to `detect.Channelizer` → `solve.solve_from_sync`.
-3. Calibrate the SX1280 LI interleaver from one captured SYNC burst
-   (`lora.solve_interleaver_from_known`) to unlock full payload decode.
+Detailed log: `uav_elrs/ELRS_DECODE_PROGRESS.md`.
 
-Source of truth: `~/ExpressLRS`, HEAD `5909f771`, `OTA_VERSION_ID = 4`.
+Done on a real link (333 Hz Full = SF5, BW 812.5 kHz, `CR_LI_4_8`, 12-symbol
+preamble, implicit header, PHY CRC off, no whitening, no sync word):
+
+- BladeRF capture at 61.44 MSPS (CF 2439.9 MHz to avoid DC, AGC off)
+- LoRa burst detection amid WiFi/BT, blind UID recovery, FHSS lock
+- demodulation of every hop channel; demod output verified linear (O = P·W)
+
+Open: **telemetry payload bytes** (DATA downlink, MAVLink). The global LI
+inverse W (rank ~104) is not recovered — SYNC packets cap at rank 9–18, and
+aligning DATA bursts with known plaintext is the remaining wall. A CRC-valid
+decode from SYNC-derived W is an artifact (47.5% CRC-valid on random input);
+validate any W with a random-input null test.
+
+Source of truth: `~/SHADE01/ExpressLRS`, HEAD `5909f771`, `OTA_VERSION_ID = 4`.

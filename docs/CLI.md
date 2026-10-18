@@ -10,7 +10,7 @@ they live in each workstation's `~/.config/bewe-mcp/stations.json`.
 | Item | Value |
 |---|---|
 | Binary | `~/BEWE/build-cli/BEWE` (CLI build, `-DCLI=ON`) |
-| Service | systemd `bewe-station.service` (a drone station may use its own unit name) |
+| Service | systemd `bewe-station.service` |
 | Command input | FIFO `/run/bewe-<station-lowercase>.cmd` (e.g. `/run/bewe-dgs-2.cmd`) |
 | Log | `/var/log/bewe-<station-lowercase>.log` |
 | State | `~/BEWE/host_state_<STATION>.json` — CF/SR/gain/channels/DF/notches, restored on restart |
@@ -57,8 +57,9 @@ Any line not starting with `/` is broadcast as a chat message.
 | `/freq <MHz>` | Center frequency (0.1–6000) |
 | `/sr <MSPS>` | Sample rate (0.1–61.44; RTL-SDR tops out at 3.2) |
 | `/autoscale` | Re-fit the waterfall dB window to the current noise floor |
-| `/gain [dB]` | KrakenSDR only — tuner gain |
-| `/mrc [on\|off]` | KrakenSDR only — combine the 5 channels into the IQ path |
+| `/gain [dB]` | KrakenSDR station only — tuner gain |
+| `/mrc [on\|off]` | KrakenSDR station only — combine the 5 channels into the IQ path |
+| `/fpga on\|off` | BladeRF only — FPGA spectrum mode |
 
 ### Channel filters
 
@@ -68,7 +69,7 @@ Any line not starting with `/` is broadcast as a chat message.
 | `/ch list` | Active filters (cf/bw/mode/owner, Holding) |
 | `/ch del <n>` | Delete filter n |
 | `/notch add <lo_MHz> <hi_MHz>` / `list` / `del <n>` | Mask a band from display and squelch. Persisted |
-| `/df <n>` | Direction-find the filter drawn with number n (KrakenSDR) |
+| `/df <n>` | Direction-find the filter drawn with number n (KrakenSDR station only) |
 
 ### Missions and recordings
 
@@ -80,7 +81,7 @@ Any line not starting with `/` is broadcast as a chat message.
 
 Recording locations:
 
-- Mission ACTIVE: `recordings/missions/<year>/<code>/{iq,audio,hist}/`, pushed to the Central mission archive (the local copy is removed once Central acknowledges it).
+- Mission ACTIVE: `recordings/missions/<station>/<year>/<code>/{iq,audio,hist}/`, pushed to the Central mission archive (the local copy is removed once Central acknowledges it).
 - No mission: `recordings/record/{iq,audio}/` (scheduled recordings only).
 
 ### Scheduled recording
@@ -157,8 +158,8 @@ Lowest tier first — each step up loses more.
 
 | Command | Effect |
 |---|---|
-| `/rx stop` | Release the SDR (safe to unplug, station stays online). KrakenSDR: also stops the DAQ |
-| `/rx start` | Re-detect the SDR and restore CF/SR/gain |
+| `/rx stop` | Release the SDR (safe to unplug, station stays online). KrakenSDR: also stops the DAQ unit |
+| `/rx start` | Re-detect the SDR and restore CF/SR/gain. KrakenSDR: starts the DAQ unit again (calibration ~40 s) |
 | `/chassis 1 reset` | USB re-enumerate + SDR reinit. KrakenSDR: restart the heimdall DAQ |
 | `/chassis 2 reset` | Network broadcast reset |
 | `/powercycle partial` | Above + restart BEWE (keeps the machine) |
@@ -167,8 +168,8 @@ Lowest tier first — each step up loses more.
 
 ## 4. Commands also accepted as chat
 
-JOIN and HOST UI chat can send `/mission ...`, `/hist check`, `/autoscale` and
-`/powercycle partial|full`; the station that receives the chat executes them on
+JOIN and HOST UI chat can send `/mission ...`, `/hist check`, `/autoscale`,
+`/fpga on|off` and `/powercycle partial|full`; the station that receives the chat executes them on
 itself. Everything else is FIFO (stdin) only.
 
 ## 5. Service operations (outside the FIFO)

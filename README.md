@@ -95,9 +95,9 @@ Forward collection nodes (HOST) · analyst command and control (JOIN) · SIGINT 
 
 | Component | Role |
 |---|---|
-| **HOST** | Forward collection node. Owns the receiver; produces live waterfall, demodulator channels, IQ captures, and HIST archive segments. Operates attended (GUI) or unattended (headless CLI). |
-| **Central Server** | Single-port (7700) relay between HOST and JOIN. Holds the permanent archive of all sites and the cross-station emitter database. |
-| **JOIN** | Analyst workstation. Observes and commands any authorized HOST. Multiple JOINs may share a single HOST simultaneously. |
+| **HOST** | Forward collection node. Owns the receiver; produces live waterfall, demodulator channels, IQ captures, and HIST archive segments. Runs unattended as a headless CLI service. |
+| **Central Server** | Single-port relay between HOST and JOIN. Holds the permanent archive of all sites and the cross-station emitter database. |
+| **JOIN** | Analyst workstation (the GUI build). Observes and commands any authorized HOST. Multiple JOINs may share a single HOST simultaneously. |
 
 ---
 
@@ -119,9 +119,9 @@ When the same signal is received simultaneously across active collection sites, 
 
 ### Tactical Communications Intercept (COMINT)
 
-HF · VHF · UHF concurrent demodulation across ten channels — the Holding List preserves tracking regardless of where the adversary moves the frequency.
+HF · VHF · UHF concurrent demodulation across up to fifty channels — the Holding List preserves tracking regardless of where the adversary moves the frequency.
 
-- **Ten concurrent demodulators** (AM · FM · USB · LSB · CW)
+- **Up to fifty concurrent channels** (AM · FM, or raw filters feeding decode modules)
 - **Real-time tactical band-plan sync** — DPRK frequency allocations, UAS control bands, satellite downlink bands defined by category and color, propagated to all JOIN analyst displays
 - **Frequency-hopping (FH) capture** — 60-second rolling IQ buffer enables post-event replay and analysis
 
@@ -152,7 +152,6 @@ Each station presents its decoded inventory — aircraft overhead, vessels in th
 Classification runs where the signal is collected, not in a rear analysis cell. Each model is a separately provisioned subsystem: a station without it keeps every other capability, and gaining it requires no change to the collection software.
 
 - **Modulation classification (AMC)** — a squelch opening submits the burst to a neural classifier on the station; the class and its probabilities appear on the channel row. Inference is bounded so a slow or failed model degrades to no classification rather than stalling collection.
-- **Emitter fingerprinting** — a transmitter is recognized from its own RF characteristics and the result is shown beside the identity the message claims, so a disagreement between the two is visible to the analyst. Unfamiliar transmitters are reported as unknown rather than forced onto the nearest match.
 
 ### Electronic Intelligence (ELINT) and Missile Signal Analysis
 
@@ -236,8 +235,8 @@ The 2-month HOST retention exists to bound storage at forward and low-cost sites
 | `README.md` | Program officers, procurement, operations leadership |
 | [`docs/INSTALL.md`](docs/INSTALL.md) | Systems administrators provisioning sites and the Central Server |
 | [`docs/OPERATOR.md`](docs/OPERATOR.md) | Analysts and shift operators (key bindings, daily workflows, troubleshooting) |
+| [`docs/CLI.md`](docs/CLI.md) | HOST station commands (FIFO / chat) and service operations |
 | [`docs/CENTRAL_SETUP.md`](docs/CENTRAL_SETUP.md) | Detailed Central Server runbook |
-| [`docs/OPERATOR_PI5_TUNING.md`](docs/OPERATOR_PI5_TUNING.md) | Raspberry Pi 5 power and thermal tuning |
 | [`docs/kraken-df-setup.md`](docs/kraken-df-setup.md) | KrakenSDR direction-finding site setup and troubleshooting |
 
 ---

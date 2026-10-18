@@ -8,7 +8,8 @@ provisioning, see [`INSTALL.md`](INSTALL.md).
 
 ## 1. First-Time Login
 
-1. Launch the workstation client (`./BEWE`).
+1. Launch the workstation client (`build/BEWE`). The GUI is JOIN-only;
+   collection runs on headless HOST nodes (see [`CLI.md`](CLI.md)).
 2. Provide operator ID and password.
 3. Select operator tier (`Ctrl+1` / `Ctrl+2` / `Ctrl+3`). Tier governs the set
    of commands the operator is permitted to issue to a remote HOST (re-tune,
@@ -16,12 +17,8 @@ provisioning, see [`INSTALL.md`](INSTALL.md).
 4. The 3D globe view loads. Live station markers populate as collection nodes
    announce themselves to Central.
 
-To assume control of a site, click the corresponding globe marker:
-
-- **JOIN** — observe and operate the site (multiple operators may join the
-  same site concurrently).
-- **HOST** — begin collection at the workstation's own location (requires a
-  receiver attached to the workstation; only one HOST per machine).
+Click a globe marker to **JOIN** that site — observe and operate it
+(multiple operators may join the same site concurrently).
 
 Each operation opens in a separate OS window. The globe remains available as
 the master station selector.
@@ -34,8 +31,7 @@ the master station selector.
 
 - The globe shows all active collection nodes as illuminated markers with
   station labels.
-- Hover for live coordinates; click an empty location to host a new site at
-  that position.
+- Hover for live coordinates.
 - Multiple operation windows may be open simultaneously and dragged to
   separate monitors.
 
@@ -45,7 +41,8 @@ In the operation window:
 
 - Right-click on the waterfall to deploy a demodulator channel at that
   frequency.
-- Up to 10 channels may run concurrently (AM / FM modes supported).
+- Up to 50 channels may run concurrently (AM / FM, or a raw filter for
+  decode modules).
 - Re-tune off a channel and it slides into a **Holding** list; the squelch
   timer is preserved. Return to the same frequency to reattach.
 - Channels and re-tune commands originating from an authorized JOIN are
@@ -62,7 +59,7 @@ Press **`M`** to open the Mission archive modal.
   consolidated under
   `recordings/missions/<station>/<year>/<code>/{iq,audio,hist}/`.
 - **End** — On mission end (manual `End` button, `Ctrl+C` on the host, or
-  midnight UTC rollover), remaining files are pushed to Central archive
+  midnight KST rollover), remaining files are pushed to Central archive
   automatically.
 - **Recovery** — Past missions are visible in the left tree of the Mission
   modal. The tree consolidates host-local missions, in-memory history, and
@@ -73,9 +70,9 @@ Press **`M`** to open the Mission archive modal.
 
 | Action | Method |
 |---|---|
-| Per-channel IQ recording (squelch-gated) | Press `I` on the active channel |
+| Rolling IQ (60-second buffer on the HOST) | Press `I` (or the top-bar IQ lamp) to start / stop |
 | Region IQ export | `Ctrl+Right-drag` on waterfall to mark a time-frequency region; box displays live `BW / Duration`; press `R` to save |
-| Time Machine (60-second rolling IQ) | Press `T` to begin; `Space` to freeze and scroll back |
+| Time Machine | `Space` to freeze the waterfall and scroll back |
 | File metadata | The **File Info** modal auto-populates frequency, bandwidth, modulation, recorder identity, and UTC up/down times for every recording |
 
 ### 2.5 Forensic Inspection (Signal Analyzer)
@@ -115,12 +112,12 @@ Press **`L`** to open the Signal Library overlay.
 
 Press **`H`** to open the HISTORY overlay.
 
-- A continuous waterfall archive is recorded per site, segmented by hour, from
-  the HOST's FFT stream. Central is the authoritative store: the HOST writes a
-  transient local copy while recording and removes it once the file is safely
-  mirrored on Central (it is only pushed whole if the Central link was down
-  during recording — gap recovery). Permanent storage lives on Central under
-  `DataBase/missions/<station>/<year>/<code>/hist/`.
+- A continuous waterfall archive is recorded per site, segmented by hour (KST),
+  from the HOST's FFT stream. Central is the authoritative store under
+  `DataBase/missions/<station>/<year>/<code>/hist/`. The HOST keeps a local
+  copy only until Central is proven to hold every row; a file whose Central
+  link broke while recording is retained locally until `/hist check` uploads
+  the missing part (see §4.4).
 - Files are mission-coded and embed station name, lat/lon, and UTC range in
   the header.
 - Frequency changes automatically rotate to a fresh segment so each file
@@ -128,34 +125,29 @@ Press **`H`** to open the HISTORY overlay.
 - `Ctrl+Right-drag` measures any region (`BW / Duration`).
 - An opt-in live mode lets a JOIN operator observe the archive grow row-by-row
   on a remote site.
-- **On-disk compression (v13.2.0).** When a segment is finalized on Central, a
-  background worker rewrites it as a losslessly compressed container (per-block
-  zstd with a frequency-delta transform). This is fully transparent — the
-  waterfall renders byte-identically, and every viewer reads both the raw and
-  compressed formats. Files still being recorded stay uncompressed until they
-  close. Typical reduction ≈ 1.9x on a native-width (headless-host) archive and
-  up to ≈ 4.7x on a 4x-padded (GUI-host) archive. Compression runs only when
-  `BEWE_HIST_COMPRESS=1` is set in the Central service environment.
+- Finalized files on Central may be losslessly compressed; viewers read both
+  formats transparently (see [`CENTRAL_SETUP.md`](CENTRAL_SETUP.md) §5).
 
 ---
 
 ## 3. Key Bindings Reference
 
-Overlays (`E`, `H`, `L`, `M`) are mutually exclusive — opening one closes
+Overlays (`E`, `H`, `L`, `M`, `D`) are mutually exclusive — opening one closes
 whichever is currently up.
 
 | Key | Action |
 |---|---|
-| `T` | Start / stop Time Machine rolling capture |
-| `Space` | Freeze waterfall (Time Machine scroll-back) |
+| `Space` | Time Machine on / off (freeze waterfall, scroll back) |
 | `Ctrl+Right-drag` | Mark region on waterfall; press `R` to save as IQ |
 | `Scroll wheel` | Zoom frequency axis |
-| `I` | Start / stop per-channel IQ recording |
+| `I` | Start / stop rolling IQ on the HOST |
 | `P` | Pause / resume spectrum display (FFT freeze) |
 | `E` | Toggle Signal Analyzer overlay |
 | `H` | Toggle HISTORY (long-waterfall archive) |
 | `L` | Toggle Signal Library overlay |
 | `M` | Toggle Mission archive modal |
+| `D` | Toggle DEMOD module panel (only when a decode module is installed) |
+| `F` | Toggle DF panel |
 | `S` | Toggle STATUS right panel |
 | `B` | Toggle BAND overlay (or baud-mode lines when SA is open) |
 | `RightShift` | Toggle chat panel |
@@ -187,30 +179,10 @@ sudo systemctl restart NetworkManager
 
 ### 4.2 Receiver not detected
 
-**BladeRF**:
-
-```bash
-sudo tee /etc/udev/rules.d/88-bladerf.rules <<'EOF'
-ATTR{idVendor}=="2cf0", ATTR{idProduct}=="5246", MODE="0660", GROUP="plugdev"
-ATTR{idVendor}=="2cf0", ATTR{idProduct}=="5250", MODE="0660", GROUP="plugdev"
-EOF
-sudo udevadm control --reload-rules
-```
-
-**ADALM-Pluto** — confirm enumeration:
-
-```bash
-iio_info -s
-```
-
-(`Bad URI: 'usb:'` with no device attached is normal output.)
-
-**RTL-SDR claimed by kernel DVB driver**:
-
-```bash
-sudo modprobe -r dvb_usb_rtl28xxu
-echo "blacklist dvb_usb_rtl28xxu" | sudo tee /etc/modprobe.d/blacklist-rtlsdr.conf
-```
+Receivers attach to HOST nodes only. Install the udev rules and DVB blacklist
+from [`INSTALL.md`](INSTALL.md) §3, then re-plug. For ADALM-Pluto,
+`iio_info -s` confirms enumeration (`Bad URI: 'usb:'` with no device attached
+is normal output).
 
 ### 4.3 GPU reports `llvmpipe` (software renderer)
 
@@ -232,10 +204,12 @@ disconnected interval:
 - All IQ, demodulated audio, and waterfall data continue recording to local
   disk without interruption.
 - The currently active HIST file is flagged as "dirty". On finalize, a clean
-  file (link healthy throughout) is discarded locally because Central already
-  holds the mirror, whereas a dirty file is pushed whole to Central to fill the
-  gap in the row stream. Either way no permanent HIST copy is kept on the HOST.
-- No operator action is required.
+  file (link healthy throughout) is deleted locally because Central already
+  holds it; a dirty file is retained on the HOST.
+- Recovery is manual: send `/hist check` (chat or HOST FIFO). The HOST compares
+  its retained files with Central, uploads only the missing rows, and deletes
+  each local copy once Central is proven to cover it. It never runs
+  automatically, so recovery traffic does not compete with the live stream.
 
 To diagnose persistent disconnects, inspect the HOST log for repeated
 `Central auto-reconnect attempt N` lines. A growing attempt count indicates
@@ -243,8 +217,8 @@ the Central Server is unreachable.
 
 ### 4.5 HOST disk space exhausted
 
-The HOST local archive (IQ and demodulated audio; HIST is not retained
-locally — see §2.7) uses a 2-month rotating policy keyed to the mission code
+The HOST local archive (IQ and demodulated audio; HIST only while awaiting
+`/hist check` — see §4.4) uses a 2-month rotating policy keyed to the mission code
 (alphabetic month). On the first mission of month `C`, all month `A` mission
 directories are purged from the local disk. The Central archive retains the
 data permanently.

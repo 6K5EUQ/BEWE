@@ -13,8 +13,8 @@ see [`OPERATOR.md`](OPERATOR.md).
 
 | Role | Tested Platform | Build Profile |
 |---|---|---|
-| Operator workstation (GUI) | Ubuntu 24.04 LTS, x86_64 | Full GUI + analyzer |
-| Headless collection node | Raspberry Pi OS 64-bit, ARM64 | CLI host only (`-DCLI=ON`) |
+| Operator workstation (JOIN, GUI) | Ubuntu 24.04 LTS, x86_64 | Full GUI + analyzer; opens no SDR |
+| Collection node (HOST) | Ubuntu 24.04 LTS, x86_64 | Headless CLI only (`-DCLI=ON`); the only build that drives an SDR |
 | Central Server | Ubuntu 24.04 LTS, x86_64 | Server binary only |
 
 GPU acceleration (OpenGL 3+) is required on the operator workstation for the
@@ -25,26 +25,27 @@ warned at startup.
 
 ## 2. Dependencies (Ubuntu 24.04)
 
-### Operator workstation (GUI + analyzer)
+### Operator workstation (JOIN GUI)
 
 ```bash
 sudo apt install -y build-essential cmake pkg-config \
-  libbladerf-dev librtlsdr-dev libiio-dev libad9361-dev \
-  libfftw3-dev libasound2-dev libmpg123-dev libvolk-dev \
-  libglew-dev libglfw3-dev libgl-dev libpng-dev libstb-dev
+  libfftw3-dev libasound2-dev libmpg123-dev libpng-dev \
+  libopus-dev libzstd-dev zlib1g-dev \
+  libglew-dev libglfw3-dev libgl-dev libstb-dev
 ```
 
-### Headless collection node (no GPU)
+### Headless collection node (HOST CLI, no GPU)
 
 ```bash
 sudo apt install -y build-essential cmake pkg-config \
-  libbladerf-dev librtlsdr-dev libfftw3-dev libasound2-dev \
-  libmpg123-dev libvolk-dev libpng-dev
+  libfftw3-dev libasound2-dev libmpg123-dev libpng-dev \
+  libopus-dev libzstd-dev zlib1g-dev \
+  libbladerf-dev librtlsdr-dev libiio-dev libad9361-dev libvolk-dev
 ```
 
 ---
 
-## 3. Receiver Permissions
+## 3. Receiver Permissions (HOST only)
 
 On a clean Linux install, USB device nodes are root-owned. The receiver drivers
 will fail to open the device with *insufficient permissions* until udev rules
@@ -81,7 +82,7 @@ re-plug the receiver.
 
 ## 4. Build Procedure
 
-### 4.1 Operator workstation (full GUI)
+### 4.1 Operator workstation (JOIN GUI)
 
 ```bash
 git clone https://github.com/6K5EUQ/BEWE.git
@@ -91,20 +92,28 @@ make -j$(nproc)
 ./BEWE
 ```
 
-### 4.2 Headless collection node (CLI host)
+### 4.2 Headless collection node (HOST CLI)
 
 ```bash
 git clone https://github.com/6K5EUQ/BEWE.git
-cd BEWE && mkdir build_cli && cd build_cli
-cmake -DCLI=ON -DCMAKE_BUILD_TYPE=Release ..
-make -j$(nproc)
-./BEWE
+cd BEWE
+cmake -S . -B build-cli -DCLI=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cli -j$(nproc)
 ```
 
-The CLI binary runs without a display server. Interactive prompts at startup
-collect operator credentials and site preset (DGS-1 / DGS-2 / DGS-3 / ETC). Once
-running, the process accepts text commands (`/status`, `/clients`, `/shutdown`,
-`/Update TLEs`); any other input is broadcast as chat to connected analyst
+The CLI binary runs without a display server. At startup it reads four lines
+on stdin: operator ID, password, tier, and site preset (`1`=DGS-1, `2`=DGS-2,
+`3`=ETC / manual coordinates). In production these are supplied by the systemd
+unit, which also wires a command FIFO to stdin:
+
+```bash
+sudo scripts/install-station-unit.sh <STATION> <TIER> <PRESET>   # e.g. DGS-2 1 2
+```
+
+The unit (`bewe-station.service`) runs `~/BEWE/build-cli/BEWE`, reads commands
+from `/run/bewe-<station>.cmd` and logs to `/var/log/bewe-<station>.log`.
+Commands (`/status`, `/tle update`, `/ch add ...`) are listed in
+[`CLI.md`](CLI.md); any other input is broadcast as chat to connected analyst
 workstations.
 
 ---
@@ -113,7 +122,6 @@ workstations.
 
 The Central Server is a separate executable that relays HOST↔JOIN traffic,
 maintains the permanent archive, and hosts the cross-station emitter database.
-It binds a single TCP port (default 7700).
 
 ```bash
 cd central && mkdir -p build && cd build
@@ -134,7 +142,9 @@ The Central Server creates the following on first run under `~/BEWE/DataBase/`:
 |---|---|
 | `missions/<station>/<year>/<code>/{iq,audio,hist}/` | Per-mission archive (permanent) |
 | `iq/`, `audio/`, `hist/` | Operator-uploaded shared library |
-| `_emitters/`, `_sightings/`, `_reports/` | Cross-station emitter database |
+| `_emitters/`, `_sightings/` | Cross-station emitter database |
+| `tle/` | Dated orbital-element snapshots (`leo_`/`all_YYYYMMDD.txt`) |
+| `satframe/` | Shared satellite reference frames |
 | `schedules.json` | Persisted recording schedule |
 | `missions.json` | Mission metadata index |
 
@@ -144,47 +154,14 @@ of waterfall archive (post-quantization). Plan retention accordingly.
 
 ---
 
-## 6. Raspberry Pi 5 Deployment
-
-The Raspberry Pi 5 is qualified as a forward-deployed collection node when
-paired with an RTL-SDR or BladeRF. Performance tuning is required for stable
-sustained capture.
-
-```bash
-# 1. Dependencies (CLI-only build)
-sudo apt install -y build-essential cmake pkg-config \
-  libbladerf-dev librtlsdr-dev libfftw3-dev libasound2-dev \
-  libmpg123-dev libvolk-dev libpng-dev
-
-# 2. Build
-cd ~ && git clone https://github.com/6K5EUQ/BEWE.git
-cd BEWE && mkdir build_cli && cd build_cli
-cmake -DCLI=ON -DCMAKE_BUILD_TYPE=Release ..
-make -j4
-
-# 3. System tuning
-sudo bash ~/BEWE/setup_pi_performance.sh && sudo reboot
-
-# 4. Start
-cd ~/BEWE/build_cli && ./BEWE
-```
-
-The tuning script locks the CPU governor to `performance`, disables WiFi power
-management and USB autosuspend, and enlarges network buffers. Settings
-persist across reboots. Use a short USB extension cable to keep the receiver
-away from the Pi's heat envelope.
-
----
-
-## 7. Verification
+## 6. Verification
 
 After installation, confirm the following:
 
-1. `./BEWE` (or CLI variant) starts without `llvmpipe` warning on the
-   operator workstation. Software rendering will produce a usable but slow
-   waterfall.
-2. The configured receiver enumerates at startup (look for
-   `HW: BladeRF detected` / `HW: Pluto detected` / `HW: RTL-SDR detected`).
+1. The JOIN GUI (`build/BEWE`) starts without an `llvmpipe` warning.
+   Software rendering will produce a usable but slow waterfall.
+2. The HOST log shows the receiver at startup (`HW: BladeRF detected` /
+   `HW: ADALM-Pluto detected` / `HW: RTL-SDR detected`).
 3. The Central Server logs `[Central] listening on port 7700` and accepts the
    first HOST connection.
 4. From an operator workstation, the 3D globe view populates with the live
@@ -192,7 +169,7 @@ After installation, confirm the following:
 
 ---
 
-## 8. Network Considerations
+## 7. Network Considerations
 
 - **Single port**: The Central Server uses one TCP port (default 7700) for all
   HOST and JOIN traffic. No additional port forwarding is required.
@@ -205,16 +182,16 @@ After installation, confirm the following:
 
 ---
 
-## 9. Build Options
+## 8. Build Options
 
 | CMake option | Purpose |
 |---|---|
-| `-DCLI=ON` | Headless collection node build (no GPU, no GUI) |
+| `-DCLI=ON` | Headless HOST build (no GPU, no GUI; the only build with SDR drivers) |
 | `-DCMAKE_BUILD_TYPE=Release` | Optimized build (default for deployment) |
 | `-DCMAKE_BUILD_TYPE=Debug` | Symbols and asserts for development |
 
 ---
 
-## 10. Licensing
+## 9. Licensing
 
 Contact for licensing inquiries.
