@@ -172,6 +172,13 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
     if(m.x<gx-8||m.x>gx+gw+8) return;
     bool in_graph=(m.y>=gy&&m.y<=gy+gh);
     const float EDGE_GRAB=6.0f; // px
+    // 가장자리 잡기 영역: 바깥 EDGE_GRAB, 안쪽은 min(EDGE_GRAB, 폭 25%) → 좁은 필터도 가운데는 이동
+    auto edge_hit=[&](float x0, float x1)->int{
+        float in=std::min(EDGE_GRAB,(x1-x0)*0.25f);
+        if(m.x>=x0-EDGE_GRAB && m.x<=x0+in) return -1;
+        if(m.x>=x1-in && m.x<=x1+EDGE_GRAB) return 1;
+        return 0;
+    };
 
     // ── Active resize drag ────────────────────────────────────────────────
     bool any_resize=false;
@@ -252,7 +259,7 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
             if(!channels[i].filter_active) continue;
             float x0=abs_to_x(std::min(channels[i].s,channels[i].e),gx,gw);
             float x1=abs_to_x(std::max(channels[i].s,channels[i].e),gx,gw);
-            if(fabsf(m.x-x0)<EDGE_GRAB||fabsf(m.x-x1)<EDGE_GRAB){
+            if(edge_hit(x0,x1)){
                 near_edge=true; break;
             }
         }
@@ -291,8 +298,7 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
                 if(!channels[i].filter_active) continue;
                 float x0=abs_to_x(std::min(channels[i].s,channels[i].e),gx,gw);
                 float x1=abs_to_x(std::max(channels[i].s,channels[i].e),gx,gw);
-                if(fabsf(m.x-x0)<EDGE_GRAB){ edge_ch=i; edge_side=-1; break; }
-                if(fabsf(m.x-x1)<EDGE_GRAB){ edge_ch=i; edge_side= 1; break; }
+                if(int sd=edge_hit(x0,x1)){ edge_ch=i; edge_side=sd; break; }
             }
         }
         if(edge_ch>=0){
