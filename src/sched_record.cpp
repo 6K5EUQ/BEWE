@@ -4,6 +4,7 @@
 #include "login.hpp"
 #include "kst_time.hpp"
 #include <sys/stat.h>
+#include <dirent.h>
 #include "sigmf.hpp"
 #include "sat_sched.hpp"
 #include "sat_trim.hpp"
@@ -277,6 +278,29 @@ void FFTViewer::sched_begin_rec(int idx){
                   slot, e.freq_mhz, e.duration_sec);
 }
 
+// 식별 실패 위성 녹음: recordings/failed_iq/ 로 옮기고, 거기서 FAILED_IQ_KEEP_DAYS 지난 파일은 지운다.
+// 미션 iq/ 밖에 두는 건 scan_orphans_enqueue 가 그 폴더의 항목을 전부 Central 로 올리기 때문.
+static constexpr int FAILED_IQ_KEEP_DAYS = 7;
+static std::string keep_failed_iq(const std::string& iq_path){
+    const std::string dir = BEWEPaths::recordings_dir() + "/failed_iq";
+    mkdir(dir.c_str(), 0755);
+    const std::string meta = SigMF::meta_path(iq_path);
+    auto base = [](const std::string& p){ size_t sl = p.rfind('/'); return sl == std::string::npos ? p : p.substr(sl + 1); };
+    rename(iq_path.c_str(), (dir + "/" + base(iq_path)).c_str());
+    rename(meta.c_str(), (dir + "/" + base(meta)).c_str());
+    const time_t cut = time(nullptr) - (time_t)FAILED_IQ_KEEP_DAYS * 86400;
+    if(DIR* d = opendir(dir.c_str())){
+        while(dirent* de = readdir(d)){
+            if(de->d_name[0] == '.') continue;
+            const std::string p = dir + "/" + de->d_name;
+            struct stat s;
+            if(stat(p.c_str(), &s) == 0 && S_ISREG(s.st_mode) && s.st_mtime < cut) remove(p.c_str());
+        }
+        closedir(d);
+    }
+    return dir;
+}
+
 void FFTViewer::sched_stop_entry(int idx){
     auto& e = sched_entries[idx];
     int slot = e.temp_ch_idx;
@@ -340,11 +364,11 @@ void FFTViewer::sched_stop_entry(int idx){
                     bewe_log_push(0, "[SCHED] Trimmed: occupied %.2f kHz (centre %+.2f kHz, %d s with signal) -> SR %u\n",
                                   tr.occ_bw_hz/1e3, tr.center_off_hz/1e3, tr.signal_rows, tr.sr_out);
                 else {
-                    // 위성으로 식별 안 된 녹음은 남기지 않는다 — 로컬 삭제, 미션 push·DB 업로드도 안 함.
-                    // 저고도·무신호 패스가 200 kHz 그대로 0.3~0.7 GB 씩 기지와 Central 에 쌓였다.
-                    remove(iq_path.c_str());
-                    remove(SigMF::meta_path(iq_path).c_str());
-                    bewe_log_push(0, "[SCHED] Not identified (%s) - recording deleted, not uploaded\n", tr.why.c_str());
+                    // 위성으로 식별 안 된 녹음은 기지의 failed/ 에 7일만 둔다 — 미션 push·DB 업로드는 안 함.
+                    // 저고도·무신호 패스가 200 kHz 그대로 0.3~0.7 GB 씩이라 Central 에는 올리지 않는다.
+                    const std::string kept = keep_failed_iq(iq_path);
+                    bewe_log_push(0, "[SCHED] Not identified (%s) - recording kept %d days in %s, not uploaded\n",
+                                  tr.why.c_str(), FAILED_IQ_KEEP_DAYS, kept.c_str());
                     return;
                 }
                 // 위성으로 식별된 녹음만 복조 → 대표 프레임 → 직전 프레임(전 기지)과 비교
