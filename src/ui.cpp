@@ -1534,6 +1534,45 @@ void FFTViewer::draw_spectrum_area(ImDrawList* dl, float full_x, float full_y, f
         dl->AddText(ImVec2(tx,ty+2),IM_COL32(0,255,0,255),info);
         if(!main_mouse_blocked()) handle_zoom_scroll(gx,gw,mm.x);
     }
+    // ── 선택 채널 SNR 최댓값: 채널 BW 안 전력 합 vs 채널 좌우 바깥 bin 하위 25% (실시간 행) ──
+    // 감쇠 없이 최댓값 유지. 채널·CF·SR·FFT·필터 경계가 바뀌면 리셋. 표시는 상단바 SQL 옆.
+    {
+        static thread_local int   snr_idx=-1, snr_ch=-1, snr_fft=0;
+        static thread_local uint64_t snr_cf=0; static thread_local float snr_sr=0, snr_s=0, snr_e=0;
+        const bool valid=(selected_ch>=0 && selected_ch<MAX_CHANNELS && channels[selected_ch].filter_active
+                          && total_ffts>0 && fft_size>0 && sr_mhz>0);
+        const float cs=valid?channels[selected_ch].s:0, ce=valid?channels[selected_ch].e:0;
+        if(!valid || selected_ch!=snr_ch || header.center_frequency!=snr_cf || sr_mhz!=snr_sr
+           || fft_size!=snr_fft || cs!=snr_s || ce!=snr_e){
+            sel_snr_ok=false; snr_idx=-1;
+            snr_ch=valid?selected_ch:-1; snr_cf=header.center_frequency; snr_sr=sr_mhz;
+            snr_fft=fft_size; snr_s=cs; snr_e=ce;
+        }
+        if(valid && sp_idx!=snr_idx){
+            snr_idx=sp_idx;
+            const float cf=(float)(header.center_frequency/1e6);
+            const int   hf=fft_size/2;
+            const float lo=std::min(cs,ce)-cf, hi=std::max(cs,ce)-cf;
+            const int k0=(int)std::ceil(lo/sr_mhz*fft_size), k1=(int)std::floor(hi/sr_mhz*fft_size);
+            const int nb=k1-k0+1, side=std::max(nb,8);
+            if(nb>=1 && k0>=-hf && k1<hf){
+                std::lock_guard<std::mutex> lk(data_mtx);
+                const float* rp=fft_data.data()+(sp_idx%MAX_FFTS_MEMORY)*fft_size;
+                auto bin=[&](int k){ return (k+fft_size)%fft_size; };
+                std::vector<float> nz;
+                for(int k=k0-side;k<k0;k++) if(k>=-hf) nz.push_back(rp[bin(k)]);
+                for(int k=k1+1;k<=k1+side;k++) if(k<hf) nz.push_back(rp[bin(k)]);
+                if(nz.size()>=4){
+                    std::nth_element(nz.begin(),nz.begin()+nz.size()/4,nz.end());
+                    double n=pow(10.0,nz[nz.size()/4]/10.0)*nb, s=0;
+                    for(int k=k0;k<=k1;k++) s+=pow(10.0,rp[bin(k)]/10.0);
+                    float db=(float)(10.0*log10(std::max(s/n-1.0,0.01)));
+                    if(!sel_snr_ok || db>sel_snr_db) sel_snr_db=db;
+                    sel_snr_ok=true;
+                }
+            }
+        }
+    }
     // 파워 축 드래그 (클릭 편집 제거됨; 드래그만 유지)
     // 드래그 방향: 위로 > 값 증가, 아래로 > 값 감소
     // 상반부 드래그 > max 조절, 하반부 > min 조절
@@ -4971,6 +5010,13 @@ void run_streaming_viewer(){
                 apply_thr(DB_MIN+((mx-sp.x)/SLIDER_W)*DB_RNG);
             }
             ImGui::SetCursorScreenPos(ImVec2(sp.x+SLIDER_W+6,ImGui::GetCursorScreenPos().y));
+            if(v.sel_snr_ok){
+                char sb[24]; snprintf(sb,sizeof(sb),"SNR %.1f dB",v.sel_snr_db);
+                ImVec2 ssz=ImGui::CalcTextSize(sb);
+                float sx=sp.x+SLIDER_W+12;
+                bdl->AddText(ImVec2(sx,sp.y+(SLIDER_H-ssz.y)/2),IM_COL32(0,255,0,255),sb);
+                ImGui::SetCursorScreenPos(ImVec2(sx+ssz.x+6,ImGui::GetCursorScreenPos().y));
+            }
         }
 
         // ── Center: mode / station label (LOCAL / HOST : name / JOIN : name) ──

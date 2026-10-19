@@ -162,6 +162,10 @@ public:
     uint64_t last_maxhold_cf = 0;
     int      last_maxhold_fft_size = 0;
 
+    // 선택 채널 SNR 최댓값 (스펙트럼에서 계산, 상단바 SQL 옆 표시). 채널·CF·SR·FFT·필터 경계 바뀌면 리셋
+    float sel_snr_db = 0.f;
+    bool  sel_snr_ok = false;
+
     // ── 노치필터 (파워스펙트럼 Ctrl+우클릭 드래그로 생성, 세션 한정) ───────
     // fft_data는 pristine 유지 - 렌더/워터폴 매핑 시점에만 영역을 주변 노이즈
     // 플로어(±32 bin 평균)로 치환하고 빨간색으로 표시
