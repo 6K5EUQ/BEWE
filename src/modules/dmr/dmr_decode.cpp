@@ -51,7 +51,7 @@ void worker(FFTViewer& v, int ch_idx){
     // 신원은 같은 슬롯의 Voice LC Header(또는 늦은 진입이면 Term LC)에서만 가져온다.
     struct Call {
         FILE*     fp=nullptr; uint64_t rec_id=0, frames=0;
-        int       q_frames=0; double q_err=0, q_sig=0;
+        int       q_frames=0; double q_err=0, q_sig=0, q_snr=0;
         DmrRecord ctx{}; bool ctx_ok=false; int64_t ctx_ms=0;   // 이 슬롯 통화 신원 (헤더 수신 시각)
         int64_t   last_ms=0;                                    // 마지막 음성 프레임
         int64_t   term_ms=0;                                    // 마지막 Term LC 로 닫은 시각
@@ -102,10 +102,11 @@ void worker(FFTViewer& v, int ch_idx){
             s.ch=ch_idx; s.is_voice=true; s.rec_id=c.rec_id; s.data_type=-1; s.csbko=-1; s.crc_ok=false;
             s.slot=sl+1;                                          // 음성 프레임의 슬롯 (CACH)
             s.vframes=c.q_frames; s.ambe_err=(float)(c.q_err/c.q_frames); s.sig_db=(float)(c.q_sig/c.q_frames);
+            s.snr_db=(float)(c.q_snr/c.q_frames);
             host_emit(v, s);
         }
         c.ctx_ok=false; c.ctx=DmrRecord{}; c.meta_enc=false;     // 다음 통화에 묵은 신원을 물리지 않는다
-        c.q_frames=0; c.q_err=c.q_sig=0; c.frames=0; c.rec_id=0;
+        c.q_frames=0; c.q_err=c.q_sig=c.q_snr=0; c.frames=0; c.rec_id=0;
     };
     auto rec_open = [&](Call& c, int sl, int64_t t){
         rec_close(c, sl);
@@ -165,7 +166,8 @@ void worker(FFTViewer& v, int ch_idx){
         c.last_ms = t;
         bool play = !(act_slot>=0 && act_slot!=sl && t - cs[act_slot].last_ms <= CALL_GAP_MS);
         if(play) act_slot = sl;
-        c.q_frames++; c.q_err += r.errs2; c.q_sig += ch.sq_sig.load(std::memory_order_relaxed);
+        c.q_frames++; c.q_err += r.errs2;
+        { float sg=ch.sq_sig.load(std::memory_order_relaxed); c.q_sig += sg; c.q_snr += sg - ch.sq_nf.load(std::memory_order_relaxed); }
         bool muted = r.enc==1 || (r.enc<0 && c.meta_enc);             // 헤더 못 본 통화(늦은 진입)는 메타 판정
         if(muted) return;                                             // 암호화 → 무음
         float e2 = 0.f;

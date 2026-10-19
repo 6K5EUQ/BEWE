@@ -95,6 +95,7 @@ struct Sess {
     int      vf=0;                                   // 통화 요약의 AMBE 프레임 수 (x20ms = 실제 통화 길이)
     int      fid=-1, svc=-1, alg=-1, key=-1, dpf=-1, sap=-1, blocks=-1;
     float    q=-1.f;                                 // 통화 요약: AMBE 프레임당 오류
+    float    snr=-999.f;                             // 통화 요약: 평균 SNR (dB)
     char     station[24]={}; char disp[16]={}; int ch=0;
     bool emg() const { return svc>=0 && (svc&0x80); }
     bool data() const { return dtype==6; }
@@ -222,7 +223,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                 strncpy(S.station, m.station_id, sizeof(S.station)-1);
                 strncpy(S.disp, m.station, sizeof(S.disp)-1);
                 S.rec_id=m.rec_id; S.vf=m.vframes;
-                S.q=m.ambe_err; S.ended=true; S.enc=m.enc;
+                S.q=m.ambe_err; S.snr=m.snr_db; S.ended=true; S.enc=m.enc;
                 sess_from(S, m);
                 ridx[m.rec_id]=(int)sv.size(); sv.push_back(S);
             }
@@ -382,10 +383,11 @@ void draw_content(FFTViewer& v, bool just_opened){
             rvis.push_back(i);
         }
     }
-    if(ImGui::BeginTable("##dmr_sess", 6, tf, ImVec2(rightw, upper_h))){
+    if(ImGui::BeginTable("##dmr_sess", 7, tf, ImVec2(rightw, upper_h))){
         ImGui::TableSetupScrollFreeze(0,1);
         ImGui::TableSetupColumn("Time",  ImGuiTableColumnFlags_WidthFixed, 66);
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 74);   // 품질 점 + 기지
+        ImGui::TableSetupColumn("SNR",   ImGuiTableColumnFlags_WidthFixed, 56);
         ImGui::TableSetupColumn("Src",   ImGuiTableColumnFlags_WidthFixed, 86);
         ImGui::TableSetupColumn("Freq",  ImGuiTableColumnFlags_WidthFixed, 74);
         ImGui::TableSetupColumn("Dur",   ImGuiTableColumnFlags_WidthStretch);
@@ -422,17 +424,20 @@ void draw_content(FFTViewer& v, bool just_opened){
             if(S.disp[0]){ ImVec2 p=ImGui::GetCursorScreenPos();
                 ImGui::SetCursorScreenPos(ImVec2(p.x+14,p.y)); ImGui::TextColored(C_DIM,"%s",S.disp); }
             ImGui::PopID();
-            // col2: 화자
+            // col2: 통화 평균 SNR
             ImGui::TableSetColumnIndex(2);
+            { char sb[16]; if(S.snr>-900.f){ snprintf(sb,sizeof(sb),"%.0f dB",S.snr); modview::cell(sb, C_TEXT); } else modview::cell("-", C_FAINT); }
+            // col3: 화자
+            ImGui::TableSetColumnIndex(3);
             { ImVec2 p=ImGui::GetCursorScreenPos(); ImVec4 c=src_col(S.src);
               char sb[16]; snprintf(sb,sizeof(sb),"%u",S.src);
               float ox=std::max(0.f,(ImGui::GetContentRegionAvail().x-(14.f+ImGui::CalcTextSize(sb).x))*0.5f);
               dl->AddRectFilled(ImVec2(p.x+ox,p.y+3), ImVec2(p.x+ox+9,p.y+12), ImGui::GetColorU32(c), 2.f);
               ImGui::SetCursorScreenPos(ImVec2(p.x+ox+14,p.y)); ImGui::TextColored(c,"%s",sb); }
-            ImGui::TableSetColumnIndex(3);
+            ImGui::TableSetColumnIndex(4);
             { char fb[16]; if(S.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",S.freq); else snprintf(fb,sizeof(fb),"-"); modview::cell(fb, S.freq>0.f?C_TEXT:C_FAINT); }
             // col3: 길이 막대 (재생 중이면 진행 막대, 음성 아니면 종류)
-            ImGui::TableSetColumnIndex(4);
+            ImGui::TableSetColumnIndex(5);
             { ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x-70; if(w<20) w=20;
               bool lv=is_live(S); int64_t du = lv ? now-S.up : S.down-S.up;
               ImVec4 c=src_col(S.src);
@@ -468,7 +473,7 @@ void draw_content(FFTViewer& v, bool just_opened){
                   char ty[32]; DmrRecord t{}; t.flco=S.flco; t.csbko=S.csbko; t.data_type=S.dtype; t.sap=S.sap; t.dpf=S.dpf;
                   type_str(t,ty,sizeof(ty)); ImGui::TextColored(C_FAINT,"%s",ty);
               } }
-            ImGui::TableSetColumnIndex(5);
+            ImGui::TableSetColumnIndex(6);
             if(S.emg())  badge("EMG",C_EMG);
             if(S.enc)    badge("ENC",C_ENC);
             if(S.data()) badge("DATA",C_DATA);

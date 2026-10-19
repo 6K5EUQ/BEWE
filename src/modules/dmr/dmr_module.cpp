@@ -142,6 +142,7 @@ void store_append(const DmrRecord& m){
     if(m.blocks>=0) fprintf(f,",\"bf\":%d",m.blocks);
     if(m.has_raw){  fprintf(f,",\"raw\":\""); for(int i=0;i<10;i++) fprintf(f,"%02X",m.raw[i]); fprintf(f,"\""); }
     if(m.vframes>0) fprintf(f,",\"vf\":%d,\"q\":%.2f,\"sig\":%.1f",m.vframes,m.ambe_err,m.sig_db);
+    if(m.vframes>0 && m.snr_db>-900.f) fprintf(f,",\"snr\":%.1f",m.snr_db);
     fprintf(f,"}\n");
     fflush(f);
 }
@@ -191,6 +192,7 @@ void store_parse_jsonl(const char* data, size_t n, std::vector<DmrRecord>& out){
         if(jget_ll(l,"\"vf\":",t))  m.vframes=(int)t;
         { const char* p=strstr(l,"\"q\":");   if(p) m.ambe_err=(float)atof(p+4); }
         { const char* p=strstr(l,"\"sig\":"); if(p) m.sig_db=(float)atof(p+6); }
+        { const char* p=strstr(l,"\"snr\":"); if(p) m.snr_db=(float)atof(p+6); }
         out.push_back(m);
     }
 }
@@ -220,7 +222,7 @@ void host_emit(FFTViewer& v, DmrRecord m){
         lk.key=key; lk.t=m.t_ms;
     }
     store_append(m);
-    DmrWireMsg2 w; dmr_msg_to_wire(m, w);
+    DmrWireMsg3 w; dmr_msg_to_wire(m, w);
     bewe_mod_emit(v, "dmr", &w, sizeof(w));
 }
 

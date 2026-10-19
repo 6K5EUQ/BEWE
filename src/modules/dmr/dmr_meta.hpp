@@ -32,6 +32,7 @@ struct DmrRecord {
     int      vframes = 0;       // 통화 종료 요약: 음성 프레임 수 (>0 = 요약 레코드)
     float    ambe_err = -1.f;   // 통화 종료 요약: AMBE 프레임당 평균 오류수
     float    sig_db = -999.f;   // 통화 종료 요약: 채널 신호 평균 (dBFS)
+    float    snr_db = -999.f;   // 통화 종료 요약: 채널 대역 내 SNR 평균 (dB, sq_sig - sq_nf)
     char     station[16] = {};  // 복조 기지 표시명 (DGS-2 / LOCAL)
     char     station_id[24] = {};  // 복조 기지 full id (WAV 페치 라우팅용; JOIN 전용, wire 무)
 };
@@ -50,9 +51,14 @@ struct __attribute__((packed)) DmrWireExt {
     int32_t vframes; float ambe_err, sig_db;
 };
 struct __attribute__((packed)) DmrWireMsg2 { DmrWireMsg b; DmrWireExt x; };
+// 확장부 2: DmrWireMsg2 뒤. 구 JOIN 은 Msg2 까지만 읽고, 구 HOST 레코드는 snr 기본값.
+struct __attribute__((packed)) DmrWireExt2 { float snr_db; };
+struct __attribute__((packed)) DmrWireMsg3 { DmrWireMsg2 a; DmrWireExt2 y; };
 
-inline void dmr_msg_to_wire(const DmrRecord& m, DmrWireMsg2& w2){
-    memset(&w2,0,sizeof(w2));
+inline void dmr_msg_to_wire(const DmrRecord& m, DmrWireMsg3& w3){
+    memset(&w3,0,sizeof(w3));
+    DmrWireMsg2& w2=w3.a;
+    w3.y.snr_db=m.snr_db;
     DmrWireMsg& w=w2.b;
     w.t_ms=m.t_ms; w.freq=m.freq; w.ch=m.ch;
     w.crc_ok=m.crc_ok?1:0; w.slot=(int8_t)m.slot; w.color_code=(int8_t)m.color_code;
@@ -80,6 +86,8 @@ inline void dmr_wire_to_msg(const uint8_t* d, size_t n, DmrRecord& m){
     m.dpf=x.dpf; m.sap=x.sap; m.blocks=x.blocks;
     m.has_raw=x.has_raw!=0; memcpy(m.raw,x.raw,sizeof(m.raw));
     m.vframes=x.vframes; m.ambe_err=x.ambe_err; m.sig_db=x.sig_db;
+    if(n < sizeof(DmrWireMsg3)) return;
+    m.snr_db=reinterpret_cast<const DmrWireMsg3*>(d)->y.snr_db;
 }
 
 // ── DataType (Slot Type 4비트, ETSI 9.3.6) ──────────────────────────────────
