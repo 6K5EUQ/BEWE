@@ -224,7 +224,7 @@ void tick(FFTViewer& v){
     bool changed = false;
     {
         // 치우기: 규칙이 사라졌거나 규칙과 값이 달라진 대기 엔트리(다시 채운다) +
-        // 끝난 지 1시간 넘은 위성 엔트리.
+        // 끝난 지 1시간 넘은 엔트리 (위성·일반).
         // 활성 엔트리 인덱스가 밀리지 않게 새로 짠다 (Central 복원 경로와 같은 방식).
         std::lock_guard<std::mutex> lk(v.sched_mtx);
         std::vector<FFTViewer::SchedEntry> keep;
@@ -232,6 +232,10 @@ void tick(FFTViewer& v){
         for(int i = 0; i < (int)v.sched_entries.size(); i++){
             const auto& e = v.sched_entries[i];
             if(i == v.sched_active_idx){ new_active = (int)keep.size(); keep.push_back(e); continue; }
+            // 끝난 항목(위성·일반 모두)은 1시간 뒤 목록에서 뺀다 — 32칸 상한을 DONE 이 막지 않게. 녹음 파일은 그대로.
+            bool ended = (e.status == FFTViewer::SchedEntry::DONE || e.status == FFTViewer::SchedEntry::FAILED)
+                       && e.start_time + (time_t)e.duration_sec < now - 3600;
+            if(ended){ changed = true; continue; }
             if(strncmp(e.target, "SAT ", 4) == 0){
                 int n = atoi(e.target + 4);
                 bool has_rule = std::any_of(rs.begin(), rs.end(), [&](const Rule& r){
@@ -239,9 +243,7 @@ void tick(FFTViewer& v){
                         && fabsf(e.freq_mhz - (float)(r.cf_hz/1e6)) < 1e-4f
                         && fabsf(e.bw_khz - r.cap_hz/1000.0f) < 0.01f;
                 });
-                bool ended = (e.status == FFTViewer::SchedEntry::DONE || e.status == FFTViewer::SchedEntry::FAILED)
-                           && e.start_time + (time_t)e.duration_sec < now - 3600;
-                if((!has_rule && e.status == FFTViewer::SchedEntry::WAITING) || ended){ changed = true; continue; }
+                if(!has_rule && e.status == FFTViewer::SchedEntry::WAITING){ changed = true; continue; }
             }
             keep.push_back(e);
         }
