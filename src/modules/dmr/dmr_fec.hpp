@@ -59,6 +59,31 @@ inline bool hamming_decode(uint8_t* cw, void(*par)(const uint8_t*,uint8_t*)){
 inline bool h13_9_decode (uint8_t* cw){ return hamming_decode<9,4>(cw,h13_9_par); }
 inline bool h15_11_decode(uint8_t* cw){ return hamming_decode<11,4>(cw,h15_11_par); }
 
+// Hamming(16,11,4): 11 data + 5 parity (Embedded LC 행). 앞 4개는 (15,11) 과 같고 전체 패리티 1개 추가.
+inline void h16_11_par(const uint8_t* d, uint8_t* p){
+    h15_11_par(d,p);
+    p[4]=d[0]^d[2]^d[5]^d[6]^d[8]^d[9]^d[10];
+}
+inline bool h16_11_decode(uint8_t* cw){ return hamming_decode<11,5>(cw,h16_11_par); }
+
+// ════════════════════════ Embedded LC (BPTC 128,77) ═════════════════════════
+// 음성 슈퍼프레임 B–E 의 EMB 사이 32비트 조각 4개(전송순) = 128비트.
+// 열 방향 전송 → 8행×16열 행렬. 행0..6 Hamming(16,11), 행7 = 열 패리티.
+// 정보 72비트(LC 9바이트) + 5비트 체크섬(9바이트 합 mod 31). 성공 시 lc[9] 채우고 true.
+inline bool embedded_lc_decode(const uint8_t raw[128], uint8_t lc[9]){
+    uint8_t M[8][16];
+    for(int a=0;a<128;a++) M[a%8][a/8]=raw[a]&1;
+    for(int r=0;r<7;r++) if(!h16_11_decode(M[r])) return false;
+    for(int c=0;c<16;c++){ int x=0; for(int r=0;r<8;r++) x^=M[r][c]; if(x) return false; }
+    uint8_t b[72]; int o=0;
+    for(int c=0;c<11;c++) b[o++]=M[0][c];
+    for(int c=0;c<11;c++) b[o++]=M[1][c];
+    for(int r=2;r<7;r++) for(int c=0;c<10;c++) b[o++]=M[r][c];
+    int crc=(M[2][10]<<4)|(M[3][10]<<3)|(M[4][10]<<2)|(M[5][10]<<1)|M[6][10];
+    int sum=0; for(int i=0;i<9;i++){ lc[i]=(uint8_t)bits_to_uint(b+8*i,8); sum+=lc[i]; }
+    return sum%31==crc;
+}
+
 // ════════════════════════ CRC / Checksum ════════════════════════════════════
 // CRC-16/CCITT (poly 0x1021, init 0, non-reflected) + 타입 마스크 XOR. CSBK/Data hdr.
 inline uint16_t crc16_ccitt(const uint8_t* bits, int nbits){

@@ -6,6 +6,7 @@
 #include "dmr_module.hpp"
 #include "dmr_decode.hpp"
 #include "dmr_voice.hpp"
+#include "dmr_ddc.hpp"
 #include "bewe_paths.hpp"
 #include <cmath>
 #include <algorithm>
@@ -29,17 +30,12 @@ void worker(FFTViewer& v, int ch_idx){
     float off_hz = (((ch.s+ch.e)/2.0f) - (float)(init_cf/1e6f)) * 1e6f;
     float bw_hz  = fabsf(ch.e-ch.s) * 1e6f;
 
-    // ── DDC: ~48 kHz 정수배 데시메이트 (4800 sym/s → ~10 sps) ──
-    uint32_t decim  = std::max(1u, (uint32_t)llround((double)msr / 48000.0));
-    uint32_t out_sr = msr / decim;
-
+    // ── DDC: 2단 선형위상 FIR 로 ~48 kHz 정수배 데시메이트 (4800 sym/s → ~10 sps) ──
     Oscillator osc; osc.set_freq((double)off_hz, (double)msr);
     uint64_t prev_cf = init_cf;
-    IIR1 lpi[4], lpq[4];
-    { float cut = std::min(bw_hz*0.5f, out_sr*0.45f);
-      float cn = cut/(float)msr; if(cn>0.45f)cn=0.45f; if(cn<0.005f)cn=0.005f;
-      for(int k=0;k<4;k++){ lpi[k].set(cn); lpq[k].set(cn); } }
-    double dec_i=0, dec_q=0; uint32_t dec_cnt=0;
+    dmr::ChanDDC ddc;
+    uint32_t out_sr = ddc.configure(msr, bw_hz);
+    uint32_t decim  = msr / out_sr;
 
     // FM 판별기 상태 + DMR RRC(β=0.7) 정합필터 (dsd-fme dmrcoeffs, 61탭, ~10 sps=48kHz).
     // boxcar 대비 ISI 대폭↓ → AMBE FEC 오류율 급감(하니스 A/B: high-err 26%→~18%).
@@ -61,6 +57,7 @@ void worker(FFTViewer& v, int ch_idx){
         int64_t   term_ms=0;                                    // 마지막 Term LC 로 닫은 시각
         bool      meta_enc=false;                               // 메타 디코더 암호 판정 (헤더 못 본 늦은 진입용)
         float     agc_env=0.f; bool agc_first=true;          // 통화 첫 프레임 크기에서 출발 (0 에서 시작하면 첫 프레임 이득이 x30 으로 튄다)
+        std::string fn; bool fn_anon=false;                     // 녹음 경로, 신원 없이(0_0) 열렸는지 → 닫을 때 신원 붙여 개명
     };
     Call cs[2];
     uint64_t last_rec_id=0;
@@ -92,7 +89,14 @@ void worker(FFTViewer& v, int ch_idx){
     DmrRecord orphan{}; int64_t orphan_ms=0;   // 슬롯 판정 실패 헤더 — 다음에 열리는 통화가 신원 없으면 물려받음
     auto rec_close = [&](Call& c, int sl){
         if(!c.rec_id && !c.fp) return;
-        if(c.fp){ fseek(c.fp,0,SEEK_SET); ch.audio_rec_write_wav_hdr(c.fp,8000,c.frames); fclose(c.fp); c.fp=nullptr; }
+        if(c.fp){ fseek(c.fp,0,SEEK_SET); ch.audio_rec_write_wav_hdr(c.fp,8000,c.frames); fclose(c.fp); c.fp=nullptr;
+            if(c.fn_anon && c.ctx_ok && c.ctx.src_id){              // 통화 중 Embedded LC 로 신원을 얻었으면 파일명에 반영
+                std::string nf = c.fn.substr(0, c.fn.rfind('/')+1);
+                char tail[96]; snprintf(tail,sizeof(tail),"dmr_%llu_%u_%u_%d.wav",
+                    (unsigned long long)c.rec_id, c.ctx.src_id, c.ctx.dst_id, sl+1);
+                rename(c.fn.c_str(), (nf+tail).c_str());
+            }
+            c.fn.clear(); c.fn_anon=false; }
         if(c.rec_id && c.q_frames>0){
             DmrRecord s{}; if(c.ctx_ok) s=c.ctx;
             s.ch=ch_idx; s.is_voice=true; s.rec_id=c.rec_id; s.data_type=-1; s.csbko=-1; s.crc_ok=false;
@@ -112,6 +116,7 @@ void worker(FFTViewer& v, int ch_idx){
         char fn[192]; snprintf(fn,sizeof(fn),"%s/dmr_%llu_%u_%u_%d.wav", dir.c_str(),
             (unsigned long long)c.rec_id, c.ctx_ok?c.ctx.src_id:0u, c.ctx_ok?c.ctx.dst_id:0u, sl+1);
         c.fp=fopen(fn,"wb"); c.frames=0;
+        c.fn=fn; c.fn_anon=!(c.ctx_ok && c.ctx.src_id);
         if(c.fp) ch.audio_rec_write_wav_hdr(c.fp,8000,0);       // 자리표시 헤더
         c.agc_env=0.f; c.agc_first=true;
     };
@@ -181,10 +186,29 @@ void worker(FFTViewer& v, int ch_idx){
             a_prev = s;
         }
     };
+    // Embedded LC: 헤더를 못 본 통화(늦은 진입·헤더 손실)도 음성 B–E 에 실린 LC 로 신원을 얻는다.
+    // 헤더 신원이 이미 있으면 그대로 둔다 (헤더가 정본, Embedded LC 는 같은 값을 반복할 뿐).
+    vdec.on_elc = [&](int sl, const uint8_t* lc){
+        int flco = lc[0] & 0x3F;
+        if(flco!=0x00 && flco!=0x03) return;
+        Call& c = cs[sl & 1];
+        if(!c.rec_id) return;
+        bool enc = (lc[2] & 0x40) != 0;
+        c.meta_enc = c.meta_enc || enc;
+        if(c.ctx_ok) return;
+        DmrRecord m{};
+        m.ch=ch_idx; m.slot=(sl&1)+1; m.is_voice=true; m.data_type=-1; m.csbko=-1;
+        m.flco=flco; m.call_type=dmr_flco_calltype(flco);
+        m.fid=lc[1]; m.svc=lc[2]; m.enc=enc;
+        m.dst_id=((uint32_t)lc[3]<<16)|((uint32_t)lc[4]<<8)|lc[5];
+        m.src_id=((uint32_t)lc[6]<<16)|((uint32_t)lc[7]<<8)|lc[8];
+        c.ctx=m; c.ctx_ok=true; c.ctx_ms=now_ms();
+    };
     ch.ext_audio.store(true, std::memory_order_relaxed);   // DMR 이 채널 오디오 소유
 
-    bewe_log_push(0,"DMR[%d] start: %.4f MHz  BW=%.1f kHz  decim=%u out=%u Hz (%.2f sps)\n",
-        ch_idx,(ch.s+ch.e)/2.0f, bw_hz/1000.f, decim, out_sr, (double)out_sr/4800.0);
+    bewe_log_push(0,"DMR[%d] start: %.4f MHz  BW=%.1f kHz  decim=%u(%dx%d) taps=%d+%d out=%u Hz (%.2f sps)\n",
+        ch_idx,(ch.s+ch.e)/2.0f, bw_hz/1000.f, decim, ddc.d1(), ddc.d2(), ddc.taps1(), ddc.taps2(),
+        out_sr, (double)out_sr/4800.0);
 
     const size_t MAX_LAG = ring_max_lag(msr, v.hw.burst_samples);
     // 앞 잘림 방지: 게이트가 닫힌 동안에도 IQ 를 이만큼 남겨 두었다가 열리면 그 앞부분부터 복조한다 (게이트·동기 지연 흡수).
@@ -203,8 +227,7 @@ void worker(FFTViewer& v, int ch_idx){
 
     // 프런트엔드(혼합/IIR/decimator/RRC) 상태 clear — idle→active, MAX_LAG 점프에서 공용.
     auto reset_frontend=[&](){
-        for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
-        dec_i=dec_q=0; dec_cnt=0; prev_i=prev_q=0;
+        ddc.reset(); prev_i=prev_q=0;
         std::fill(rhist,rhist+61,0.f); rpos=0;
     };
 
@@ -280,12 +303,8 @@ void worker(FFTViewer& v, int ch_idx){
             size_t pos=(rp+s)&IQ_RING_MASK;
             float si=v.ring[pos*2]*inv_scale, sq=v.ring[pos*2+1]*inv_scale;
             float mi,mq; osc.mix(si,sq,mi,mq);
-            mi=lpi[0].p(mi); mi=lpi[1].p(mi); mi=lpi[2].p(mi); mi=lpi[3].p(mi);
-            mq=lpq[0].p(mq); mq=lpq[1].p(mq); mq=lpq[2].p(mq); mq=lpq[3].p(mq);
-            dec_i+=mi; dec_q+=mq;
-            if(++dec_cnt < decim) continue;
-            float oi=(float)(dec_i/dec_cnt), oq=(float)(dec_q/dec_cnt);
-            dec_i=dec_q=0; dec_cnt=0;
+            float oi,oq;
+            if(!ddc.push(mi,mq,oi,oq)) continue;
 
             // FM 판별 (순시주파수) → 음성: DmrVoice(자체 정합필터) / 메타: RRC 정합필터(β=0.7, 61탭 FIR) → 디코더
             float dft = atan2f(oq*prev_i - oi*prev_q, oi*prev_i + oq*prev_q + 1e-20f);

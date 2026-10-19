@@ -35,6 +35,8 @@ public:
         char    ambe_d[49];
     };
     std::function<void(const Frame&)> on_frame;
+    // Embedded LC (음성 B–E 조각 4개) 복원 성공 시: 슬롯 0/1, LC 9바이트 (FLCO·FID·SVC·DST·SRC)
+    std::function<void(int, const uint8_t*)> on_elc;
 
     // 튜닝 파라미터 (하니스 비교용으로 노출)
     float thr_acq  = 0.85f;   // 포착: 정규화 상관 하한
@@ -78,6 +80,7 @@ public:
         vc_[0]=vc_[1]=-1; miss_sf_[0]=miss_sf_[1]=0;
         nsync_=0; pend_.clear();
         enc_[0]=enc_[1]=-1; pi_[0]=pi_[1]=false;
+        elc_mask_[0]=elc_mask_[1]=0;
         for(int s=0;s<2;s++) mbe_initMbeParms(&mp_[s][0], &mp_[s][1], &mp_[s][2]);
     }
 
@@ -362,7 +365,24 @@ private:
         return best;
     }
 
+    // ── Embedded LC: 음성 B..E 버스트 가운데(심볼 70..85, EMB 사이) 32비트씩 모아 B 부터 E 까지 4조각 ──
+    uint8_t elc_[2][128];
+    int     elc_mask_[2]={0,0};
+    void embedded(int slot, int vc, const float z[144]){
+        if(vc<1 || vc>4) return;
+        if(vc==1) elc_mask_[slot]=0;
+        uint8_t* f = elc_[slot] + 32*(vc-1);
+        for(int k=0;k<16;k++){ int d=slice(z[70+k],1.f,0.f); f[2*k]=(d>>1)&1; f[2*k+1]=d&1; }
+        elc_mask_[slot] |= 1<<(vc-1);
+        if(vc==4 && elc_mask_[slot]==0xF){
+            uint8_t lc[9];
+            if(embedded_lc_decode(elc_[slot], lc) && on_elc) on_elc(slot, lc);
+            elc_mask_[slot]=0;
+        }
+    }
+
     void voice_burst(int slot, int vc, int64_t pos, const float z[144]){
+        embedded(slot, vc, z);
         Frame o[3]; int er[3], er2[3], sum=0;
         for(int i=0;i<3;i++){
             // 프레임 i 의 36 심볼 위치
