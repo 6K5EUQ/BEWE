@@ -283,7 +283,7 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
 
     // ── Single click: resize edge or move ────────────────────────────────
     if(in_graph&&ImGui::IsMouseClicked(ImGuiMouseButton_Left)){
-        // Ctrl+click: skip edge grab — 협대역 필터에서 이동만 잡히도록 강제
+        // Ctrl+click: 선택만 — 가장자리 잡기·이동 드래그 모두 안 함
         bool ctrl_held = ImGui::GetIO().KeyCtrl;
         int edge_ch=-1; int edge_side=0;
         if(!ctrl_held){
@@ -314,7 +314,9 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
                 }
             }
             if(selected_ch>=0) channels[selected_ch].selected=false;
-            if(ci>=0){
+            if(ci>=0 && ctrl_held){
+                selected_ch=ci; channels[ci].selected=true;
+            } else if(ci>=0){
                 selected_ch=ci; channels[ci].selected=true;
                 channels[ci].move_drag=true;
                 channels[ci].move_anchor=x_to_abs(m.x,gx,gw);
