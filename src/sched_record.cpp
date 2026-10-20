@@ -12,6 +12,7 @@
 #include "sat_demod.hpp"
 #include "sat_tle.hpp"
 #include "mission_push.hpp"
+#include <algorithm>
 #include <ctime>
 #include <chrono>
 #include <thread>
@@ -401,11 +402,19 @@ void FFTViewer::sched_stop_entry(int idx){
                         char note[256];
                         int nl = snprintf(note, sizeof note, "FSK %.2f bd, %d s frames x %zu bits, %.0f%% stable",
                                           fr.rate_bd, fr.n_frames, fr.bits.size(), 100*fr.stable_frac());
+                        // 잡음을 위성으로 잘못 자른 녹음은 안정 비트가 거의 없다 (10/19 21:07 DGS-2: 4723 bd, 1%,
+                        // 실제 패스는 약해도 55~62%). 그런 프레임은 다음 패스의 비교 기준으로 남기지 않는다.
+                        const bool steady = fr.stable_frac() >= 0.3;
                         if(SatDemod::load(latest, prev, &prev_hdr)){
                             SatDemod::Compare cmp = SatDemod::compare(fr, prev);
-                            snprintf(note + nl, sizeof note - nl, "; vs previous [%s]: %.1f%% match (%d/%d bits differ, shift %d%s)",
-                                     prev_hdr.c_str(), 100*cmp.agree, cmp.n_diff, cmp.n_conf, cmp.shift,
-                                     cmp.polarity < 0 ? ", inverted" : "");
+                            if(cmp.n_conf == 0)   // 비교할 비트가 없으면 0.0% 로 찍지 않는다
+                                nl += snprintf(note + nl, sizeof note - nl, "; vs previous [%s]: no common bits", prev_hdr.c_str());
+                            else
+                                nl += snprintf(note + nl, sizeof note - nl, "; vs previous [%s]: %.1f%% match (%d/%d bits differ, shift %d%s)",
+                                               prev_hdr.c_str(), 100*cmp.agree, cmp.n_diff, cmp.n_conf, cmp.shift,
+                                               cmp.polarity < 0 ? ", inverted" : "");
+                            nl = std::min(nl, (int)sizeof note - 1);
+                            if(!steady) snprintf(note + nl, sizeof note - nl, "; unsteady, not kept");
                         } else {
                             snprintf(note + nl, sizeof note - nl, "; no previous frame");
                         }
@@ -417,11 +426,13 @@ void FFTViewer::sched_stop_entry(int idx){
                         int hl = snprintf(hdr, sizeof hdr, "%s ", trim_station.c_str());
                         strftime(hdr + hl, sizeof hdr - hl, "%m-%d %H:%M KST", &k);
                         mkdir(SatDemod::frame_dir().c_str(), 0755);
-                        SatDemod::save(latest, fr, hdr);
-                        char hist[64]; strftime(hist, sizeof hist, "%Y%m%d_%H%M%S", &k);
-                        SatDemod::save(SatDemod::frame_dir() + "/SATFRAME_" + std::to_string(trim_norad) + "_" +
-                                       trim_station + "_" + hist + ".hist", fr, hdr);
-                        frame_upload = latest;
+                        if(steady){
+                            SatDemod::save(latest, fr, hdr);
+                            char hist[64]; strftime(hist, sizeof hist, "%Y%m%d_%H%M%S", &k);
+                            SatDemod::save(SatDemod::frame_dir() + "/SATFRAME_" + std::to_string(trim_norad) + "_" +
+                                           trim_station + "_" + hist + ".hist", fr, hdr);
+                            frame_upload = latest;
+                        }
                     }
                 }
                 MissionPush::enqueue(iq_path, MFS_IQ);
