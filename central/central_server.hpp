@@ -426,6 +426,17 @@ private:
                                  const uint8_t* bewe_pkt, size_t bewe_len);
     // sub_mod == nullptr → 전 JOIN, != nullptr → 그 모듈 구독자만
     void broadcast_module_pkt_all(const uint8_t* bewe_pkt, size_t bewe_len, const char* sub_mod);
+    // 기지 간 중복 판정 (BEWE_MK_DDATA): hold_ms 보류 → 같은 건끼리 score 비교 → 승자만 저장·팬아웃,
+    // 진 기지엔 BEWE_MK_DROP. payload 는 모듈 소유라 열어보지 않는다.
+    struct DedupEnt  { std::string mod, station; MpDData h; std::vector<uint8_t> body;   // body = MpData+payload
+                       std::chrono::steady_clock::time_point due; };
+    struct DedupDone { std::string mod, station; MpDData h; std::chrono::steady_clock::time_point until; };
+    std::mutex             dedup_mtx_;
+    std::vector<DedupEnt>  dedup_pend_;
+    std::deque<DedupDone>  dedup_done_;   // 판정 끝난 승자 (늦게 온 같은 건 판정용, 30초)
+    void dedup_in(const char* mod, const uint8_t* d, uint32_t n);
+    void dedup_flush();
+    void dedup_send_drop(const std::string& station, const char* mod, uint64_t ref);
 
     // DB 파일 목록 스캔 → 모든 JOIN + HOST에 브로드캐스트
     // only != nullptr 이면 그 JOIN 에만 전송 (신규 auth/재요청 — 나머지는 이미 보유)

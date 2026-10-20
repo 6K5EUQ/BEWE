@@ -700,6 +700,19 @@ void bewe_mod_emit(FFTViewer& v, const char* id, const void* payload, size_t n){
     // 로컬 뷰 (HOST GUI / LOCAL): 자기 데이터는 즉시 표시
     if(m->on_data) m->on_data(v, g_my_station, (const uint8_t*)payload, n);
 }
+void bewe_mod_emit_dedup(FFTViewer& v, const char* id, const void* payload, size_t n, const BeweDedup& dd){
+    const BeweModule* m = find_mod(id);
+    if(!m) return;
+    std::vector<uint8_t> body(sizeof(MpDData) + n);
+    auto* d = reinterpret_cast<MpDData*>(body.data());
+    memset(d, 0, sizeof(MpDData));
+    strncpy(d->station, g_my_station, sizeof(d->station)-1);
+    d->key=dd.key; d->tol_hz=dd.tol_hz; d->win_ms=dd.win_ms; d->hold_ms=dd.hold_ms;
+    d->f_hz=dd.f_hz; d->t_ms=dd.t_ms; d->score=dd.score; d->ref=dd.ref;
+    memcpy(body.data()+sizeof(MpDData), payload, n);
+    bcast(id, BEWE_MK_DDATA, body.data(), body.size());
+    if(m->on_data) m->on_data(v, g_my_station, (const uint8_t*)payload, n);
+}
 
 // ── JOIN/뷰어 framework ─────────────────────────────────────────────────────
 bool bewe_mod_recv(const char* id){
@@ -1011,6 +1024,11 @@ void bewe_mod_route(FFTViewer& v, bool host_side, const uint8_t* payload, size_t
             if(m->on_rec_req) m->on_rec_req(v, r->ch, r->rec_id);
         } else if(h->kind == BEWE_MK_ARCH_ACK && n >= sizeof(MpArchAck)){     // Central 저장 완료 확인
             if(m->on_arch_ack) m->on_arch_ack(*reinterpret_cast<const MpArchAck*>(d));
+        } else if(h->kind == BEWE_MK_DROP && n >= sizeof(MpDrop)){            // 다른 기지가 같은 건을 더 좋게 받음
+            auto* r = reinterpret_cast<const MpDrop*>(d);
+            char stn[25]={}; memcpy(stn, r->station, 24);
+            if(g_my_station[0] && strncmp(stn, g_my_station, 24)!=0) return;
+            if(m->on_drop) m->on_drop(v, r->ref);
         }
         return;
     }

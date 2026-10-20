@@ -73,6 +73,8 @@ struct BeweModule {
     // 일 단위 데이터를 Central 로 올리고 확인을 받은 뒤 로컬을 정리하는 모듈용. nullptr = 미사용.
     void (*host_tick)(FFTViewer& v);
     void (*on_arch_ack)(const MpArchAck& a);
+    // HOST: bewe_mod_emit_dedup 로 보낸 건이 다른 기지에 져서 버려졌다 → 로컬 사본(기록·파일) 삭제. nullptr = 미사용.
+    void (*on_drop)(FFTViewer& v, uint64_t ref);
 };
 
 void bewe_register_module(const BeweModule& m);
@@ -116,6 +118,11 @@ void bewe_mod_rec_request(const char* id, const char* station, int ch, uint64_t 
 void bewe_mod_rec_send(const char* id, uint64_t rec_id, uint32_t total, uint32_t off, const void* b, uint32_t n); // HOST→JOIN: WAV 청크 회신
 // HOST 워커 → 디코드 1건 방출: Central 전송(+로컬 뷰 반영). payload = 모듈 정의 레코드
 void bewe_mod_emit(FFTViewer& v, const char* id, const void* payload, size_t n);
+// 기지 간 중복 판정 대상 1건 방출 (예: 여러 기지가 같이 받는 통화). Central 이 hold_ms 보류 후
+// 다른 기지의 같은 건 (key 같고 |f|<=tol_hz, |t|<=win_ms) 과 score 를 비교해 큰 쪽만 저장·팬아웃하고,
+// 진 기지엔 on_drop(ref) 를 부른다. 로컬 뷰 반영은 bewe_mod_emit 과 같다.
+struct BeweDedup { uint32_t key, tol_hz, win_ms, hold_ms; double f_hz; int64_t t_ms; float score; uint64_t ref; };
+void bewe_mod_emit_dedup(FFTViewer& v, const char* id, const void* payload, size_t n, const BeweDedup& dd);
 
 // ── 채널별 디코드 레이트 통계 (코어 보관, 모듈이 on_data 에서 1건마다 bump) ──
 // key = (id, station_raw, ch). DEMOD 통합 테이블이 행마다 "N/min · 마지막수신" 표시용.

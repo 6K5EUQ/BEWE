@@ -2204,6 +2204,87 @@ void CentralServer::broadcast_module_pkt_all(const uint8_t* bewe_pkt, size_t bew
     }
 }
 
+// ── 기지 간 중복 판정 (BEWE_MK_DDATA) ──────────────────────────────────
+static bool dedup_same(const MpDData& a, const MpDData& b){
+    if(a.key != b.key) return false;
+    double tol = std::max(a.tol_hz, b.tol_hz);
+    int64_t win = std::max(a.win_ms, b.win_ms);
+    return std::fabs(a.f_hz - b.f_hz) <= tol && std::llabs(a.t_ms - b.t_ms) <= win;
+}
+void CentralServer::dedup_send_drop(const std::string& station, const char* mod, uint64_t ref){
+    auto room = find_room(station);
+    if(!room) return;
+    MpDrop dr{}; strncpy(dr.station, station.c_str(), sizeof(dr.station)-1); dr.ref = ref;
+    std::vector<uint8_t> body(sizeof(PktModulePipe)+sizeof(dr));
+    auto* mh = reinterpret_cast<PktModulePipe*>(body.data());
+    memset(mh, 0, sizeof(*mh)); strncpy(mh->mod_id, mod, 8);
+    mh->kind = BEWE_MK_DROP; mh->data_len = sizeof(dr);
+    memcpy(body.data()+sizeof(PktModulePipe), &dr, sizeof(dr));
+    auto pkt = make_packet(PacketType::MODULE_PIPE, body.data(), (uint32_t)body.size());
+    enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA, pkt.data(), (uint32_t)pkt.size());
+}
+void CentralServer::dedup_in(const char* mod, const uint8_t* d, uint32_t n){
+    MpDData h; memcpy(&h, d, sizeof(h));
+    std::string stn(h.station, strnlen(h.station, sizeof(h.station)));
+    DedupEnt e; e.mod = mod; e.station = stn; e.h = h;
+    e.body.resize(sizeof(MpData) + (n - sizeof(MpDData)));
+    memset(e.body.data(), 0, sizeof(MpData));
+    memcpy(e.body.data(), h.station, sizeof(MpData::station));
+    memcpy(e.body.data()+sizeof(MpData), d+sizeof(MpDData), n-sizeof(MpDData));
+    auto now = std::chrono::steady_clock::now();
+    e.due = now + std::chrono::milliseconds(std::min<uint32_t>(h.hold_ms, 30000));
+    std::string drop_stn; uint64_t drop_ref = 0;
+    {
+        std::lock_guard<std::mutex> lk(dedup_mtx_);
+        bool done = false;
+        for(auto& p : dedup_pend_){
+            if(p.mod != e.mod || p.station == stn || !dedup_same(p.h, h)) continue;
+            if(h.score > p.h.score){            // 새 건 승 → 보류 중이던 쪽을 버림 (마감은 먼저 온 쪽 기준 유지)
+                drop_stn = p.station; drop_ref = p.h.ref;
+                e.due = p.due; p = std::move(e);
+            } else { drop_stn = stn; drop_ref = h.ref; }
+            done = true; break;
+        }
+        if(!done) for(auto& w : dedup_done_){   // 이미 판정·저장된 같은 건에 늦게 도착
+            if(w.mod != e.mod || w.station == stn || !dedup_same(w.h, h)) continue;
+            if(h.score <= w.h.score){ drop_stn = stn; drop_ref = h.ref; done = true; }
+            break;                               // 더 좋으면 회수할 수 없으니 같이 남긴다
+        }
+        if(!done) dedup_pend_.push_back(std::move(e));
+    }
+    if(!drop_stn.empty()){
+        printf("[DEDUP] %s drop %s ref=%llu\n", mod, drop_stn.c_str(), (unsigned long long)drop_ref);
+        dedup_send_drop(drop_stn, mod, drop_ref);
+    }
+}
+void CentralServer::dedup_flush(){
+    auto now = std::chrono::steady_clock::now();
+    std::vector<DedupEnt> out;
+    {
+        std::lock_guard<std::mutex> lk(dedup_mtx_);
+        for(size_t i=0;i<dedup_pend_.size();){
+            if(dedup_pend_[i].due <= now){
+                auto& p = dedup_pend_[i];
+                dedup_done_.push_back({p.mod, p.station, p.h, now + std::chrono::seconds(30)});
+                out.push_back(std::move(p));
+                dedup_pend_.erase(dedup_pend_.begin()+i);
+            } else i++;
+        }
+        while(!dedup_done_.empty() && dedup_done_.front().until <= now) dedup_done_.pop_front();
+    }
+    for(auto& e : out){                         // 승자 → 종전 DATA 와 똑같이 저장 + 구독자 팬아웃
+        FILE* f = fopen(module_store_today(e.mod.c_str()).c_str(), "ab");
+        if(f){ uint32_t rl = (uint32_t)e.body.size(); fwrite(&rl,4,1,f); fwrite(e.body.data(),1,rl,f); fclose(f); }
+        std::vector<uint8_t> body(sizeof(PktModulePipe)+e.body.size());
+        auto* mh = reinterpret_cast<PktModulePipe*>(body.data());
+        memset(mh, 0, sizeof(*mh)); strncpy(mh->mod_id, e.mod.c_str(), 8);
+        mh->kind = BEWE_MK_DATA; mh->data_len = (uint32_t)e.body.size();
+        memcpy(body.data()+sizeof(PktModulePipe), e.body.data(), e.body.size());
+        auto pkt = make_packet(PacketType::MODULE_PIPE, body.data(), (uint32_t)body.size());
+        broadcast_module_pkt_all(pkt.data(), pkt.size(), e.mod.c_str());
+    }
+}
+
 void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
                                             const uint8_t* bewe_pkt, size_t bewe_len){
     if(bewe_len < BEWE_HDR_SIZE + sizeof(PktModulePipe)) return;
@@ -2223,6 +2304,10 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         FILE* f = fopen(module_store_today(mod).c_str(), "ab");
         if(f){ uint32_t rl = h->data_len; fwrite(&rl,4,1,f); fwrite(d,1,rl,f); fclose(f); }
         broadcast_module_pkt_all(bewe_pkt, bewe_len, mod);       // 데이터는 구독자만
+        return;
+    }
+    if(h->kind == BEWE_MK_DDATA && h->data_len >= sizeof(MpDData)){
+        dedup_in(mod, d, h->data_len);
         return;
     }
     if(h->kind == BEWE_MK_REC_DATA){                              // 녹음 WAV 청크 → 구독 JOIN (저장 안 함)
@@ -2903,6 +2988,7 @@ void CentralServer::watchdog_loop(){
     int tick = 0;
     while(running_.load()){
         std::this_thread::sleep_for(std::chrono::seconds(1));
+        dedup_flush();
         auto now = std::chrono::steady_clock::now();
         {
             std::lock_guard<std::mutex> lk(rooms_mtx_);

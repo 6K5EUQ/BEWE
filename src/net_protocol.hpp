@@ -180,8 +180,10 @@ struct __attribute__((packed)) PktModulePipe {
 };
 
 // framework kind (코어/Central 이 처리; 모듈은 payload 포맷만 소유)
-// 0xF0~0xFF 소진 → 0xE6~0xEF 도 framework 예약 (모듈 자체 kind 는 0x01~0xE5)
+// 0xF0~0xFF 소진 → 0xE4~0xEF 도 framework 예약 (모듈 자체 kind 는 0x01~0xE3)
 enum : uint8_t {
+    BEWE_MK_DDATA       = 0xE4,  // HOST→Central: MpDData+payload — 기지 간 중복 판정 대상 (Central 이 보류·비교 후 승자만 DATA 처럼 저장·팬아웃)
+    BEWE_MK_DROP        = 0xE5,  // Central→진 HOST: MpDrop — 다른 기지가 같은 건을 더 좋게 받음 → 로컬 사본 삭제
     BEWE_MK_RARCH_META  = 0xE6,  // HOST→Central: MpRArchMeta — 하루치 통화 녹음(Opus) 묶음 push 시작
     BEWE_MK_RARCH_CHUNK = 0xE7,  // HOST→Central: 묶음 바이트 청크 (이미 Opus 압축 — zlib 안 씀)
     BEWE_MK_RARCH_DONE  = 0xE8,  // HOST→Central: 끝 → Central 이 날짜/기지별 폴더에 풀어 저장 후 ARCH_ACK
@@ -233,6 +235,11 @@ struct __attribute__((packed)) MpHistDate { char date[9]; uint8_t stations; uint
 struct __attribute__((packed)) MpHFetch   { char date[9]; uint8_t _r[3]; uint32_t gen; };   // gen=클라 요청 세대
 struct __attribute__((packed)) MpVHistReq { uint32_t key; };  // 대상 키 (AIS=MMSI). 그 대상의 오늘 전체 이력 요청
 struct __attribute__((packed)) MpData     { char station[24]; };  // 뒤에 모듈 payload
+// 중복 판정 봉투: key 같고 |f|<=tol_hz, |t|<=win_ms 이고 기지가 다르면 같은 건 → score 큰 쪽만 남김.
+// Central 은 hold_ms 보류 후 승자를 MpData+payload 로 바꿔 저장·팬아웃 (payload 는 여전히 opaque).
+struct __attribute__((packed)) MpDData    { char station[24]; uint32_t key; uint32_t tol_hz; uint32_t win_ms; uint32_t hold_ms;
+                                            double f_hz; int64_t t_ms; float score; uint32_t _r; uint64_t ref; };  // 뒤에 모듈 payload
+struct __attribute__((packed)) MpDrop     { char station[24]; uint64_t ref; };  // ref = 진 쪽 MpDData.ref
 struct __attribute__((packed)) MpRecReq   { char station[24]; uint8_t ch; uint8_t _r[3]; uint64_t rec_id; };  // WAV 요청
 struct __attribute__((packed)) MpRecData  { uint64_t rec_id; uint32_t total; uint32_t offset; uint32_t n; };  // 뒤에 n 바이트(WAV 청크); total=0 → 파일없음
 // Central 저장 파일 (.dat) 레코드: u32 len + (MpData+payload) 반복

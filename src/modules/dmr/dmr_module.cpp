@@ -13,6 +13,7 @@
 #include <sys/types.h>
 #include <dirent.h>
 #include <cctype>
+#include <cmath>
 #include <map>
 #include <algorithm>
 #include <vector>
@@ -117,10 +118,12 @@ static std::string store_path_today(){
     char d[9]; kst_date_of(now, d);
     return store_dir() + "/dmr_" + d + ".jsonl";
 }
+// 핸들 캐시: 레코드마다 mkdir/fopen/fclose 하지 않고 열어 둔 채 날짜 롤오버 때만 reopen.
+static std::mutex g_store_mtx; static FILE* g_store_f=nullptr; static std::string g_store_path;
 void store_append(const DmrRecord& m){
-    // 핸들 캐시: 레코드마다 mkdir/fopen/fclose 하지 않고 열어 둔 채 날짜 롤오버 때만 reopen.
-    static std::mutex fmtx; static FILE* f=nullptr; static std::string cur_path; static bool dir_made=false;
-    std::lock_guard<std::mutex> lk(fmtx);
+    static bool dir_made=false;
+    FILE*& f=g_store_f; std::string& cur_path=g_store_path;
+    std::lock_guard<std::mutex> lk(g_store_mtx);
     if(!dir_made){ mkdirs(store_dir()); dir_made=true; }
     char d[9]; kst_date_of(m.t_ms, d);
     std::string path = store_dir() + "/dmr_" + d + ".jsonl";
@@ -223,8 +226,20 @@ void host_emit(FFTViewer& v, DmrRecord m){
     }
     store_append(m);
     DmrWireMsg3 w; dmr_msg_to_wire(m, w);
+    if(m.vframes>0 && m.rec_id){
+        // 통화 요약: 다른 기지가 같은 통화(같은 슬롯·src·dst, ±3 kHz, 시작 ±1.5초)를 더 좋게 받았으면
+        // Central 이 이쪽을 버리고 on_drop 으로 알려 온다. 음성 오류율이 먼저, 비슷하면(0.05 단위) SNR.
+        BeweDedup dd{};
+        uint64_t k=0; k=mix(k,(uint32_t)m.slot); k=mix(k,(uint32_t)m.src_id); k=mix(k,(uint32_t)m.dst_id);
+        dd.key=(uint32_t)(k^(k>>32)); dd.tol_hz=3000; dd.win_ms=1500; dd.hold_ms=5000;
+        dd.f_hz=(double)m.freq*1e6; dd.t_ms=(int64_t)m.rec_id; dd.ref=m.rec_id;
+        dd.score=-std::round(m.ambe_err*20.f)*100.f + m.snr_db;
+        bewe_mod_emit_dedup(v, "dmr", &w, sizeof(w), dd);
+        return;
+    }
     bewe_mod_emit(v, "dmr", &w, sizeof(w));
 }
+
 
 // ── framework 데이터 수신 (라이브 + 히스토리 공용) ──────────────────────────
 static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t n){
@@ -546,6 +561,38 @@ static void on_arch_ack(const MpArchAck& a){
     }
 }
 
+// HOST: 같은 통화를 다른 기지가 더 좋게 받음 → 이 기지의 녹음 파일과 기록 줄을 지운다.
+static void rm_rid_lines(const std::string& path, uint64_t rid){
+    FILE* in=fopen(path.c_str(),"rb"); if(!in) return;
+    std::string body; char buf[65536]; size_t n;
+    while((n=fread(buf,1,sizeof(buf),in))>0) body.append(buf,n);
+    fclose(in);
+    char pat[40]; int pl=snprintf(pat,sizeof(pat),"\"rid\":%llu",(unsigned long long)rid);
+    std::string out; out.reserve(body.size()); bool hit=false;
+    for(size_t a=0;a<body.size();){
+        size_t b=body.find('\n',a); b = b==std::string::npos ? body.size() : b+1;
+        size_t q=body.find(pat,a);
+        bool mine = q!=std::string::npos && q<b && !isdigit((unsigned char)body[q+pl]);
+        if(mine) hit=true; else out.append(body,a,b-a);
+        a=b;
+    }
+    if(!hit) return;
+    std::string tmp=path+".tmp";
+    if(FILE* o=fopen(tmp.c_str(),"wb")){ fwrite(out.data(),1,out.size(),o); fclose(o); rename(tmp.c_str(),path.c_str()); }
+}
+static void on_drop(FFTViewer& v, uint64_t rid){
+    (void)v;
+    for(std::string fp; !(fp=find_rec_file(rid)).empty(); ) if(::remove(fp.c_str())!=0) break;
+    std::lock_guard<std::mutex> lk(g_store_mtx);
+    if(g_store_f){ fclose(g_store_f); g_store_f=nullptr; }   // 다음 append 가 다시 연다
+    int64_t now=(int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+    char d1[9], d2[9]; kst_date_of((int64_t)rid, d1); kst_date_of(now, d2);
+    rm_rid_lines(store_dir()+"/dmr_"+d1+".jsonl", rid);
+    if(strcmp(d1,d2)) rm_rid_lines(store_dir()+"/dmr_"+d2+".jsonl", rid);
+    bewe_log_push(0,"DMR: call %llu dropped (better copy at another station)\n",(unsigned long long)rid);
+}
+
 // ── 모듈 등록 (static-init) ────────────────────────────────────────────────
 static bool s_registered = [](){
     BeweModule m{};
@@ -569,6 +616,7 @@ static bool s_registered = [](){
     m.on_hist_file = &on_hist_file;
     m.host_tick   = &host_tick;      // HOST: 일 단위 Central 업로드
     m.on_arch_ack = &on_arch_ack;    // HOST: Central 저장 확인
+    m.on_drop     = &on_drop;        // HOST: 다른 기지가 같은 통화를 더 좋게 받음
     bewe_register_module(m);
     return true;
 }();
