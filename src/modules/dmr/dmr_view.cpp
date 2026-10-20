@@ -7,6 +7,7 @@
 #include "fft_viewer.hpp"
 #include "kst_time.hpp"
 #include <imgui.h>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -33,7 +34,8 @@ const ImVec4 C_DATA (0.35f,0.82f,0.86f,1.f);
 const ImVec4 C_WARN (0.90f,0.80f,0.35f,1.f);
 constexpr int64_t GAP_MS   = 2000;        // 같은 통화로 묶는 연속 버스트 간격
 constexpr int64_t LIVE_MS  = 12000;       // 종료 신호 없이 이 안에 레코드 → 통화 중 (HOST dedup 10s 고려)
-constexpr int64_t WIN_MS   = 60*60*1000;  // 활동 막대 창
+constexpr int64_t DAY_MS   = 24*60*60*1000;  // 활동 막대 창 (KST 하루)
+constexpr int64_t KST_MS   = 9*60*60*1000;
 
 void hms(int64_t ms, char* o){
     time_t t=(time_t)(ms/1000); struct tm tv; KST::to_tm(t,tv);
@@ -276,6 +278,7 @@ void draw_content(FFTViewer& v, bool just_opened){
     // 기준 시각: 라이브 = 현재 시각, 과거조회 = 그 날 마지막 레코드
     int64_t now = hist ? last_rec_t : (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t day0 = (now+KST_MS)/DAY_MS*DAY_MS - KST_MS;   // 그 날 00:00 KST
     auto is_live=[&](const Sess& S){ return !hist && S.voice && !S.ended && now-S.down < LIVE_MS; };
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -329,21 +332,25 @@ void draw_content(FFTViewer& v, bool just_opened){
               ImGui::TextColored(T.ctype==1?C_PRIV:C_TG,"%s",tb); }
             ImGui::TableSetColumnIndex(1);
             { char fb[16]; if(T.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",T.freq); else snprintf(fb,sizeof(fb),"-"); modview::cell(fb, T.freq>0.f?C_TEXT:C_FAINT); }
-            // col1: 최근 60분 활동 막대 (통화 1건 = 1칸; 암호 주황, 비상 빨강, 데이터 청록)
+            // col1: 그 날 00~24시 (KST) 활동 막대 (통화 1건 = 1칸; 암호 주황, 비상 빨강, 데이터 청록) + 1시간 선
             ImGui::TableSetColumnIndex(2);
             { ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x;
               ImVec2 a(p.x, p.y+2), b(p.x+w, p.y+th-2);
               dl->AddRectFilled(a, b, IM_COL32(32,36,44,255), 2.f);
               for(int k=(int)T.si.size()-1;k>=0;k--){
                   const Sess& S=sess[T.si[k]];
-                  if(now-S.down > WIN_MS) break;
+                  if(S.down < day0) break;
                   if(!S.voice && !S.data()) continue;
-                  float x1=b.x-(float)(now-S.up)/WIN_MS*w, x2=b.x-(float)(now-S.down)/WIN_MS*w;
+                  float x1=a.x+(float)(S.up-day0)/DAY_MS*w, x2=a.x+(float)(S.down-day0)/DAY_MS*w;
                   if(x1<a.x) x1=a.x;
                   if(x2<x1+1.5f) x2=x1+1.5f;
                   if(x2>b.x) x2=b.x;
                   ImVec4 c = S.emg()?C_EMG : S.enc?C_ENC : S.data()?C_DATA : C_LIVE;
                   dl->AddRectFilled(ImVec2(x1,a.y+1), ImVec2(x2,b.y-1), ImGui::GetColorU32(c));
+              }
+              for(int h=1;h<24;h++){
+                  float x=std::floor(a.x+w*h/24.f)+0.5f;
+                  dl->AddLine(ImVec2(x,a.y), ImVec2(x,b.y), h%6 ? IM_COL32(20,22,26,255) : IM_COL32(230,230,230,255));
               }
               ImGui::Dummy(ImVec2(w,th)); }
             char b[24];
