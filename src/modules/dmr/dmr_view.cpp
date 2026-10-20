@@ -102,10 +102,10 @@ struct Sess {
     bool emg() const { return svc>=0 && (svc&0x80); }
     bool data() const { return dtype==6; }
 };
-// ── TG: 세션을 dst 별로 묶음 ──
+// ── 주파수 그룹: 세션을 채널 주파수(±3 kHz) 별로 묶음 ──
 struct Tg {
-    uint32_t tg=0; int ctype=-1, cc=-1, fid=-1;
-    float    freq=0.f;           // 마지막 통화의 채널 중심 MHz
+    uint32_t tg=0; int ctype=-1, cc=-1, fid=-1;   // tg/ctype = 마지막 통화
+    float    freq=0.f;           // 그룹 대표 주파수 MHz (처음 본 통화)
     int      calls=0;            // 음성 통화 수
     int64_t  talk=0, last=0;     // 총 통화시간, 마지막 활동
     bool     enc=false, emg=false, data=false;
@@ -172,8 +172,8 @@ void draw_content(FFTViewer& v, bool just_opened){
 
     static std::set<std::string> sel; static std::string anchor;
     static std::string focus_key; static int focus_idx=-1;
-    static uint32_t sel_tg=0; static bool has_sel=false;
-    static int gsort_col=2; static bool gsort_asc=false;          // 기본: 최근 활동순
+    static float sel_f=0.f; static bool has_sel=false;
+    static int gsort_col=0; static bool gsort_asc=true;           // 기본: 주파수 오름차순
     static uint64_t rec_play_pending=0;
     static bool rec_atexit=false;
     if(!rec_atexit){ atexit(dmr_rec_cleanup); rec_atexit=true; }
@@ -233,23 +233,22 @@ void draw_content(FFTViewer& v, bool just_opened){
                 S.up=(int64_t)S.rec_id; S.down=S.up+(int64_t)S.vf*20; }
             for(auto& S : sv) if(S.down<=S.up && S.ended) S.voice=false;   // 0초(단일 버스트) 통화는 음성 아님
             std::vector<Tg> tv; tv.reserve(128);
-            std::unordered_map<uint32_t,int> tidx; tidx.reserve(256);
             for(int i=0;i<(int)sv.size();i++){
                 const Sess& S=sv[i];
-                auto it=tidx.find(S.tg); int gi;
-                if(it==tidx.end()){ Tg T; T.tg=S.tg; gi=(int)tv.size(); tidx[S.tg]=gi; tv.push_back(T); }
-                else gi=it->second;
+                int gi=-1;
+                for(int g=0;g<(int)tv.size();g++) if(std::fabs(tv[g].freq-S.freq)<0.003f){ gi=g; break; }
+                if(gi<0){ Tg T; T.freq=S.freq; gi=(int)tv.size(); tv.push_back(T); }
                 Tg& T=tv[gi]; T.si.push_back(i);
                 if(S.voice){ T.calls++; T.talk+=S.down-S.up; }
                 T.enc|=S.enc; T.emg|=S.emg(); T.data|=S.data();
                 if(S.fid>=0) T.fid=S.fid;
-                if(S.down>=T.last){ T.last=S.down; T.cc=S.cc; T.ctype=S.ctype; T.freq=S.freq; }
+                if(S.down>=T.last){ T.last=S.down; T.cc=S.cc; T.ctype=S.ctype; T.tg=S.tg; }
             }
             tv.erase(std::remove_if(tv.begin(),tv.end(),[](const Tg& T){ return T.calls==0 && !T.data; }), tv.end());
             auto cmp=[&](const Tg& a,const Tg& b)->int{
                 switch(gsort_col){
-                    case 0:  return a.tg<b.tg?-1:(a.tg>b.tg?1:0);
-                    case 1:  return a.freq<b.freq?-1:(a.freq>b.freq?1:0);
+                    case 0:  return a.freq<b.freq?-1:(a.freq>b.freq?1:0);
+                    case 1:  return a.tg<b.tg?-1:(a.tg>b.tg?1:0);
                     case 4:  return a.calls-b.calls;
                     case 5:  return a.talk<b.talk?-1:(a.talk>b.talk?1:0);
                     default: return a.last<b.last?-1:(a.last>b.last?1:0);   // Activity / Last
@@ -300,8 +299,8 @@ void draw_content(FFTViewer& v, bool just_opened){
     ImGui::BeginGroup();
     if(ImGui::BeginTable("##dmr_tg", 7, tf, ImVec2(tw, upper_h))){
         ImGui::TableSetupScrollFreeze(1,1);
-        ImGui::TableSetupColumn("TG",       ImGuiTableColumnFlags_WidthFixed, 112);
-        ImGui::TableSetupColumn("Freq",     ImGuiTableColumnFlags_WidthFixed, 74);
+        ImGui::TableSetupColumn("Freq",     ImGuiTableColumnFlags_WidthFixed, 88);
+        ImGui::TableSetupColumn("TG",       ImGuiTableColumnFlags_WidthFixed, 98);
         ImGui::TableSetupColumn("Activity", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("Last",     ImGuiTableColumnFlags_WidthFixed, 64);
         ImGui::TableSetupColumn("Calls",    ImGuiTableColumnFlags_WidthFixed, 44);
@@ -313,25 +312,25 @@ void draw_content(FFTViewer& v, bool just_opened){
         while(clip.Step()) for(int r=clip.DisplayStart;r<clip.DisplayEnd;r++){
             const Tg& T=tgs[r];
             ImGui::TableNextRow();
-            bool selrow = has_sel && T.tg==sel_tg;
+            bool selrow = has_sel && std::fabs(T.freq-sel_f)<0.0005f;
             bool live=false;
             for(int k=(int)T.si.size()-1;k>=0 && k>=(int)T.si.size()-4;k--) if(is_live(sess[T.si[k]])){ live=true; break; }
-            // col0: 선택 + live 점 + TG
+            // col0: 선택 + live 점 + 주파수
             ImGui::TableSetColumnIndex(0);
             ImVec2 rp=ImGui::GetCursorPos();
             if(modview::row_select(r, selrow)){
-                sel_tg=T.tg; has_sel=true; atb=true;
+                sel_f=T.freq; has_sel=true; atb=true;
                 if(!T.si.empty()){ focus_idx=T.si.back(); focus_key=sess_key(sess[focus_idx]); sel.clear(); sel.insert(focus_key); anchor=focus_key; }
             }
             ImGui::SetCursorPos(rp);
             { ImVec2 sp=ImGui::GetCursorScreenPos();
               if(live) dl->AddCircleFilled(ImVec2(sp.x+5,sp.y+th*0.5f), 3.5f, ImGui::GetColorU32(C_LIVE)); }
-            { char tb[24]; snprintf(tb,sizeof(tb),"%s%u",T.ctype==1?"->":"",T.tg);
-              float tw0=ImGui::CalcTextSize(tb).x, cw0=ImGui::GetContentRegionAvail().x;
+            { char fb[16]; if(T.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",T.freq); else snprintf(fb,sizeof(fb),"-");
+              float tw0=ImGui::CalcTextSize(fb).x, cw0=ImGui::GetContentRegionAvail().x;
               ImGui::SetCursorPos(ImVec2(rp.x+std::max(14.f,(cw0-tw0)*0.5f), rp.y));
-              ImGui::TextColored(T.ctype==1?C_PRIV:C_TG,"%s",tb); }
+              ImGui::TextColored(T.freq>0.f?C_TEXT:C_FAINT,"%s",fb); }
             ImGui::TableSetColumnIndex(1);
-            { char fb[16]; if(T.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",T.freq); else snprintf(fb,sizeof(fb),"-"); modview::cell(fb, T.freq>0.f?C_TEXT:C_FAINT); }
+            { char tb[24]; snprintf(tb,sizeof(tb),"%s%u",T.ctype==1?"->":"",T.tg); modview::cell(tb, T.ctype==1?C_PRIV:C_TG); }
             // col1: 그 날 00~24시 (KST) 활동 막대 (통화 1건 = 1칸; 암호 주황, 비상 빨강, 데이터 청록) + 1시간 선
             ImGui::TableSetColumnIndex(2);
             { ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x;
@@ -380,7 +379,7 @@ void draw_content(FFTViewer& v, bool just_opened){
     ImGui::SameLine(0,0);
     ImGui::BeginGroup();
     const Tg* ST=nullptr;
-    if(has_sel) for(const auto& T : tgs) if(T.tg==sel_tg){ ST=&T; break; }
+    if(has_sel) for(const auto& T : tgs) if(std::fabs(T.freq-sel_f)<0.0005f){ ST=&T; break; }
     static std::vector<int> rvis; rvis.clear();      // 세션 인덱스
     if(ST){
         bool voiced = ST->calls>0 || ST->data;           // 음성/데이터 있는 TG 는 그것만, 없으면 전부
@@ -396,7 +395,7 @@ void draw_content(FFTViewer& v, bool just_opened){
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 74);   // 품질 점 + 기지
         ImGui::TableSetupColumn("SNR",   ImGuiTableColumnFlags_WidthFixed, 56);
         ImGui::TableSetupColumn("Src",   ImGuiTableColumnFlags_WidthFixed, 86);
-        ImGui::TableSetupColumn("Freq",  ImGuiTableColumnFlags_WidthFixed, 74);
+        ImGui::TableSetupColumn("TG",    ImGuiTableColumnFlags_WidthFixed, 86);
         ImGui::TableSetupColumn("Dur",   ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("",      ImGuiTableColumnFlags_WidthFixed, 96);
         ImGui::TableHeadersRow();
@@ -442,7 +441,7 @@ void draw_content(FFTViewer& v, bool just_opened){
               dl->AddRectFilled(ImVec2(p.x+ox,p.y+3), ImVec2(p.x+ox+9,p.y+12), ImGui::GetColorU32(c), 2.f);
               ImGui::SetCursorScreenPos(ImVec2(p.x+ox+14,p.y)); ImGui::TextColored(c,"%s",sb); }
             ImGui::TableSetColumnIndex(4);
-            { char fb[16]; if(S.freq>0.f) snprintf(fb,sizeof(fb),"%.4f",S.freq); else snprintf(fb,sizeof(fb),"-"); modview::cell(fb, S.freq>0.f?C_TEXT:C_FAINT); }
+            { char tb[24]; snprintf(tb,sizeof(tb),"%s%u",S.ctype==1?"->":"",S.tg); modview::cell(tb, S.ctype==1?C_PRIV:C_TG); }
             // col3: 길이 막대 (재생 중이면 진행 막대, 음성 아니면 종류)
             ImGui::TableSetColumnIndex(5);
             { ImVec2 p=ImGui::GetCursorScreenPos(); float w=ImGui::GetContentRegionAvail().x-70; if(w<20) w=20;
