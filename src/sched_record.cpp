@@ -8,6 +8,7 @@
 #include "sigmf.hpp"
 #include "sat_sched.hpp"
 #include "sat_trim.hpp"
+#include "sat_spec.hpp"
 #include "sat_demod.hpp"
 #include "sat_tle.hpp"
 #include "mission_push.hpp"
@@ -278,17 +279,17 @@ void FFTViewer::sched_begin_rec(int idx){
                   slot, e.freq_mhz, e.duration_sec);
 }
 
-// 식별 실패 위성 녹음: recordings/failed_iq/ 로 옮기고, 거기서 FAILED_IQ_KEEP_DAYS 지난 파일은 지운다.
-// 미션 iq/ 밖에 두는 건 scan_orphans_enqueue 가 그 폴더의 항목을 전부 Central 로 올리기 때문.
-static constexpr int FAILED_IQ_KEEP_DAYS = 7;
-static std::string keep_failed_iq(const std::string& iq_path){
-    const std::string dir = BEWEPaths::recordings_dir() + "/failed_iq";
+// 식별 실패 위성 녹음은 recordings/failed_iq/, 위성 녹음 스펙트로그램은 recordings/sat_spec/ 에
+// SAT_KEEP_DAYS 동안 둔다. 미션 iq/ 밖에 두는 건 scan_orphans_enqueue 가 그 폴더의 항목을 전부
+// Central 로 올리기 때문.
+static constexpr int SAT_KEEP_DAYS = 7;
+static std::string base_name(const std::string& p){
+    size_t sl = p.rfind('/'); return sl == std::string::npos ? p : p.substr(sl + 1);
+}
+static std::string sat_keep_dir(const char* name){
+    const std::string dir = BEWEPaths::recordings_dir() + "/" + name;
     mkdir(dir.c_str(), 0755);
-    const std::string meta = SigMF::meta_path(iq_path);
-    auto base = [](const std::string& p){ size_t sl = p.rfind('/'); return sl == std::string::npos ? p : p.substr(sl + 1); };
-    rename(iq_path.c_str(), (dir + "/" + base(iq_path)).c_str());
-    rename(meta.c_str(), (dir + "/" + base(meta)).c_str());
-    const time_t cut = time(nullptr) - (time_t)FAILED_IQ_KEEP_DAYS * 86400;
+    const time_t cut = time(nullptr) - (time_t)SAT_KEEP_DAYS * 86400;
     if(DIR* d = opendir(dir.c_str())){
         while(dirent* de = readdir(d)){
             if(de->d_name[0] == '.') continue;
@@ -299,6 +300,20 @@ static std::string keep_failed_iq(const std::string& iq_path){
         closedir(d);
     }
     return dir;
+}
+static std::string keep_failed_iq(const std::string& iq_path){
+    const std::string dir = sat_keep_dir("failed_iq");
+    const std::string meta = SigMF::meta_path(iq_path);
+    rename(iq_path.c_str(), (dir + "/" + base_name(iq_path)).c_str());
+    rename(meta.c_str(), (dir + "/" + base_name(meta)).c_str());
+    return dir;
+}
+// 재절단 전 1차 녹음 전체의 스펙트로그램. 실패하면 빈 문자열.
+static std::string sat_spec_png(const std::string& iq_path){
+    std::string b = base_name(iq_path);
+    if(b.size() > 11 && b.compare(b.size() - 11, 11, ".sigmf-data") == 0) b.resize(b.size() - 11);
+    const std::string png = sat_keep_dir("sat_spec") + "/" + b + ".spec.png";
+    return SatSpec::write_png(iq_path, png) ? png : std::string();
 }
 
 void FFTViewer::sched_stop_entry(int idx){
@@ -357,7 +372,9 @@ void FFTViewer::sched_stop_entry(int idx){
                 bewe_log_push(0, "[SCHED] No recording left (empty) - nothing to trim/upload\n");
                 return;
             }
+            std::string spec_png;       // 재절단 전 녹음 전체의 스펙트로그램 (식별 여부와 상관없이 Central 로)
             if(sat_trim){
+                spec_png = sat_spec_png(iq_path);
                 // 수백 MB 를 훑는 일이라 이 스레드에서. 실패해도 1차 파일은 그대로 남는다.
                 SatTrim::Result tr = SatTrim::trim(iq_path, trim_dop);
                 if(tr.trimmed)
@@ -368,7 +385,8 @@ void FFTViewer::sched_stop_entry(int idx){
                     // 저고도·무신호 패스가 200 kHz 그대로 0.3~0.7 GB 씩이라 Central 에는 올리지 않는다.
                     const std::string kept = keep_failed_iq(iq_path);
                     bewe_log_push(0, "[SCHED] Not identified (%s) - recording kept %d days in %s, not uploaded\n",
-                                  tr.why.c_str(), FAILED_IQ_KEEP_DAYS, kept.c_str());
+                                  tr.why.c_str(), SAT_KEEP_DAYS, kept.c_str());
+                    if(upload_fn && !spec_png.empty()) upload_fn(spec_png, entry_op, "");
                     return;
                 }
                 // 위성으로 식별된 녹음만 복조 → 대표 프레임 → 직전 프레임(전 기지)과 비교
@@ -444,6 +462,7 @@ void FFTViewer::sched_stop_entry(int idx){
             if(sigmf){
                 upload_fn(iq_path, entry_op, info_str);
                 if(!frame_upload.empty()) upload_fn(frame_upload, entry_op, "");
+                if(!spec_png.empty()) upload_fn(spec_png, entry_op, "");
                 return;
             }
             char sched_note[256];

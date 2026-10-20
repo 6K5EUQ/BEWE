@@ -99,7 +99,9 @@ requested SR and the whole band is recorded without decimation. Large: 2 MSPS is
    the capture width, so the signal sits clear of the DC spike.
 2. A channel follows the TLE-predicted Doppler (updated every 50 ms, phase
    continuous) and records `capture_Hz` around the rest frequency (default 200 kHz).
-3. After LOS the station measures the occupied bandwidth over the whole pass
+3. After LOS the station first draws the whole capture as a spectrogram
+   (`recordings/sat_spec/<IQ name>.spec.png`, kept 7 days) and uploads it to the
+   Central DB, identified or not. Then it measures the occupied bandwidth over the whole pass
    and rewrites the file at that width x1.25, centred on the signal. The
    `.sigmf-meta` gets the new SR, the measured centre frequency and the note
    `Doppler-corrected; occupied N kHz`.
