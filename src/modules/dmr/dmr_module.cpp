@@ -206,7 +206,13 @@ static constexpr int64_t DEDUP_REFRESH_MS = 10000;
 struct LastKey { uint64_t key=~0ull; int64_t t=0; };
 static LastKey g_last[MAX_CHANNELS];
 static void dmr_dedup_reset(int ch){ if(ch>=0 && ch<MAX_CHANNELS) g_last[ch]=LastKey{}; }
+static std::string find_rec_file(uint64_t rec_id);
 void host_emit(FFTViewer& v, DmrRecord m){
+    // 음성 오류율 3 이상(패널 빨간 점) 통화는 못 알아듣는 잡음 디코드 → 녹음·기록 모두 남기지 않는다
+    if(m.vframes>0 && m.rec_id && m.ambe_err>=3.f){
+        for(std::string fp; !(fp=find_rec_file(m.rec_id)).empty(); ) if(::remove(fp.c_str())!=0) break;
+        return;
+    }
     if(m.ch>=0 && m.ch<MAX_CHANNELS && v.channels[m.ch].filter_active)
         m.freq = (v.channels[m.ch].s + v.channels[m.ch].e)/2.0f;
     m.t_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
