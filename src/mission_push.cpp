@@ -1,4 +1,4 @@
-// Mission File Push worker (Phase 2, v3.8.0)
+// Mission File Push worker
 // HOST → Central 파일 업로드 + ACK 기반 로컬 unlink.
 #include "mission_push.hpp"
 #include "fft_viewer.hpp"
@@ -127,9 +127,8 @@ bool push_one(const QueueItem& it){
     fseeko(fp, 0, SEEK_SET);
 
     // station 은 파일 경로(<root>/<station>/<year>/<code>/…)에서 파싱한 값을 쓴다.
-    // 예전엔 mission_active_station_name() 으로 현재 ACTIVE 미션에서 가져왔는데,
-    // 그러면 미션 IDLE 이거나 파일이 지난 미션 소속일 때 station 이 비어 영원히
-    // 실패-재큐잉만 반복했다 (부팅 스캔으로 올린 고아 파일이 전부 여기 걸렸다).
+    // 현재 ACTIVE 미션에서 가져오면 미션 IDLE 이거나 파일이 지난 미션 소속일 때
+    // station 이 비어 영원히 실패-재큐잉만 반복한다.
     const std::string& station = it.station;
     if(station.empty()){
         fclose(fp);
@@ -392,7 +391,7 @@ void scan_orphans_enqueue(){
             while((e_c = readdir(d_c)) != nullptr){
                 if(!e_c->d_name || e_c->d_name[0] == '.') continue;
                 std::string p_c = p_y + "/" + e_c->d_name;
-                // v13.12: HIST 는 여기서 쓸지 않는다. 로컬 .bewehist 는 이제 "Central 이
+                // HIST 는 여기서 쓸지 않는다. 로컬 .bewehist 는 "Central 이
                 // 다 받았음이 증명될 때까지 보관하는 사본" 이라 부팅마다 남아 있는 게
                 // 정상이다. 그걸 통파일 push 하면 mode=0(truncate) 로 Central 의 같은
                 // 이름 아카이브(이미 v4 압축된 것 포함)를 통째로 덮어쓴다. HIST 복구는

@@ -57,11 +57,11 @@ static std::vector<float> make_kaiser_lpf(int ntaps, double cutoff_norm, double 
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 파일명 생성
-// Active mission: IQ_<code>_<YYYY>_<freq>MHz_<HHMMSS>-<HHMMSS>.wav  → mission_iq_dir
-// Otherwise (legacy): IQ_<freq>MHz_<dts>-<HHMMSS>.wav → record_iq_dir
+// Active mission: <station>_IQ_<code>_<YYYY>_<freq>MHz_<HHMMSS>-<HHMMSS>.sigmf-data → mission_iq_dir
+// Otherwise:      <station>_IQ_<MonDD_YYYY>_<freq>MHz_<HHMMSS>-<HHMMSS>.sigmf-data → record_iq_dir
 // ─────────────────────────────────────────────────────────────────────────────
 static void make_filename(char* out, size_t sz,
-                          float cf_mhz, float bw_khz,
+                          float cf_mhz,
                           time_t t_start, time_t t_end,
                           int mission_year, const char* mission_code,
                           const char* mission_station,
@@ -73,7 +73,6 @@ static void make_filename(char* out, size_t sz,
     struct tm te; KST::to_tm(t_end, te);
     char hms_s[8]; strftime(hms_s, sizeof(hms_s), "%H%M%S", &ts);
     char hms_e[8]; strftime(hms_e, sizeof(hms_e), "%H%M%S", &te);
-    (void)bw_khz;
 
     bool have_mission = (mission_year > 0) && mission_code && mission_code[0];
     if(have_mission){
@@ -248,7 +247,7 @@ std::string FFTViewer::do_region_save_work(){
     }
     char outpath[512];
     make_filename(outpath, sizeof(outpath),
-                  cf_abs_mhz, bw_khz,
+                  cf_abs_mhz,
                   region.time_start_ms / 1000, region.time_end_ms / 1000,
                   mission_year, mission_code, mission_station_name,
                   station_name.c_str());
@@ -375,7 +374,6 @@ std::string FFTViewer::do_region_save_work(){
                 xf.filename  = (strrchr(outpath,'/')?strrchr(outpath,'/')+1:outpath);
                 xf.local_path= outpath;
                 xf.finished  = true;
-                xf.is_sa     = true;
                 updated=true; break;
             }
         }
@@ -384,7 +382,6 @@ std::string FFTViewer::do_region_save_work(){
             xf.filename   = (strrchr(outpath,'/')?strrchr(outpath,'/')+1:outpath);
             xf.local_path = outpath;
             xf.finished   = true;
-            xf.is_sa      = true;
             file_xfers.push_back(xf);
         }
     }
@@ -408,8 +405,7 @@ std::string FFTViewer::do_region_save_work(){
         write_default_info_file(outpath, recorder_name(),
                                 cf_abs_mhz, (double)bw_khz, duration_sec,
                                 "", login_get_id(), station_name.c_str(),
-                                region.time_start_ms / 1000LL,
-                                utc_offset_hours(), out_sr);
+                                region.time_start_ms / 1000LL, out_sr);
     }
 
     // SA 모드: 저장 완료 후 SA 워터폴 계산 시작

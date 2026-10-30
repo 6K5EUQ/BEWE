@@ -321,7 +321,6 @@ void CentralClient::mux_loop(int central_fd,
     uint64_t sp_tot=stat_tx_total_bytes.load(), sp_fft=stat_tx_fft_bytes.load();
     uint64_t sp_aud=stat_tx_audio_bytes.load();
     uint64_t sp_file=stat_tx_file_bytes.load();
-    uint64_t sp_hist=stat_tx_hist_bytes.load();
     auto print_host_stats = [&](){
         auto now = std::chrono::steady_clock::now();
         double win_sec = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats_last).count() / 1000.0;
@@ -330,15 +329,13 @@ void CentralClient::mux_loop(int central_fd,
         uint64_t t=stat_tx_total_bytes.load(), f=stat_tx_fft_bytes.load();
         uint64_t a=stat_tx_audio_bytes.load();
         uint64_t fl=stat_tx_file_bytes.load();
-        uint64_t hi=stat_tx_hist_bytes.load();
-        bewe_log_push(0,"[HOST] room='%s' uptime=%llds | trans: %.1f KB/s | fft=%.1f KB/s audio=%.1f KB/s File=%.0f KB/s hist=%.1f KB/s\n",
+        bewe_log_push(0,"[HOST] room='%s' uptime=%llds | trans: %.1f KB/s | fft=%.1f KB/s audio=%.1f KB/s File=%.0f KB/s\n",
             stat_room_id.c_str(), uptime,
             (double)(t-sp_tot)/win_sec/1024.0,
             (double)(f-sp_fft)/win_sec/1024.0,
             (double)(a-sp_aud)/win_sec/1024.0,
-            (double)(fl-sp_file)/win_sec/1024.0,
-            (double)(hi-sp_hist)/win_sec/1024.0);
-        stats_last=now; sp_tot=t; sp_fft=f; sp_aud=a; sp_file=fl; sp_hist=hi;
+            (double)(fl-sp_file)/win_sec/1024.0);
+        stats_last=now; sp_tot=t; sp_fft=f; sp_aud=a; sp_file=fl;
     };
 
     // SO_RCVTIMEO 루프 밖에서 한 번만 설정. idle FFT 스트림 게이트 후 룸 생존이
@@ -507,9 +504,7 @@ void CentralClient::mux_loop(int central_fd,
                         on_central_ch_sync_(buf.data(), mux.len);
                     continue;
                 }
-                if(btype == 0x09){  // OP_LIST: HOST UI 오퍼레이터 목록 갱신
-                    if(on_central_op_list_)
-                        on_central_op_list_(buf.data(), mux.len);
+                if(btype == 0x09){  // OP_LIST: HOST 는 쓰지 않음 — JOIN 으로 되돌리지 않고 삼킴
                     continue;
                 }
                 if(btype == 0x26){  // DB_LIST: Central DB 파일 목록
@@ -532,14 +527,7 @@ void CentralClient::mux_loop(int central_fd,
                         on_central_sched_sync_(buf.data(), mux.len);
                     continue;
                 }
-                if(btype == 0x42){  // EMITTER_LIST: Central → HOST
-                    if(on_central_emitter_list_)
-                        on_central_emitter_list_(buf.data(), mux.len);
-                    continue;
-                }
-                if(btype == 0x46){  // SIGHTING_LIST: Central → HOST
-                    if(on_central_sighting_list_)
-                        on_central_sighting_list_(buf.data(), mux.len);
+                if(btype == 0x42 || btype == 0x46){  // EMITTER_LIST / SIGHTING_LIST: HOST 는 안 씀 — 삼킴
                     continue;
                 }
                 if(btype == 0x31){  // BAND_PLAN_SYNC: host owns it; ignore any incoming.
@@ -550,14 +538,7 @@ void CentralClient::mux_loop(int central_fd,
                         on_central_module_pipe_(buf.data(), mux.len);
                     continue;
                 }
-                if(btype == 0x51){  // MISSION_FILE_LIST: Central → HOST
-                    if(on_central_mf_list_)
-                        on_central_mf_list_(buf.data(), mux.len);
-                    continue;
-                }
-                if(btype == 0x53){  // MISSION_FILE_DL_DATA: Central → HOST
-                    if(on_central_mf_dl_data_)
-                        on_central_mf_dl_data_(buf.data(), mux.len);
+                if(btype == 0x51 || btype == 0x53){  // MISSION_FILE_LIST / DL_DATA: HOST 는 안 씀 — 삼킴
                     continue;
                 }
                 if(btype == 0x56){  // MISSION_FILE_PUSH_ACK: Central → HOST

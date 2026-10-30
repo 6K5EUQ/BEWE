@@ -3,7 +3,7 @@
 // 입력 = 정합필터(boxcar I&D) 적용된 FM 판별기 샘플 1개씩(feed). DDC/판별기/정합
 // 필터는 워커(dmr_decode.cpp). 내부: 심볼 strobe(sync 탐지) → 버스트별 sample-space
 // 정밀추출(위상+국소omega 보정) → Slot Type Golay / BPTC(196,96) → LC/CSBK → on_record.
-// 오프라인 하니스(tools/dmr_offline.cpp)에서 실신호 CRC 검증된 로직을 스트리밍화.
+// 오프라인 하니스에서 실신호 CRC 검증된 로직을 스트리밍화.
 #include "dmr_sync.hpp"
 #include "dmr_fec.hpp"
 #include "dmr_meta.hpp"

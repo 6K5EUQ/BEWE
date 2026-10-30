@@ -6,11 +6,10 @@ Reply   : u32 len(=18) | u32 'AMRP' | u16 ver | u16 type | u8 status | u8 cls |
           u8 cls2 | u8 pad | u16 conf_permille | u16 conf2_permille | u16 model_ver
           (22 bytes total)
 
-conf_permille = probability * 1000, so 0..1000. It MUST be clamped: the AIS
-daemon once packed a value past 65535 into its u16 and struct.pack raised inside
-the select loop, taking the whole daemon down silently (2026-07-07). A
-probability can only exceed 1.0 through a bug, but clamp anyway — a wrong number
-is survivable, a dead daemon is not.
+conf_permille = probability * 1000, so 0..1000. It MUST be clamped: a value past
+65535 makes struct.pack raise inside the select loop, taking the whole daemon
+down silently. A probability can only exceed 1.0 through a bug, but clamp
+anyway — a wrong number is survivable, a dead daemon is not.
 
 cls / cls2 are indices into amc_ai.synth.CLASSES, which must stay in the same
 order as AMC_CLASSES in src/modules/amc/amc_meta.hpp. 0xFF = no decision.

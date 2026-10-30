@@ -251,7 +251,6 @@ static bool s_reg = [](){
     BeweModule m{};
     m.id    = "amc";
     m.label = "AMC";
-    m.planned = false;
     // detect 채널은 unlock 상태에서 DM_NONE, lock 되면 AM/FM 이 된다 — 셋 다 받아야
     // 그 전이 동안 계속 붙어 있다. (target_modes=0 으로 두면 안 된다: 프레임워크의
     // 아카이브 push 와 reconcile 이 !target_modes 를 걸러 버린다.)

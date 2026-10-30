@@ -236,10 +236,9 @@ void FFTViewer::update_wf_row(int fi){
 }
 
 // ── Display helpers ───────────────────────────────────────────────────────
-// v4.4.1: 표시 범위를 full nyquist (100%) 로 확장 — HIST 와 동일 범위 유지.
-// (이전엔 87.5% 만 보였음. 가장자리 12.5% 는 SDR anti-alias rolloff 영역으로
-// 노이즈/aliasing 가능. 채널 배치/demod 는 여전히 hw.eff_bw_ratio (87.5%)
-// 안에서만 정상 동작 — 가장자리 두면 update_dem_by_freq 가 Holding 처리.)
+// 표시 범위는 full nyquist (100%) — HIST 와 동일 범위. 가장자리 12.5% 는 SDR
+// anti-alias rolloff 영역이라 채널 배치/demod 는 hw.eff_bw_ratio (87.5%) 안에서만
+// 정상 동작 — 가장자리에 두면 update_dem_by_freq 가 Holding 처리.
 void FFTViewer::get_disp(float& ds, float& de) const {
     float nyq=header.sample_rate/2.0f/1e6f, rng=2*nyq;
     ds=-nyq+freq_pan*rng; de=ds+rng/freq_zoom;
@@ -381,21 +380,8 @@ void FFTViewer::df_apply_result(const PktDfResult& r, const uint8_t* spec_q){
     if(f.has_spec) memcpy(f.spec_q, spec_q, 360);
     df_push_fix(f);
 
-    // 설정 패널의 "마지막 결과" 블록은 성공분만 갱신한다. 거절이 들어올 때마다
-    // 극좌표 플롯이 지워지면 직전에 잘 나온 방위를 눈으로 비교할 수 없다.
-    if(r.kind == 0){
-        df_last_valid       = true;
-        df_last_dnum        = r.dnum;
-        df_last_cf_mhz      = r.cf_mhz;
-        df_last_bw_khz      = r.bw_khz;
-        df_last_bearing     = r.bearing_deg;
-        df_last_bearing_rel = r.bearing_rel_deg;
-        df_last_conf        = r.conf_db;
-        df_last_snr         = r.snr_db;
-        df_last_pwr         = r.power_dbfs;
-        if(f.has_spec)
-            for(int i = 0; i < 360; i++) df_last_spectrum[i] = -0.5f * (float)spec_q[i];
-    }
+    // 마지막 성공 측정의 채널 번호 (DF 상태 패킷 meas_dnum).
+    df_last_dnum = r.dnum;
 }
 
 #ifdef BEWE_HEADLESS

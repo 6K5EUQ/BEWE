@@ -65,7 +65,6 @@ bool acars_db_load(const char* path){
     return true;
 }
 
-bool acars_db_ready(){ return g_ready; }
 
 const char* acars_db_type(const char* reg){
     const uint8_t* r=find(reg); if(!r) return "";

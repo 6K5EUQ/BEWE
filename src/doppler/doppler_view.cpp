@@ -66,7 +66,6 @@ std::string hhmmss(double t){
 }
 
 // 좌측정렬 셀. 열 폭을 넘치면 잘라 쓰고 hover 로 전체 이름을 준다 (이름은 데이터다).
-// modview::cell_left 를 안 고치는 이유: acars/ais/wifi 가 같이 쓰는 헬퍼다.
 void cell_name(const char* s){
     const float av = ImGui::GetContentRegionAvail().x;
     if(ImGui::CalcTextSize(s).x <= av){ ImGui::TextUnformatted(s); return; }
@@ -136,7 +135,6 @@ static bool tle_wait_expired(){
     return !g_want_tle.empty() && g_want_since > 0.0
         && (ImGui::GetTime() - g_want_since) > kTleWaitSec;
 }
-bool tle_pending(){ return !g_want_tle.empty(); }
 void note_tle_arrived(const std::string& filename){
     if(!g_want_tle.empty() && filename == g_want_tle){ g_want_tle.clear(); g_want_since = 0.0; }
 }
@@ -374,7 +372,7 @@ float draw_panel(const HistReader& R, float h){
     if(st.st == DopplerScan::State::Failed && !st.err.empty())
         ImGui::TextColored(ImVec4(0.95f,0.4f,0.35f,1), "%s", st.err.c_str());
     if(R.is_live())
-        ImGui::TextDisabled("Recording still running - box a signal with Ctrl+drag, then REFINE");
+        ImGui::TextDisabled("Recording still running");
 
     // ── 트랙 목록 ────────────────────────────────────────────────────────
     // 이건 위성을 찾는 기능이다. 지상 신호로 표를 채우면 정작 위성이 묻힌다 (실측:

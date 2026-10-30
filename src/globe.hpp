@@ -47,8 +47,6 @@ public:
     // satellites). Returns false if hidden by earth horizon or behind camera.
     bool project_world(float x, float y, float z, float& sx, float& sy) const;
 
-    float get_zoom() const { return zoom_; }
-
 private:
     // OpenGL objects
     GLuint prog_sphere_ = 0;

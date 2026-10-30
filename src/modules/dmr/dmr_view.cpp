@@ -1,5 +1,5 @@
 // ── DMR 모듈 GUI: DEMOD 데이터 뷰 (공용 modview 컴포넌트) ───────────────────
-// 상단 LIVE 줄(지금 말하는 통화) / 좌 TG 목록(60분 활동 막대) / 우 선택 TG 의 통화(화자별 색)
+// 좌 주파수 그룹 목록(KST 하루 활동 막대) / 우 선택 그룹의 통화(화자별 색)
 // / 하단 선택 통화 세부.
 #include "dmr_module.hpp"
 #include "../modview.hpp"
@@ -32,7 +32,6 @@ const ImVec4 C_ENC  (0.95f,0.55f,0.30f,1.f);
 const ImVec4 C_EMG  (1.00f,0.35f,0.35f,1.f);
 const ImVec4 C_DATA (0.35f,0.82f,0.86f,1.f);
 const ImVec4 C_WARN (0.90f,0.80f,0.35f,1.f);
-constexpr int64_t GAP_MS   = 2000;        // 같은 통화로 묶는 연속 버스트 간격
 constexpr int64_t LIVE_MS  = 12000;       // 종료 신호 없이 이 안에 레코드 → 통화 중 (HOST dedup 10s 고려)
 constexpr int64_t DAY_MS   = 24*60*60*1000;  // 활동 막대 창 (KST 하루)
 constexpr int64_t KST_MS   = 9*60*60*1000;
@@ -86,7 +85,7 @@ bool match(const DmrRecord& m, const char* f){
     return modview::ci_find(ts,f)||modview::ci_find(src,f)||modview::ci_find(dst,f)
         || modview::ci_find(cc,f)||modview::ci_find(ty,f)||modview::ci_find(m.station,f);
 }
-// ── 통화 세션: 같은 (dst,src,slot) 연속 버스트(gap<2s)를 한 통화로 접음 ──
+// ── 통화 세션: 통화 종료 요약 레코드 1건 (rec_id) = 통화 1건 ──
 struct Sess {
     uint32_t tg=0, src=0; int slot=0, cc=-1, ctype=-1;
     int64_t  up=0, down=0;

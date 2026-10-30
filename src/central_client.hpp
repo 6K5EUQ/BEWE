@@ -17,7 +17,7 @@
 //   open_room() → relay에 연결, HOST_OPEN 전송 → central_fd 반환
 //   이후 relay_fd는 MUX 스트림: JOIN패킷이 [MuxHdr+BEWE]로 들어오고
 //   HOST→JOIN 전송도 [MuxHdr+BEWE]로 내보냄
-//   NetServer 대신 RelayNetAdapter가 이 fd를 읽어 각 JOIN 가상소켓에 라우팅
+//   start_mux_adapter() 가 이 fd를 읽어 각 JOIN 가상소켓(socketpair)에 라우팅 → NetServer::inject_fd
 //
 // JOIN 모드:
 //   join_room() → relay에 연결, JOIN_ROOM 전송 → central_fd 반환
@@ -61,8 +61,7 @@ public:
                   float lat, float lon, uint8_t host_tier);
 
     // MUX 스트림을 읽어 각 JOIN의 가상 socketpair에 라우팅하는 어댑터 시작
-    // NetServer는 accept_fd(je->local_fd)로 JOIN 연결을 수락함
-    // on_new_join(local_fd): 새 JOIN 연결 시 호출 → NetServer에 inject
+    // on_new_join(local_fd): 새 JOIN 연결 시 호출 → NetServer::inject_fd 로 주입
     void start_mux_adapter(int central_fd,
                            std::function<void(int local_fd)> on_new_join,
                            std::function<uint8_t()> user_count_fn,
@@ -86,7 +85,6 @@ public:
     std::atomic<uint64_t> stat_tx_audio_bytes{0};
     std::atomic<uint64_t> stat_tx_hb_bytes{0};
     std::atomic<uint64_t> stat_tx_file_bytes{0};  // IQ_CHUNK / DB_SAVE_* / DB_DL_* 등 파일 전송
-    std::atomic<uint64_t> stat_tx_hist_bytes{0};  // LWF_LIVE_ROW (HIST 실시간 스트림)
     std::string           stat_room_id;
 
     // HOST→중앙서버 broadcast (conn_id=0xFFFF, 1회 전송 → 중앙서버가 N명에게 fan-out)
@@ -112,8 +110,6 @@ public:
                  || bt == BEWE_TYPE_MISSION_FILE_PUSH_DATA
                  || bt == BEWE_TYPE_MISSION_FILE_DL_DATA)
                 stat_tx_file_bytes.fetch_add(tot, std::memory_order_relaxed);
-            else if(bt == BEWE_TYPE_LWF_LIVE_ROW)
-                stat_tx_hist_bytes.fetch_add(tot, std::memory_order_relaxed);
         }
         enqueue_central(&mh, CENTRAL_MUX_HDR_SIZE, bewe_pkt, bewe_len, no_drop);
     }
@@ -188,19 +184,14 @@ private:
     std::function<void()> on_central_disconnect_;  // mux_loop 종료 시 호출
     std::function<void(const uint8_t*, size_t)> on_central_ch_sync_;  // 릴레이 재작성 CHANNEL_SYNC
     std::function<void(const char*, const char*)> on_central_chat_;   // 중앙서버 전역 채팅 수신
-    std::function<void(const uint8_t*, size_t)> on_central_op_list_;  // 릴레이 OP_LIST → HOST UI 갱신
     std::function<void(const uint8_t*, size_t)> on_central_db_list_; // Central DB 파일 목록
     std::function<void(const uint8_t*, size_t)> on_central_db_dl_data_; // Central DB 다운로드 데이터
     std::function<void(const uint8_t*, size_t)> on_central_db_dl_info_; // Central DB 다운로드 .info
     std::function<void(const uint8_t*, size_t)> on_central_sched_sync_;  // Central 저장 예약 리스트 복원
-    std::function<void(const uint8_t*, size_t)> on_central_emitter_list_;
-    std::function<void(const uint8_t*, size_t)> on_central_sighting_list_;
     std::function<void(uint16_t)>               on_central_conn_open_;   // 새 JOIN 도착 알림 (cid)
     std::function<void(const uint8_t*, size_t)> on_central_module_pipe_;  // MODULE_PIPE (0x58) Central→HOST
-    // Mission File archive (Central → HOST): PUSH_ACK / LIST / DL_DATA
+    // Mission File archive (Central → HOST): PUSH_ACK
     std::function<void(const uint8_t*, size_t)> on_central_mf_push_ack_;
-    std::function<void(const uint8_t*, size_t)> on_central_mf_list_;
-    std::function<void(const uint8_t*, size_t)> on_central_mf_dl_data_;
     std::function<void(const uint8_t*, size_t)> on_central_hist_stat_;
 
     void mux_loop(int central_fd,
@@ -210,10 +201,6 @@ public:
     // 릴레이가 보내는 CHANNEL_SYNC(audio_mask 재작성본)를 HOST에서 수신하는 콜백
     void set_on_central_ch_sync(std::function<void(const uint8_t*, size_t)> cb){
         on_central_ch_sync_ = std::move(cb);
-    }
-    // 릴레이가 보내는 OP_LIST를 HOST에서 수신하는 콜백 (JOIN 접속/해제 시 갱신)
-    void set_on_central_op_list(std::function<void(const uint8_t*, size_t)> cb){
-        on_central_op_list_ = std::move(cb);
     }
     void set_on_central_db_list(std::function<void(const uint8_t*, size_t)> cb){
         on_central_db_list_ = std::move(cb);
@@ -227,12 +214,6 @@ public:
     void set_on_central_sched_sync(std::function<void(const uint8_t*, size_t)> cb){
         on_central_sched_sync_ = std::move(cb);
     }
-    void set_on_central_emitter_list(std::function<void(const uint8_t*, size_t)> cb){
-        on_central_emitter_list_ = std::move(cb);
-    }
-    void set_on_central_sighting_list(std::function<void(const uint8_t*, size_t)> cb){
-        on_central_sighting_list_ = std::move(cb);
-    }
     // 새 JOIN이 Central을 통해 접속하면 호출 (Host가 BAND_PLAN_SYNC 푸시 트리거로 사용)
     void set_on_central_conn_open(std::function<void(uint16_t)> cb){
         on_central_conn_open_ = std::move(cb);
@@ -244,14 +225,8 @@ public:
     void set_on_central_mf_push_ack(std::function<void(const uint8_t*, size_t)> cb){
         on_central_mf_push_ack_ = std::move(cb);
     }
-    void set_on_central_mf_list(std::function<void(const uint8_t*, size_t)> cb){
-        on_central_mf_list_ = std::move(cb);
-    }
     void set_on_central_hist_stat(std::function<void(const uint8_t*, size_t)> cb){
         on_central_hist_stat_ = std::move(cb);
-    }
-    void set_on_central_mf_dl_data(std::function<void(const uint8_t*, size_t)> cb){
-        on_central_mf_dl_data_ = std::move(cb);
     }
 
     // status page v2 — host 의 현재 state 를 채워주는 콜백.

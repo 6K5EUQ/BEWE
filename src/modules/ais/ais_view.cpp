@@ -12,7 +12,6 @@
 #include <string>
 #include <vector>
 #include <set>
-#include <deque>
 #include <unordered_map>
 #include <ctime>
 #include <chrono>
@@ -29,7 +28,6 @@ void hms(int64_t ms, char* o){
     time_t t=(time_t)(ms/1000); struct tm tv; KST::to_tm(t,tv);
     strftime(o,12,"%H:%M:%S",&tv);
 }
-// 0 Time 1 MMSI 2 Type 3 Name 4 Lat 5 Lon 6 SOG 7 COG 8 Info
 bool match(const AisRecord& m, const char* f){
     if(!f||!f[0]) return true;
     char ts[12]; hms(m.t_ms,ts);
@@ -38,19 +36,6 @@ bool match(const AisRecord& m, const char* f){
     return modview::ci_find(ts,f)||modview::ci_find(mm,f)||modview::ci_find(ty,f)
         || modview::ci_find(m.name,f)||modview::ci_find(m.callsign,f)||modview::ci_find(m.station,f)
         || modview::ci_find(ais_mid_country(m.mmsi),f)||modview::ci_find(ais_navstatus(m.nav_status),f);
-}
-int col_cmp(int c, const AisRecord& a, const AisRecord& b){
-    switch(c){
-        case 0:  return a.t_ms<b.t_ms?-1:(a.t_ms>b.t_ms?1:0);
-        case 1:  return a.mmsi<b.mmsi?-1:(a.mmsi>b.mmsi?1:0);
-        case 2:  return a.msg_type-b.msg_type;
-        case 3:  return strcmp(a.name,b.name);
-        case 4:  return a.lat<b.lat?-1:(a.lat>b.lat?1:0);
-        case 5:  return a.lon<b.lon?-1:(a.lon>b.lon?1:0);
-        case 6:  return a.sog<b.sog?-1:(a.sog>b.sog?1:0);
-        case 7:  return a.cog<b.cog?-1:(a.cog>b.cog?1:0);
-        default: return a.nav_status-b.nav_status;
-    }
 }
 std::string msg_key(const AisRecord& m){
     char b[48]; snprintf(b,sizeof(b),"%lld|%u|%d",(long long)m.t_ms,m.mmsi,m.msg_type);
@@ -64,9 +49,8 @@ void info_str(const AisRecord& m, char* o, size_t n){
     else if(m.callsign[0]) snprintf(o,n,"%s",m.callsign);
     else o[0]=0;
 }
-// MMSI별 최신 head + 항적 꼬리 (지도용)
+// 항적 점 (지도용)
 struct TrailPt { float lat, lon; int64_t t_ms; };   // t_ms 는 int64 (float 로 epoch 분 저장 시 ULP≈4분 → prune 오작동)
-struct AisTrack { AisRecord head; std::deque<TrailPt> trail; int ship_type=0; char name[24]={0}; };
 // ── MMSI 그룹 (표: 동일 MMSI 묶음, 최신값 + Up/Down/Cnt) ──
 struct AisGrp {
     uint32_t mmsi;
@@ -110,8 +94,6 @@ int64_t kst_day_base_ms(int y,int mo,int d){
     time_t utc = timegm(&tv);                     // 그 날짜 00:00 을 UTC 로 해석
     return ((int64_t)utc - 9*3600) * 1000;        // KST(UTC+9) 자정 = UTC-9h
 }
-// 재생용 위치 표본 (MMSI별 시간순)
-struct PosPt { int64_t t; float lat, lon, cog, hdg, sog; };
 } // anonymous
 
 void draw_content(FFTViewer& v, bool just_opened){
@@ -274,7 +256,7 @@ void draw_content(FFTViewer& v, bool just_opened){
     int64_t lo_ms = day_base + (int64_t)(tl_a*60000.0f);
     int64_t hi_ms = day_base + (int64_t)(hi_min*60000.0f);
 
-    // 세부패널 제거 — 표/지도 모두 body_h(헤더 아래, 플레이백 켜지면 하단 TL_H 뺀) 전체 높이 사용
+    // 표/지도 모두 body_h(헤더 아래, 플레이백 켜지면 하단 TL_H 뺀) 전체 높이 사용
     float upper_h = body_h; if(upper_h<80) upper_h=80;   // 표 높이
     float map_h   = body_h + 2.f; if(map_h<80) map_h=80; // 지도 높이 (기존과 동일 오프셋 유지)
 
@@ -292,10 +274,8 @@ void draw_content(FFTViewer& v, bool just_opened){
     static std::vector<float>   sel_tr;                  // lat,lon 인터리브
     static std::vector<int64_t> sel_trt;                 // 점별 수신시각(ms)
     static uint32_t c_tr_mmsi=0; static uint64_t c_tr_gen=~0ull; static int64_t c_tr_ms=0;
-    // (지도 pts 는 아래 grps/mlatest/mtrail 집계 직후 "지도 오버레이 빌드" 블록에서 채움)
 
     // ── MMSI 그룹 집계 (표: 동일 MMSI 묶음, Up/Down/Cnt + 최신값. 캐시 게이팅) ──
-    // (grps/rx_stations/info_w 선언은 위 "공유 캐시" 블록으로 이동)
     {
         std::lock_guard<std::mutex> lk(mtx);
         static uint64_t c_gen=~0ull; static int64_t c_aggms=0;

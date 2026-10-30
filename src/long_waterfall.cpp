@@ -132,7 +132,7 @@ void close_file_locked(){
         }
     }
 
-    // Finalize: -LIVE → -<HHMM>Z based on close time.
+    // Finalize: -LIVE → -<HHMM> based on close time.
     std::string finalized_path;
     {
         std::lock_guard<std::mutex> lk(g_path_mtx);
@@ -140,8 +140,7 @@ void close_file_locked(){
             auto slash = g_cur_path.find_last_of('/');
             std::string dir  = (slash == std::string::npos) ? "" : g_cur_path.substr(0, slash+1);
             std::string base = (slash == std::string::npos) ? g_cur_path : g_cur_path.substr(slash+1);
-            std::string fin  = build_hist_filename_finalize(base, (uint64_t)time(nullptr),
-                                                             (int)g_hdr_cur.utc_offset_hours);
+            std::string fin  = build_hist_filename_finalize(base, (uint64_t)time(nullptr));
             if(fin != base){
                 std::string final_full = dir + fin;
                 if(rename(g_cur_path.c_str(), final_full.c_str()) == 0){
@@ -187,13 +186,6 @@ void close_file_locked(){
     }
 }
 
-// Returns true if filename ends with .bewehist (new) or .bewewf (legacy).
-static bool is_lwf_filename(const char* n){
-    const char* dot = strrchr(n, '.');
-    if(!dot) return false;
-    return strcmp(dot, ".bewehist") == 0 || strcmp(dot, ".bewewf") == 0;
-}
-
 bool open_new_file(uint64_t cf_hz, uint64_t sr_hz, uint32_t fft_size,
                    uint32_t fft_input_size,
                    float dmin, float dmax,
@@ -212,7 +204,7 @@ bool open_new_file(uint64_t cf_hz, uint64_t sr_hz, uint32_t fft_size,
 
     uint64_t now_utc = (uint64_t)time(nullptr);
     int32_t off_h_now = KST::OFFSET_HOURS;  // KST 강제 (UTC+9)
-    std::string fname = build_hist_filename_live(now_utc, cf_hz, (int)off_h_now, station_name);
+    std::string fname = build_hist_filename_live(now_utc, cf_hz, station_name);
     // 같은 분에 두 번 시작될 가능성 — 충돌 회피 suffix
     std::string full = dir + "/" + fname;
     for(int n=2; access(full.c_str(), F_OK)==0 && n<100; ++n){
@@ -623,7 +615,7 @@ void finalize_stale_live_in_dir(const std::string& dir,
         struct stat st{};
         if(stat(full.c_str(), &st) != 0) continue;
         uint64_t end_utc = (uint64_t)st.st_mtime;
-        std::string fin = build_hist_filename_finalize(base, end_utc, 0);
+        std::string fin = build_hist_filename_finalize(base, end_utc);
         if(fin == base) continue;
         std::string new_full = dir + "/" + fin;
         // 충돌 회피: 같은 이름 이미 있으면 _2, _3 ... suffix
@@ -653,28 +645,20 @@ void finalize_stale_live_all(){
         auto s = cur.find_last_of('/');
         cur_base = (s == std::string::npos) ? cur : cur.substr(s+1);
     }
-    finalize_stale_live_in_dir(BEWEPaths::hist_host_dir(), cur_base);
     finalize_stale_live_in_dir(BEWEPaths::hist_join_dir(), cur_base);
-    finalize_stale_live_in_dir(BEWEPaths::hist_live_dir(), cur_base);
     // 활성 미션 hist 디렉토리
     if(g_v){
         std::string md = g_v->active_hist_dir();
         if(!md.empty()) finalize_stale_live_in_dir(md, cur_base);
     }
     // 모든 미션 디렉토리 (지난 미션의 stale LIVE도 정리)
-    // v3.20.0 layout: missions/<station>/<year>/<code>/hist/ — 3 단계 루프.
+    // layout: missions/<station>/<year>/<code>/hist/ — 3 단계 루프.
     DIR* dr = opendir(BEWEPaths::missions_root().c_str());
     if(!dr) return;
     struct dirent* de;
     while((de = readdir(dr)) != nullptr){
         const char* sname = de->d_name;
         if(!sname || sname[0]=='.') continue;
-        // 4자리 숫자(YYYY) 폴더는 legacy — 마이그레이션 안 됐으면 무시.
-        if(strlen(sname) == 4){
-            bool all_digit = true;
-            for(int i=0;i<4;i++) if(sname[i]<'0'||sname[i]>'9'){ all_digit=false; break; }
-            if(all_digit) continue;
-        }
         std::string sdir = BEWEPaths::missions_root() + "/" + sname;
         DIR* ds = opendir(sdir.c_str());
         if(!ds) continue;
@@ -704,82 +688,6 @@ void finalize_stale_live_all(){
         closedir(ds);
     }
     closedir(dr);
-}
-
-void scan_dir_into_list(::PktLwfList& out){
-    memset(&out, 0, sizeof(out));
-    std::string dir = BEWEPaths::hist_host_dir();
-    // Exclude the file currently being recorded — JOINs see it via LIVE_START
-    // (LIVE tab) instead, never as a finished entry in the HOST tab.
-    std::string cur_full = current_file_path();
-    std::string cur_base;
-    if(!cur_full.empty()){
-        size_t s = cur_full.find_last_of('/');
-        cur_base = (s == std::string::npos) ? cur_full : cur_full.substr(s+1);
-    }
-    DIR* d = opendir(dir.c_str());
-    if(!d) return;
-
-    struct Entry {
-        std::string name;
-        uint64_t size, start, cf, sr;
-        uint32_t fft;
-        char     station_name[32];
-        float    station_lat, station_lon;
-    };
-    std::vector<Entry> all;
-    struct dirent* de;
-    while((de = readdir(d)) != nullptr){
-        const char* n = de->d_name;
-        if(!n || n[0]=='.') continue;
-        if(!is_lwf_filename(n)) continue;
-        if(!cur_base.empty() && cur_base == n) continue; // skip active LIVE
-        std::string full = dir + "/" + n;
-        struct stat st{};
-        if(stat(full.c_str(), &st) != 0) continue;
-        if((uint64_t)st.st_size < sizeof(FileHeader)) continue;
-        FILE* fp = fopen(full.c_str(), "rb");
-        if(!fp) continue;
-        FileHeader h{};
-        if(fread(&h, 1, sizeof(h), fp) != sizeof(h) || memcmp(h.magic, "BWWF", 4) != 0
-           || h.version != FILE_VERSION){
-            fclose(fp); continue;
-        }
-        fclose(fp);
-        Entry e{};
-        e.name  = n;
-        e.size  = (uint64_t)st.st_size;
-        e.start = h.start_utc_unix;
-        e.cf    = h.center_freq_hz;
-        e.sr    = h.sample_rate_hz;
-        e.fft   = h.fft_size;
-        memcpy(e.station_name, h.station_name, sizeof(e.station_name));
-        e.station_lat = h.station_lat;
-        e.station_lon = h.station_lon;
-        all.push_back(e);
-    }
-    closedir(d);
-
-    // Newest first
-    std::sort(all.begin(), all.end(),
-              [](const Entry& a, const Entry& b){ return a.start > b.start; });
-    if(all.size() > MAX_LWF_FILES) all.resize(MAX_LWF_FILES);
-
-    out.count = (uint16_t)all.size();
-    for(size_t i=0; i<all.size(); i++){
-        LwfFileEntry& e = out.entries[i];
-        memset(&e, 0, sizeof(e));
-        strncpy(e.filename, all[i].name.c_str(), sizeof(e.filename)-1);
-        e.size_bytes     = all[i].size;
-        e.start_utc      = all[i].start;
-        e.center_freq_hz = all[i].cf;
-        e.sample_rate_hz = all[i].sr;
-        e.fft_size       = all[i].fft;
-        e.num_rows       = (uint32_t)((all[i].size - sizeof(FileHeader)) / std::max<uint64_t>(1, all[i].fft));
-        memcpy(e.station_name, all[i].station_name, sizeof(e.station_name));
-        e.station_lat    = all[i].station_lat;
-        e.station_lon    = all[i].station_lon;
-    }
 }
 
 } // namespace LongWaterfall

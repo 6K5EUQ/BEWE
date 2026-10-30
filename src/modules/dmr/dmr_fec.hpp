@@ -17,9 +17,6 @@ namespace dmr {
 inline uint32_t bits_to_uint(const uint8_t* b, int n){      // MSB-first
     uint32_t v=0; for(int i=0;i<n;i++) v=(v<<1)|(b[i]&1); return v;
 }
-inline void uint_to_bits(uint32_t v, uint8_t* b, int n){    // MSB-first
-    for(int i=0;i<n;i++) b[n-1-i]=(v>>i)&1;
-}
 
 // ════════════════════════ Hamming 계열 (단일오류정정, d=3) ════════════════════
 // 패리티 방정식(ETSI Annex B). 각 코드는 [데이터 | 패리티] 체계적 배치.

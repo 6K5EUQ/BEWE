@@ -192,8 +192,7 @@ ssh <새 기지> 'chmod +x ~/krakensdr_doa/bewe_df_*.sh'
 **DAQ 유닛 이름은 고정 규칙이다** — BEWE 가 station 이름에서 하이픈·언더바를 빼고
 소문자로 만든 `bewe-<station>-daq` 를 찾는다 (`cli_host.cpp` `kraken_daq_unit`).
 예: `DGS-N` → `bewe-dgsn-daq.service`. 이름이 다르면 `/rx stop`·`/chassis 1 reset`
-이 DAQ 를 못 찾는다. 검증본: `assets/systemd/bewe-dgsx-daq.service`,
-`assets/systemd/bewe-dgsx.service` (계정·station·위치번호는 바꿔 쓴다).
+이 DAQ 를 못 찾는다. BEWE 유닛은 `scripts/install-station-unit.sh` 로 설치한 뒤 (b) 처럼 고친다.
 
 **(a) DAQ 유닛** — `/etc/systemd/system/bewe-<station>-daq.service`
 

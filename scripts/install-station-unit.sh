@@ -1,30 +1,53 @@
 #!/bin/bash
-# BEWE 기지 systemd 유닛 설치 — screen 기동을 대체한다.
+# BEWE 기지 systemd 유닛 설치.
 #
 # 왜 필요한가
 # -----------
-# screen 으로 띄운 기지는 (a) 프로세스가 죽으면 (b) 머신이 재부팅되면 사람이 SSH 로
-# 붙어 다시 띄워야 한다. /powercycle partial(프로세스 재시작)·full(머신 재부팅)은
+# 기지는 무인이라 (a) 프로세스가 죽거나 (b) 머신이 재부팅되면 스스로 다시 떠야
+# 한다. /powercycle partial(프로세스 재시작)·full(머신 재부팅)은
 # "죽은 뒤 누가 다시 띄우는가"가 보장돼야 성립하므로, systemd 없이 그 명령을 쓰면
 # 기지가 그대로 죽는다.
 #
 # 사용법
-#   sudo scripts/install-station-unit.sh <STATION> <TIER> <PRESET>
+#   sudo scripts/install-station-unit.sh <STATION> <TIER> <PRESET>       프리셋 기지
+#   sudo scripts/install-station-unit.sh <STATION> <TIER> <LAT> <LON>    임시 기지
 #   예: sudo scripts/install-station-unit.sh DGS-2 1 2
+#       sudo scripts/install-station-unit.sh DGS-T 1 35.1786 128.5553
 #
 # 위치번호(PRESET)는 cli_host.cpp 의 presets[] 순서다:
-#   1=DGS-1  2=DGS-2  3=ETC
+#   1=DGS-1  2=DGS-2
 # 프리셋을 추가/제거하면 이 숫자가 밀린다 — 그때는 이 스크립트 호출부도 같이 고칠 것.
+#
+# 임시 기지는 위치번호 줄 없이 --station-name/--station-lat/--station-lon 으로 뜬다
+# (LAT=북위+, LON=동경+). 위치번호 줄을 흘리면 cli_host 가 그 줄을 명령/채팅으로 읽는다.
 set -euo pipefail
 
-if [ $# -ne 3 ]; then
+if [ $# -ne 3 ] && [ $# -ne 4 ]; then
     echo "usage: $0 <STATION> <TIER> <PRESET>" >&2
+    echo "       $0 <STATION> <TIER> <LAT> <LON>" >&2
     echo "  예: $0 DGS-2 1 2" >&2
+    echo "      $0 DGS-T 1 35.1786 128.5553" >&2
     exit 2
 fi
 
-STATION="$1"; TIER="$2"; PRESET="$3"
+STATION="$1"; TIER="$2"
 STATIONLC="$(echo "$STATION" | tr '[:upper:]' '[:lower:]')"
+if [ $# -eq 3 ]; then
+    PRESET="$3"
+    PRESETLINE="${PRESET}\\\\n"
+    ARGS=""
+    DESC="preset=$PRESET"
+else
+    LAT="$3"; LON="$4"
+    num='^-?[0-9]+([.][0-9]+)?$'
+    if ! [[ "$LAT" =~ $num && "$LON" =~ $num ]]; then
+        echo "install-station-unit: LAT/LON 은 숫자 (예: 35.1786 128.5553)" >&2
+        exit 2
+    fi
+    PRESETLINE=""
+    ARGS=" --station-name=$STATION --station-lat=$LAT --station-lon=$LON"
+    DESC="lat=$LAT lon=$LON"
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "install-station-unit: root 권한 필요 (sudo 로 실행)" >&2
@@ -49,7 +72,8 @@ UNIT=/etc/systemd/system/bewe-station.service
 sed -e "s|@STATION@|$STATION|g" \
     -e "s|@STATIONLC@|$STATIONLC|g" \
     -e "s|@TIER@|$TIER|g" \
-    -e "s|@PRESET@|$PRESET|g" \
+    -e "s|@PRESETLINE@|$PRESETLINE|g" \
+    -e "s|@ARGS@|$ARGS|g" \
     -e "s|@USER@|$RUN_USER|g" \
     -e "s|@HOME@|$RUN_HOME|g" \
     -e "s|@FIFO@|$FIFO|g" \
@@ -87,7 +111,7 @@ systemctl daemon-reload
 systemctl enable bewe-station.service
 
 echo "installed: $UNIT"
-echo "  station=$STATION tier=$TIER preset=$PRESET user=$RUN_USER"
+echo "  station=$STATION tier=$TIER $DESC user=$RUN_USER"
 echo "  fifo=$FIFO  log=/var/log/bewe-${STATIONLC}.log"
 echo
 echo "기동:  sudo systemctl start bewe-station"

@@ -55,8 +55,8 @@ static_assert(sizeof(AmcReqHdr)==28, "AmcReqHdr must be 28 bytes");
 
 struct __attribute__((packed)) AmcResp {     // 총 22B (len 포함)
     // conf 는 0..1 확률 → permille(0..1000) 로 싣는다. u16 범위 안이지만 Python 쪽에서
-    // 반드시 클램프할 것 — AIS 는 백분율*1000 이 u16 을 넘겨 struct.pack 이 죽고
-    // 데몬 select 루프 전체가 내려앉은 적이 있다 (2026-07-07).
+    // 반드시 클램프할 것 — u16 을 넘기면 struct.pack 이 죽고 데몬 select 루프
+    // 전체가 내려앉는다.
     uint32_t len; uint32_t magic; uint16_t ver; uint16_t type;
     uint8_t status; uint8_t cls; uint8_t cls2; uint8_t ncls;
     uint16_t conf_permille; uint16_t conf2_permille; uint16_t model_ver;
@@ -168,7 +168,7 @@ static bool sock_connect(int64_t deadline){
 
 // ── 실측 IQ 덤프 (기본 꺼짐, BEWE_AMC_CAP=1 로 켠다) ────────────────────────
 // 합성으로만 학습한 모델이 실제 전파에서 무너질 때, 추측 대신 그 입력을 그대로
-// 들여다보기 위한 것이다 (BEAE/amc/amc_ai/realcap.py 가 읽는다). 파일 포맷은
+// 들여다보기 위한 것이다 (BEAE/amc/amc_ai/capview.py 가 읽는다). 파일 포맷은
 // 요청 헤더와 같은 28B + f32 IQ[2n] — 소켓으로 보낸 것과 바이트 동일하다.
 static std::mutex g_cap_mtx;
 static void cap_append(const AmcReqHdr& h, const float* iq, int n){

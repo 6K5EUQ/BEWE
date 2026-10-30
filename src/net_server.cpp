@@ -84,7 +84,7 @@ bool NetServer::start(int port){
     sockaddr_in addr{};
     addr.sin_family      = AF_INET;
     // 루프백 전용. JOIN 은 이 TCP 리스너로 붙지 않는다 — Central 경유가 유일 경로이고
-    // (central_client.cpp:425) 그쪽은 AF_UNIX socketpair 를 inject_fd() 로 주입한다.
+    // (central_client.cpp relay 루프) 그쪽은 AF_UNIX socketpair 를 inject_fd() 로 주입한다.
     // NetClient 에는 host/port 로 connect 하는 메서드 자체가 없다(connect_fd(int fd) 뿐).
     // INADDR_ANY 였을 때 3기지가 무인증 제어 포트를 LAN·공인망에 열어두고 있었다.
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -308,29 +308,12 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
                 if(cb.on_set_ch_mode)
                     cb.on_set_ch_mode(c->name, cmd->set_ch_mode.idx, cmd->set_ch_mode.mode);
                 break;
-            case CmdType::SET_CH_AUDIO:
-                if(cb.on_set_ch_audio)
-                    cb.on_set_ch_audio(cmd->set_ch_audio.idx, cmd->set_ch_audio.mask);
-                break;
-            case CmdType::START_REC:
-                if(cb.on_start_rec) cb.on_start_rec(cmd->start_rec.ch_idx);
-                break;
-            case CmdType::STOP_REC:
-                if(cb.on_stop_rec) cb.on_stop_rec();
-                break;
-            case CmdType::SET_CH_PAN:
-                if(cb.on_set_ch_pan)
-                    cb.on_set_ch_pan(cmd->set_ch_pan.idx, cmd->set_ch_pan.pan);
-                break;
             case CmdType::SET_SQ_THRESH:
                 if(cb.on_set_sq_thresh)
                     cb.on_set_sq_thresh(cmd->set_sq_thresh.idx, cmd->set_sq_thresh.thr);
                 break;
             case CmdType::SET_AUTOSCALE:
                 if(cb.on_set_autoscale) cb.on_set_autoscale();
-                break;
-            case CmdType::DF_SET_SNR:
-                if(cb.on_df_set_snr) cb.on_df_set_snr((int)cmd->df_set_snr.snr_db);
                 break;
             case CmdType::DF_MEASURE:
                 // origin 은 PktCmd 의 고정 크기 유니온 안이라 구 JOIN 도 0
@@ -358,14 +341,6 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
             case CmdType::TOGGLE_TM_IQ:
                 if(cb.on_toggle_tm_iq) cb.on_toggle_tm_iq();
                 break;
-            case CmdType::SET_CAPTURE_PAUSE:
-                if(cb.on_set_capture_pause)
-                    cb.on_set_capture_pause(cmd->set_capture_pause.pause != 0);
-                break;
-            case CmdType::SET_SPECTRUM_PAUSE:
-                if(cb.on_set_spectrum_pause)
-                    cb.on_set_spectrum_pause(cmd->set_spectrum_pause.pause != 0);
-                break;
             case CmdType::REQUEST_REGION:
                 if(cb.on_request_region)
                     cb.on_request_region(c->op_index, c->name,
@@ -386,12 +361,6 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
             case CmdType::RX_START:
                 if(cb.on_rx_start) cb.on_rx_start(c->name);
                 break;
-            case CmdType::START_IQ_REC:
-                if(cb.on_start_iq_rec) cb.on_start_iq_rec(c->op_index, c->name, cmd->start_iq_rec.idx);
-                break;
-            case CmdType::STOP_IQ_REC:
-                if(cb.on_stop_iq_rec) cb.on_stop_iq_rec(c->op_index, c->name, cmd->stop_iq_rec.idx);
-                break;
             case CmdType::SET_FFT_SIZE:
                 if(cb.on_set_fft_size) cb.on_set_fft_size(c->name, cmd->set_fft_size.size);
                 break;
@@ -400,16 +369,6 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
                 break;
             case CmdType::SET_ANTENNA:
                 if(cb.on_set_antenna) cb.on_set_antenna(c->name, cmd->set_antenna.antenna);
-                break;
-            case CmdType::ADD_SCHED:
-                if(cb.on_add_sched) cb.on_add_sched(c->op_index, c->name,
-                    cmd->add_sched.start_time, cmd->add_sched.duration_sec,
-                    cmd->add_sched.freq_mhz, cmd->add_sched.bw_khz,
-                    cmd->add_sched.target);
-                break;
-            case CmdType::REMOVE_SCHED:
-                if(cb.on_remove_sched) cb.on_remove_sched(c->op_index, c->name,
-                    cmd->remove_sched.start_time, cmd->remove_sched.freq_mhz);
                 break;
             case CmdType::SET_HW:
                 if(cb.on_set_hw) cb.on_set_hw(c->name, cmd->set_hw.name);
@@ -469,7 +428,6 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
         break;
     }
 
-    // ── Band plan: any client (LAN-direct or relay-injected) → host ──────
     case PacketType::DF_CONFIG: {
         if(!c->authed || len < sizeof(PktDfConfig)) break;
         if(cb.on_df_set_config) cb.on_df_set_config(*reinterpret_cast<const PktDfConfig*>(payload));
@@ -509,25 +467,6 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
         break;
     }
 
-    case PacketType::LWF_LIST_REQ: {
-        if(!c->authed) break;
-        if(cb.on_lwf_list_req) cb.on_lwf_list_req(c->op_index, c->name);
-        break;
-    }
-    case PacketType::LWF_DL_REQ: {
-        if(!c->authed || len < sizeof(PktLwfDlReq)) break;
-        auto* req = reinterpret_cast<const PktLwfDlReq*>(payload);
-        if(cb.on_lwf_dl_req) cb.on_lwf_dl_req(c->op_index, c->name, req->filename);
-        break;
-    }
-    // LWF_LIVE_REQ (v4.6.0 제거): JOIN STREAM opt-in 기능 폐기. 구버전 JOIN이 보내도 silently drop.
-    case PacketType::LWF_DELETE_REQ: {
-        if(!c->authed || len < sizeof(PktLwfDlReq)) break;
-        auto* req = reinterpret_cast<const PktLwfDlReq*>(payload);
-        if(cb.on_lwf_delete_req) cb.on_lwf_delete_req(c->op_index, c->name, req->filename);
-        break;
-    }
-
     case PacketType::MISSION_START: {
         printf("[NetServer] MISSION_START recv: op=%u name='%s' authed=%d cb=%d\n",
                c->op_index, c->name, (int)c->authed, cb.on_mission_start ? 1 : 0);
@@ -552,7 +491,6 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
         if(cb.on_mission_delete) cb.on_mission_delete(c->op_index, c->name, *req);
         break;
     }
-    // MISSION_UPDATE 제거 — 자동 캡처 모델에서 운영자 편집 필드 없음.
 
     case PacketType::MODULE_PIPE: {
         if(!c->authed || len < sizeof(PktModulePipe)) break;
@@ -821,7 +759,7 @@ void NetServer::broadcast_sched_sync(const PktSchedSync& sync){
         cb.on_relay_broadcast(pkt.data(), pkt.size(), false);
 }
 
-// ── Broadcast mission snapshot → all clients (LAN + relay) ─────────────
+// ── Broadcast mission snapshot → all clients (relay) ───────────────────
 // Central은 이 패킷을 가로채 station 캐시 + missions.json 영속화 (D5).
 void NetServer::broadcast_mission_sync(const PktMissionSync& sync){
     auto pkt = make_packet(PacketType::MISSION_SYNC, &sync, sizeof(sync));
@@ -829,7 +767,7 @@ void NetServer::broadcast_mission_sync(const PktMissionSync& sync){
         cb.on_relay_broadcast(pkt.data(), pkt.size(), true /*no_drop*/);
 }
 
-// ── Broadcast module pipe payload (HOST → all JOINs, LAN + relay) ────────
+// ── Broadcast module pipe payload (HOST → all JOINs, relay) ─────────────
 // payload = PktModulePipe + data. 모듈 상태/라이브/파일청크 공용 (no_drop).
 void NetServer::broadcast_module_pipe(const void* payload, uint32_t len){
     auto pkt = make_packet(PacketType::MODULE_PIPE, payload, len);
@@ -837,10 +775,9 @@ void NetServer::broadcast_module_pipe(const void* payload, uint32_t len){
         cb.on_relay_broadcast(pkt.data(), pkt.size(), true /*no_drop*/);
 }
 
-// ── Broadcast band plan (HOST → all JOINs, LAN + relay) ──────────────────
+// ── Broadcast band plan (HOST → all JOINs, relay) ───────────────────────
 // Host owns ~/BEWE/band_plan.json. Whenever state changes, host calls this.
-// LAN-direct JOINs receive via per-client enqueue; relay-side JOINs receive
-// via on_relay_broadcast (Central fans out to N joins).
+// JOINs receive via on_relay_broadcast (Central fans out to N joins).
 void NetServer::broadcast_band_plan(const PktBandPlan& bp){
     auto pkt = make_packet(PacketType::BAND_PLAN_SYNC, &bp, sizeof(bp));
     if(cb.on_relay_broadcast && has_relay())
@@ -865,15 +802,15 @@ void NetServer::broadcast_chat(const char* from, const char* msg){
 
 // ── Broadcast heartbeat ───────────────────────────────────────────────────
 void NetServer::broadcast_heartbeat(uint8_t host_state, uint8_t sdr_temp_c, uint8_t sdr_state, uint8_t iq_on,
-                                    uint8_t host_cpu_pct, uint8_t host_ram_pct, uint8_t host_cpu_temp_c,
+                                    uint8_t host_cpu_pct, uint8_t host_cpu_temp_c,
                                     const char* antenna, const char* sdr_kind, uint8_t host_bat_pct,
-                                    uint32_t host_up_x100, uint8_t host_bat_ac, uint8_t df_state,
-                                    int8_t df_snr_thr, uint8_t uplink_kind, uint8_t uplink_bars,
+                                    uint32_t host_up_x100, uint8_t df_state,
+                                    uint8_t uplink_kind, uint8_t uplink_bars,
                                     uint8_t fpga_state){
     PktHeartbeat hb{}; hb.host_state = host_state; hb.sdr_temp_c = sdr_temp_c; hb.sdr_state = sdr_state; hb.iq_on = iq_on;
-    hb.host_cpu_pct = host_cpu_pct; hb.host_ram_pct = host_ram_pct; hb.host_cpu_temp_c = host_cpu_temp_c;
-    hb.host_bat_pct = host_bat_pct; hb.host_up_x100 = host_up_x100; hb.host_bat_ac = host_bat_ac;
-    hb.df_state = df_state; hb.df_snr_thr = df_snr_thr;
+    hb.host_cpu_pct = host_cpu_pct; hb.host_cpu_temp_c = host_cpu_temp_c;
+    hb.host_bat_pct = host_bat_pct; hb.host_up_x100 = host_up_x100;
+    hb.df_state = df_state;
     hb.uplink_kind = uplink_kind; hb.uplink_bars = uplink_bars;
     hb.fpga_state = fpga_state;
     if(antenna)  strncpy(hb.antenna,  antenna,  sizeof(hb.antenna)-1);
@@ -968,7 +905,7 @@ void NetServer::broadcast_operator_list(){
     }
 }
 
-// ── Get operators (for UI) ────────────────────────────────────────────────
+// ── Broadcast WF event ────────────────────────────────────────────────────
 void NetServer::broadcast_wf_event(int32_t fft_offset, int64_t wall_time,
                                     uint8_t type, const char* label){
     PktWfEvent ev{};
@@ -1082,25 +1019,7 @@ void NetServer::broadcast_iq_progress(const PktIqProgress& prog){
     }
 }
 
-
-void NetServer::broadcast_db_list(const std::vector<DbFileEntry>& entries){
-    uint16_t cnt = (uint16_t)std::min(entries.size(), (size_t)UINT16_MAX);
-    size_t payload_size = sizeof(PktDbList) + cnt * sizeof(DbFileEntry);
-    std::vector<uint8_t> payload(payload_size, 0);
-    auto* hdr = reinterpret_cast<PktDbList*>(payload.data());
-    hdr->count = cnt;
-    if(cnt > 0)
-        memcpy(payload.data() + sizeof(PktDbList), entries.data(), cnt * sizeof(DbFileEntry));
-    auto pkt = make_packet(PacketType::DB_LIST, payload.data(), (uint32_t)payload_size);
-    // Central relay JOINs에는 Central이 직접 전송하므로, on_relay_broadcast 호출 안 함
-    // 직접 접속 JOIN에만 전달
-    std::lock_guard<std::mutex> lk(clients_mtx_);
-    for(auto& c : clients_){
-        if(!c->authed || !c->alive.load() || c->is_relay) continue;
-        c->enqueue(pkt, false);
-    }
-}
-
+// ── Get operators (for UI) ────────────────────────────────────────────────
 std::vector<OpEntry> NetServer::get_operators() const {
     std::vector<OpEntry> ops;
     std::lock_guard<std::mutex> lk(clients_mtx_);
@@ -1113,61 +1032,11 @@ std::vector<OpEntry> NetServer::get_operators() const {
     return ops;
 }
 
-// ── Long-Waterfall send (host → single op) ───────────────────────────────
-// 둘 다 send_queue를 우회하고 fd에 직접 send_all로 씀 (send_file_to 패턴).
-// 이유: send_queue는 SEND_QUEUE_MAX 초과 시 drop함. LWF chunk를 큐로 보내면
-// 큰 파일에서 청크가 drop되어 JOIN에서 stream 깨짐 (bad magic).
-
-void NetServer::send_lwf_list_to_op(int op_index, const PktLwfList& list){
-    auto pkt = make_packet(PacketType::LWF_LIST, &list, sizeof(list));
-    std::shared_ptr<ClientConn> target;
-    {
-        std::lock_guard<std::mutex> lk(clients_mtx_);
-        for(auto& cli : clients_)
-            if(cli->authed && cli->alive.load() && cli->op_index==(uint8_t)op_index){
-                target = cli; break;
-            }
-    }
-    if(!target) return;
-    std::lock_guard<std::mutex> wlk(target->fd_write_mtx);
-    send_all(target->fd, pkt.data(), pkt.size());
-}
-
-// ── LIVE 스트리밍 broadcast (v4.6.0): Central archive 전용 ───────────────
-// 직접 fan-out 대상 (LAN 직결 JOIN) 은 제거됨 — Central 만 on_relay_broadcast 로 수신.
-// Central 측은 archive_hist_on_live_* 로 mirror 파일만 만들고 JOIN 으로 relay 안 함.
+// ── HIST LIVE 시작/종료: Central archive 전용 ────────────────────────────
+// Central 만 on_relay_broadcast 로 수신 — archive_hist_on_live_* 로 아카이브 파일을
+// 열고 닫을 뿐 JOIN 으로 relay 안 한다. 행 자체는 FFT_FRAME 에서 Central 이 만든다.
 void NetServer::broadcast_lwf_live_start(const PktLwfLiveStart& s){
     auto pkt = make_packet(PacketType::LWF_LIVE_START, &s, sizeof(s));
-    if(cb.on_relay_broadcast)
-        cb.on_relay_broadcast(pkt.data(), pkt.size(), true);
-}
-
-// HIST 행 (HOST → Central 아카이브 전용; JOIN 으로는 안 나간다).
-// v13.2: 6bit 팩 + zstd 로 전송 → Central 이 8bit 로 복원해 기록하므로 .bewehist
-// 디스크 포맷은 불변 (기존 뷰어 그대로). 수신측 판별은 길이:
-//   payload_len == fft_size → raw(구 HOST), 그 외 → 6bit+zstd 압축본.
-// (LWF_LIVE_START.fft_size 로 Central 이 행폭을 이미 알고 있어 길이 판별이 성립)
-void NetServer::broadcast_lwf_live_row(const PktLwfLiveRowHdr& hdr,
-                                        const uint8_t* row, uint32_t row_bytes){
-    static const bool u6_on   = fft_u6_enabled();
-    static const bool zstd_on = fft_zstd_enabled();
-    const uint8_t* payload = row;
-    uint32_t       plen    = row_bytes;
-    std::vector<uint8_t> u6buf, comp;
-    if(row_bytes && row && u6_on && zstd_on){
-        u6buf.resize(u6_packed_bytes(row_bytes));
-        u6_pack(row, row_bytes, u6buf.data());
-        comp.resize(ZSTD_compressBound(u6buf.size()));
-        size_t z = ZSTD_compress(comp.data(), comp.size(), u6buf.data(), u6buf.size(), 1);
-        // raw 와 같은 길이면 Central 이 raw 로 오인한다 → 그 경우만 raw 폴백.
-        if(!ZSTD_isError(z) && z < row_bytes && z != row_bytes){
-            payload = comp.data(); plen = (uint32_t)z;
-        }
-    }
-    std::vector<uint8_t> body(sizeof(PktLwfLiveRowHdr) + plen);
-    memcpy(body.data(), &hdr, sizeof(hdr));
-    if(plen && payload) memcpy(body.data() + sizeof(hdr), payload, plen);
-    auto pkt = make_packet(PacketType::LWF_LIVE_ROW, body.data(), (uint32_t)body.size());
     if(cb.on_relay_broadcast)
         cb.on_relay_broadcast(pkt.data(), pkt.size(), true);
 }
@@ -1177,7 +1046,3 @@ void NetServer::broadcast_lwf_live_stop(const PktLwfLiveStop& s){
     if(cb.on_relay_broadcast)
         cb.on_relay_broadcast(pkt.data(), pkt.size(), true);
 }
-
-// (stream_lwf_file_to_op removed — host now uses send_file_to which streams via
-//  FILE_META + FILE_DATA, JOIN's on_get_save_dir routes to long_waterfall_dir.)
-

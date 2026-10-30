@@ -29,7 +29,6 @@ public:
 
     float position_sec() const { return pos_sec_.load(std::memory_order_relaxed); }
     float total_sec()    const { return total_sec_.load(std::memory_order_relaxed); }
-    const std::string& filename() const { return filename_; }
     const std::string& path()     const { return path_; }
 
 private:

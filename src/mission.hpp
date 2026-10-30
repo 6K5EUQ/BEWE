@@ -20,8 +20,8 @@ enum class State : uint8_t {
     CLOSING = 2,   // End/UTC0 트리거 — 진행 중 녹음 finalize
 };
 
-// "A03" 같은 코드 생성. year 인자는 호환성용 (현재 1년 안에서 고유라 사용 안 함).
-inline std::string make_code(int /*year*/, int mon0_11, int mday){
+// "A03" 같은 코드 생성 (1년 안에서 고유).
+inline std::string make_code(int mon0_11, int mday){
     char b[8];
     snprintf(b, sizeof(b), "%c%02d",
              LongWaterfall::mission_letter(mon0_11), mday);

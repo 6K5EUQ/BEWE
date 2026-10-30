@@ -3,7 +3,7 @@
 // 표준: IEEE 802.11-2016 Clause 17. MVP = 6 Mbps(BPSK r=1/2) 비콘.
 // 단계: 패킷검출(L-STF autocorr) → CFO → L-LTF 동기/채널추정 → 심볼 FFT/등화
 //       → L-SIG(Viterbi) → DATA demap/deinterleave/Viterbi/descramble → MPDU/FCS → IE.
-// 헤더 전용 — 오프라인 하니스 + (추후)스트리밍 워커 공용. FFTW3f 필요.
+// 헤더 전용 — 오프라인 하니스 + 스트리밍 워커 공용. FFTW3f 필요.
 #include <vector>
 #include <complex>
 #include <cstdint>
@@ -16,17 +16,12 @@
 namespace wifi_ofdm {
 
 using cf = std::complex<float>;
-static constexpr int FFT=64, CP=16, SYM=80;
 
 // ── L-LTF 주파수영역 시퀀스 (subcarrier -26..+26, DC=0) ────────────────────
 static const int LTF_FREQ[53] = {
  1,1,-1,-1,1,1,-1,1,-1,1,1,1,1,1,1,-1,-1,1,1,-1,1,-1,1,1,1,1,
  0,
  1,-1,-1,1,1,-1,1,-1,1,-1,-1,-1,-1,-1,1,1,-1,-1,1,-1,1,-1,1,1,1,1 };
-
-// pilot subcarrier 인덱스(-26 기준 배열 0..52 에서) 및 기준값
-// 실제 subcarrier: -21,-7,+7,+21
-static inline bool is_pilot(int sc){ return sc==-21||sc==-7||sc==7||sc==21; }
 
 // pilot polarity 시퀀스 p_0..p_126 (scrambler all-ones init). 표준 Table L-1.
 static const int8_t PILOT_POL[127] = {

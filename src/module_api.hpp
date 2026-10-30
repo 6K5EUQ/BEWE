@@ -24,7 +24,6 @@ struct BeweModule {
     const char* id;        // wire id, 7자 이내 ("acars")
     const char* label;     // DEMOD 패널 표시 이름 ("ACARS")
     uint8_t target_modes;  // 적합 채널 demod 모드 비트 (1<<DM_AM 등). 0 = 채널타깃형 아님
-    bool planned;          // true = 예정(placeholder) 모듈: 런처 목록에 비활성 표시, 기능 없음
     // 신호 규격이 요구하는 채널 대역폭 (Hz). 0 = 미지정(사용자가 그린 폭을 그대로 씀).
     // detect 채널이 신호를 잡으면 중심주파수는 검출값으로, **폭은 이 값으로** 필터를 잡는다
     // — 디코더가 원하는 통과대역과 화면의 필터가 어긋나지 않게 하고, 버스트마다 검출 폭이
@@ -124,12 +123,10 @@ void bewe_mod_emit(FFTViewer& v, const char* id, const void* payload, size_t n);
 struct BeweDedup { uint32_t key, tol_hz, win_ms, hold_ms; double f_hz; int64_t t_ms; float score; uint64_t ref; };
 void bewe_mod_emit_dedup(FFTViewer& v, const char* id, const void* payload, size_t n, const BeweDedup& dd);
 
-// ── 채널별 디코드 레이트 통계 (코어 보관, 모듈이 on_data 에서 1건마다 bump) ──
-// key = (id, station_raw, ch). DEMOD 통합 테이블이 행마다 "N/min · 마지막수신" 표시용.
+// ── 채널별 디코드 통계 (코어 보관, 모듈이 on_data 에서 1건마다 bump) ──
+// key = (id, station_raw, ch). 누적 건수 = DEMOD 테이블 Data 컬럼.
 // 와이어 변경 없음 — 레코드가 보이는 곳(HOST 로컬 / Recv 구독 JOIN)에서만 집계.
 void bewe_mod_stat_bump(const char* id, const char* station, int ch, int64_t t_ms);
-void bewe_mod_ch_stat(const char* id, const char* station, int ch, int64_t now_ms,
-                      int& cnt60, int64_t& last_ms);
 // HOST: 채널 ch 에서 도는 디코더의 누적건수 + 동작경과(초) — ChSyncEntry/LOCAL 타깃 채움용
 void bewe_mod_host_ch_decstat(int ch, uint32_t& count, uint32_t& runtime_s);
 // HOST: 채널 ch Holding 진입(true)/이탈(false) — runtime 누적 freeze/resume (디코더 워커가 호출)

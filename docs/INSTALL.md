@@ -102,12 +102,20 @@ cmake --build build-cli -j$(nproc)
 ```
 
 The CLI binary runs without a display server. At startup it reads four lines
-on stdin: operator ID, password, tier, and site preset (`1`=DGS-1, `2`=DGS-2,
-`3`=ETC / manual coordinates). In production these are supplied by the systemd
-unit, which also wires a command FIFO to stdin:
+on stdin: operator ID, password, tier, and site preset (`1`=DGS-1, `2`=DGS-2).
+A temporary station (DGS-T) skips the preset line and takes its position from
+the command line (longitude East-positive):
 
 ```bash
-sudo scripts/install-station-unit.sh <STATION> <TIER> <PRESET>   # e.g. DGS-2 1 2
+./BEWE --station-name=DGS-T --station-lat=35.1786 --station-lon=128.5553
+```
+
+In production these are supplied by the systemd unit, which also wires a
+command FIFO to stdin:
+
+```bash
+sudo scripts/install-station-unit.sh <STATION> <TIER> <PRESET>     # e.g. DGS-2 1 2
+sudo scripts/install-station-unit.sh DGS-T <TIER> <LAT> <LON>      # e.g. DGS-T 1 35.1786 128.5553
 ```
 
 The unit (`bewe-station.service`) runs `~/BEWE/build-cli/BEWE`, reads commands
@@ -190,8 +198,3 @@ After installation, confirm the following:
 | `-DCMAKE_BUILD_TYPE=Release` | Optimized build (default for deployment) |
 | `-DCMAKE_BUILD_TYPE=Debug` | Symbols and asserts for development |
 
----
-
-## 9. Licensing
-
-Contact for licensing inquiries.

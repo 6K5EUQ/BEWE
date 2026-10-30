@@ -1,5 +1,5 @@
 """UDS server: selectors single-thread loop, partial-read accumulation,
-length-prefix framing. Mirror of ais_ai/server.py."""
+length-prefix framing."""
 import collections
 import logging
 import os
@@ -114,8 +114,8 @@ class Server:
                 self._drop(conn, bufs, f"frame error: {e}")
                 return False
             except Exception:
-                # Never let one bad burst kill the loop — that is exactly how the
-                # AIS daemon died silently in 2026-07.
+                # Never let one bad burst kill the loop — an uncaught exception
+                # here takes the whole daemon down silently.
                 log.exception("request handling failed")
                 st, c1, p1, c2, p2, mver, probs = ST_ERROR, NO_CLASS, 0.0, NO_CLASS, 0.0, 0, []
             ms = (time.perf_counter() - t0) * 1000.0

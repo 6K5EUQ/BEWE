@@ -4,12 +4,12 @@
 #include <sys/types.h>
 
 // Tracks a child process spawned by the parent globe to host an
-// independent JOIN/HOST session in a separate OS-level window.
+// independent JOIN session in a separate OS-level window.
 struct ChildSession {
     pid_t       pid = 0;
-    std::string mode;          // "host" or "join"
+    std::string mode;          // "join"
     std::string station_name;  // display name
-    std::string station_id;    // Central room id (JOIN); empty for HOST
+    std::string station_id;    // Central room id
 };
 
 // posix_spawn the same binary with --session-mode flags. Login credentials
@@ -22,7 +22,7 @@ pid_t spawn_session_child(const std::string& mode,
                           float              station_lon);
 
 // Reap any child processes that have exited (non-blocking). Removes them
-// from `sessions` and clears `active_host_pid` if the dead child was HOST.
+// from `sessions`.
 void reap_finished_children(std::vector<ChildSession>& sessions);
 
 // Send SIGTERM to all live children. Used when the parent globe exits.

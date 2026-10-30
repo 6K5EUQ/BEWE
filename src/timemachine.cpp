@@ -59,8 +59,6 @@ void FFTViewer::tm_iq_open(){
     // WAV 헤더 placeholder (n_frames=0, Stop 시 갱신)
     write_rolling_wav_header(tm_iq_fd, sr, 0);
     tm_iq_write_sample=0; tm_iq_flushed_sample=0;
-    tm_iq_chunk_write=0; tm_iq_chunk_sample_start=0;
-    memset(tm_iq_chunk_time,0,sizeof(tm_iq_chunk_time));
     { std::lock_guard<std::mutex> lk(tm_iq_q_mtx); tm_iq_q.clear(); tm_iq_q_bytes=0; tm_iq_free.clear(); }
     tm_iq_dropped_bytes.store(0);
     tm_iq_write_failed.store(false);
@@ -96,7 +94,6 @@ void FFTViewer::tm_iq_close_locked(){
     }
     tm_iq_file_ready=false; tm_iq_write_sample=0; tm_iq_flushed_sample=0;
     { std::lock_guard<std::mutex> lk(tm_iq_q_mtx); tm_iq_free.clear(); }
-    memset(tm_iq_chunk_time,0,sizeof(tm_iq_chunk_time));
     LongWaterfall::request_rotate();   // close current long-waterfall file
 }
 
@@ -150,9 +147,6 @@ void FFTViewer::tm_iq_writer_loop(){
                 break;
             }
             written+=chunk; sample_pos+=chunk;
-            int64_t cur_sec=sample_pos/(int64_t)header.sample_rate;
-            int ci=(int)(cur_sec%(int64_t)TM_IQ_SECS);
-            if(ci!=tm_iq_chunk_write){ tm_iq_chunk_write=ci; tm_iq_chunk_time[ci]=time(nullptr); }
         }
         // 디스크 기록 완료 워터마크 — 읽기 소비자(region/TM replay)는 여기까지만 신뢰
         if(!write_failed)
@@ -308,16 +302,6 @@ bool FFTViewer::tm_rec_start(){
     if(!iq_row_avail[disp_row]){ return false; }
     int fi=selected_ch;
     if(fi<0||!channels[fi].filter_active){ return false; }
-    int64_t samp_offset=(int64_t)((double)header.sample_rate*tm_offset);
-    // 비동기 writer: 디스크 기록 완료 지점(flushed)까지만 읽기 — 큐 적체분(아직
-    // 파일에 없는 최신 구간)을 읽으면 이전 pass 잔재가 나옴.
-    int64_t head = tm_iq_write_sample.load(std::memory_order_relaxed);
-    { int64_t flushed = tm_iq_flushed_sample.load(std::memory_order_acquire);
-      if(flushed > 0 && flushed < head) head = flushed; }
-    int64_t read_pos=head-samp_offset;
-    if(read_pos<0) read_pos=tm_iq_total_samples+read_pos;
-    read_pos=read_pos%tm_iq_total_samples;
-    tm_rec_read_pos=read_pos; tm_rec_active=true;
     start_rec(); return true;
 #endif
 }

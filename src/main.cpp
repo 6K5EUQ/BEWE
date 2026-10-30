@@ -21,10 +21,6 @@ static void install_signal_handlers(){
     sigaction(SIGTERM, &sa, nullptr);
 }
 
-#ifndef BEWE_HEADLESS
-#include "sat_view.hpp"
-#endif
-
 #ifdef BEWE_HOST_BUILD
 #include "df/df_selftest.hpp"   // --df-selftest
 #endif
@@ -59,48 +55,44 @@ static void parse_args(int argc, char** argv){
                 fprintf(stderr, "[BEWE] unknown --sdr '%s' (use bladerf|rtlsdr|pluto|kraken)\n", v.c_str());
             }
             i++;
-        } else if(starts_with(a, "--session-mode=")){
+        } else if(starts_with(a, "--station-name=")){
 #else
+        // GUI 는 JOIN 전용이다. host 세션은 cli_host 가 맡는다.
         if(starts_with(a, "--session-mode=")){
-#endif
             std::string v = a + std::strlen("--session-mode=");
-#ifdef BEWE_HOST_BUILD
-            if(v == "host" || v == "join"){
-#else
-            // GUI 는 JOIN 전용이다. host 세션은 cli_host 가 맡는다.
             if(v == "join"){
-#endif
                 g_session_args.mode_set = true;
                 g_session_args.mode     = v;
             } else {
-#ifdef BEWE_HOST_BUILD
-                fprintf(stderr, "[BEWE] unknown --session-mode '%s' (use host|join)\n", v.c_str());
-#else
                 fprintf(stderr, "[BEWE] unknown --session-mode '%s' (use join)\n", v.c_str());
-#endif
             }
         } else if(starts_with(a, "--station-id=")){
             g_session_args.station_id = a + std::strlen("--station-id=");
         } else if(starts_with(a, "--station-name=")){
+#endif
             g_session_args.station_name = a + std::strlen("--station-name=");
         } else if(starts_with(a, "--station-lat=")){
             g_session_args.station_lat = (float)std::atof(a + std::strlen("--station-lat="));
+            g_session_args.station_loc_set = true;
         } else if(starts_with(a, "--station-lon=")){
             g_session_args.station_lon = (float)std::atof(a + std::strlen("--station-lon="));
+            g_session_args.station_loc_set = true;
         } else if(std::strcmp(a, "--help") == 0 || std::strcmp(a, "-h") == 0){
             fprintf(stderr,
                 "BEWE options:\n"
 #ifdef BEWE_HOST_BUILD
                 "  --sdr bladerf|rtlsdr|pluto|kraken  force a specific SDR backend\n"
                 "  --df-selftest[=verbosity]    run the DF DSP regression suite and exit\n"
-                "  --session-mode=host|join     internal: child-process boot mode\n"
+                "  --station-name=<name>        open a temporary station (skips the location menu)\n"
+                "  --station-lat=<deg>          temporary station latitude (North +)\n"
+                "  --station-lon=<deg>          temporary station longitude (East +)\n"
 #else
                 "  --session-mode=join          internal: child-process boot mode\n"
-#endif
-                "  --station-id=<id>            internal: Central room id (JOIN)\n"
+                "  --station-id=<id>            internal: Central room id\n"
                 "  --station-name=<utf8>        internal: station display name\n"
-                "  --station-lat=<deg>          internal: station latitude (HOST)\n"
-                "  --station-lon=<deg>          internal: station longitude (HOST)\n"
+                "  --station-lat=<deg>          internal: station latitude\n"
+                "  --station-lon=<deg>          internal: station longitude\n"
+#endif
                 "  -h, --help                   this message\n");
         }
     }
@@ -123,7 +115,6 @@ int main(int argc, char** argv){
     setenv("XMODIFIERS","@im=none",1);
     setenv("GLFW_IM_MODULE","none",1);
     install_signal_handlers();
-    // TLE fetch is now lazy: only when the user picks ALL in the sat tracker.
     run_streaming_viewer();
     return 0;
 }

@@ -67,27 +67,6 @@ bool HistReader::map_file(){
     return true;
 }
 
-bool HistReader::read_header(const std::string& path, LongWaterfall::FileHeader& h, uint64_t& size){
-    FILE* fp = fopen(path.c_str(), "rb");
-    if(!fp) return false;
-    if(fread(&h, 1, sizeof(h), fp) != sizeof(h) || memcmp(h.magic,"BWWF",4)!=0
-       || (h.version != LongWaterfall::FILE_VERSION
-           && h.version != LongWaterfall::FILE_VERSION_ZSTD)){
-        fclose(fp); return false;
-    }
-    fseek(fp, 0, SEEK_END);
-    size = (uint64_t)ftell(fp);
-    fclose(fp);
-    return true;
-}
-
-uint64_t HistReader::rows_from_header(const LongWaterfall::FileHeader& h, uint64_t file_size){
-    if(h.version == LongWaterfall::FILE_VERSION_ZSTD)
-        return LongWaterfall::v4ext(h).num_rows;
-    if(h.fft_size == 0) return 0;
-    return (file_size - sizeof(h)) / h.fft_size;
-}
-
 bool HistReader::open(const std::string& path){
     close();
     FILE* fp = fopen(path.c_str(), "rb");

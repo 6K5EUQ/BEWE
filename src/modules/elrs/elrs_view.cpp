@@ -80,7 +80,7 @@ const std::vector<Phrase>& phrase_db(){
     if(loaded) return db; loaded=true;
     std::string dir=BEWEPaths::data_dir()+"/modules/elrs"; std::string path=dir+"/phrases.txt";
     FILE* f=fopen(path.c_str(),"rb");
-    if(!f){ mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(dir.c_str(),0755); (void)dir;
+    if(!f){ mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(dir.c_str(),0755);
         f=fopen(path.c_str(),"wb"); if(f){ fputs("# ELRS binding phrases (one per line). Matched phrase shows as the link name.\nshade01\n",f); fclose(f);}
         f=fopen(path.c_str(),"rb"); }
     if(!f) return db;

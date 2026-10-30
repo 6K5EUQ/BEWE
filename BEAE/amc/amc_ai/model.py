@@ -1,7 +1,5 @@
 """IQResNet1D — compact 1D ResNet over raw I/Q (2 x N), ~0.65M params @ C=50.
 
-Byte-identical copy of ais_ai/model.py. Duplicated on purpose: BEAE modules are
-independent sale/removal units, so amc must not break when BEAE/ais is deleted.
 If you change the architecture here, the AMC checkpoints stop loading — retrain.
 """
 import torch

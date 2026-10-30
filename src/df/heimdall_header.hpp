@@ -118,15 +118,4 @@ inline bool usable_for_df(const IqHeader& h){
         && h.active_ant_chs >= 2;
 }
 
-inline const char* frame_type_name(uint32_t t){
-    switch(t){
-        case FRAME_DATA:  return "DATA";
-        case FRAME_DUMMY: return "DUMMY";
-        case FRAME_RAMP:  return "RAMP";
-        case FRAME_CAL:   return "CAL";
-        case FRAME_TRIGW: return "TRIGW";
-        default:          return "?";
-    }
-}
-
 } // namespace df

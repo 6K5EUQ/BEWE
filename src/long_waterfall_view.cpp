@@ -1,13 +1,8 @@
-// Long Waterfall viewer modal.
-// Layout: viewer (left, large) + resizable splitter + file list (right, status-style).
+// Long Waterfall (HIST) viewer modal.
 // Y=freq (top=high, bottom=low, linear FFT-shifted). X=time (left=old, right=new).
 // Wheel = X(time) cursor-anchored zoom; Ctrl+wheel = Y(freq) cursor-anchored zoom.
 // Arrow ←/→ = pan one full screen (EID parity).
-// File click = select. Right-click = context menu (Info / Delete).
-//
-// Source files:
-//   - HOST 자기 파일: ~/BEWE/recordings/long_waterfall/*.bewewf  (worker가 직접 기록)
-//   - JOIN 다운로드: 같은 디렉토리에 host에서 받은 파일을 같은 이름으로 저장
+// 파일은 미션창에서 골라 연다 (Central 에서 받은 .bewehist).
 
 #include "long_waterfall.hpp"
 #include "hist_reader.hpp"
@@ -80,8 +75,6 @@ uint64_t g_scanned_rows = 0;      // 스캔한 표본 행수 (진단용)
 uint64_t g_scan_cursor  = 0;      // 다음 스캔할 행 인덱스 (서브샘플 커서)
 uint64_t g_hist[256] = {0};       // 바이트 히스토그램 (누적)
 
-// (우측 파일목록 패널 제거 — 도달불가 확정 후 삭제. 진입은 미션창에서 파일 선택.)
-
 // ── Measurement region overlay (Ctrl+우클릭 드래그로 생성, BW/시간 측정용) ─
 struct Meas {
     bool   selecting = false;        // dragging out a new region
@@ -119,43 +112,6 @@ void pop_zoom_hist(){
     g_tex_dirty = true;
 }
 
-
-// 표시용 — 파일명에서 .bewehist/.bewewf 확장자 제거 (공간 절약)
-static std::string strip_hist_ext(const std::string& s){
-    if(s.size() >= 9 && s.compare(s.size()-9, 9, ".bewehist")==0) return s.substr(0, s.size()-9);
-    if(s.size() >= 7 && s.compare(s.size()-7, 7, ".bewewf")==0)   return s.substr(0, s.size()-7);
-    return s;
-}
-
-// ARCHIVE 스타일 hover tooltip — Station/Frequency/Start/(Stop). is_live이면 Stop 생략.
-// 시간은 항상 KST(UTC+9).
-static void hist_row_tooltip(const char* station_name, float station_lat, float station_lon,
-                              uint64_t cf_hz, uint64_t start_utc, uint64_t end_utc,
-                              bool is_live){
-    auto fmt_local = [](uint64_t utc) -> std::string {
-        struct tm tm_loc; KST::to_tm((time_t)utc, tm_loc);
-        char b[24];
-        snprintf(b, sizeof(b), "%02d:%02d", tm_loc.tm_hour, tm_loc.tm_min);
-        return b;
-    };
-    if(!ImGui::BeginTooltip()) return;
-    if(station_name && station_name[0]){
-        ImGui::Text("Station   : %s (%s)",
-            station_name,
-            LongWaterfall::fmt_lat_lon(station_lat, station_lon).c_str());
-    } else {
-        ImGui::TextDisabled("Station   : ?");
-    }
-    ImGui::Text("Frequency : %.1f MHz", (double)cf_hz / 1e6);
-    ImGui::Text("Start     : %s", fmt_local(start_utc).c_str());
-    if(!is_live){
-        ImGui::Text("Stop      : %s", fmt_local(end_utc).c_str());
-    }
-    ImGui::EndTooltip();
-}
-
-// LWF list cached from host (JOIN side)
-
 uint64_t   g_last_known_rows = 0;
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -177,22 +133,13 @@ bool open_file(const std::string& path){
     g_f0 = 0; g_f1 = g_reader.fft_size();
     g_tex_dirty = true;
     g_last_known_rows = g_reader.num_rows();
-    // v13.3.2 — 종료된 v4 파일은 여기서 전체를 풀어 둔다 (열 때 한 번 비용을 치르고
+    // 종료된 v4 파일은 여기서 전체를 풀어 둔다 (열 때 한 번 비용을 치르고
     // 이후 팬/줌을 매끄럽게). LIVE 는 계속 자라므로 제외 — 종전 블록캐시로 동작.
     if(!g_reader.is_live()) g_reader.preload_full(FULL_DECOMP_MAX_BYTES);
     // 다른 녹화를 열었으면 앞 파일의 위성 트랙을 버린다 (같은 파일이면 유지 —
     // 껐다 다시 봐도 스캔이 남아 있어야 한다).
     DopplerView::note_file_changed(g_reader);
     return true;
-}
-
-bool read_header_only(const std::string& path, LongWaterfall::FileHeader& h, uint64_t& size){
-    return HistReader::read_header(path, h, size);
-}
-
-// 헤더+파일크기로부터 행 수. v4 는 헤더의 authoritative num_rows, v3 는 size 산술.
-static uint64_t hist_rows_from_header(const LongWaterfall::FileHeader& h, uint64_t file_size){
-    return HistReader::rows_from_header(h, file_size);
 }
 
 void refresh_size_live(){
@@ -230,14 +177,14 @@ static void scan_file_db_range(){
         std::memset(g_hist, 0, sizeof(g_hist));
         g_scan_cursor = 0; g_scanned_rows = 0;
     }
-    // v13.3.2 — 블록 단위 서브샘플.
+    // 블록 단위 서브샘플.
     //  v4 압축 파일은 get_row() 가 행 하나를 위해 블록 전체(~2MB)를 zstd 해제하고
     //  블록 1개만 캐시한다. 행을 stride 로 흩뿌리면 매 행이 캐시 미스라 해제 횟수가
     //  표본 행수와 같아진다 (8000회) — 전 행 순차 스캔(블록당 1회)보다 오히려 느리다.
     //  그래서 블록을 건너뛰되 고른 블록 안에서는 연속으로 읽는다:
     //  해제 횟수 = 고른 블록 수(수십), 표본 수는 그대로 유지.
     //  비압축(mmap) 파일은 block_rows==0 → 종전 행 stride 그대로.
-    //  비압축은 청크=1 이라 자연히 v13.3.1 의 행 stride 와 동일해진다.
+    //  비압축은 청크=1 이라 자연히 행 stride 와 동일해진다.
     const uint64_t chunk = (g_reader.block_rows() > 0) ? g_reader.block_rows() : 1;
     if(g_scan_cursor < g_reader.num_rows()){
         // 표본 목표를 맞추는 청크 stride (청크 단위로 건너뜀).
@@ -413,13 +360,8 @@ void rebuild_texture(float view_db_min, float view_db_max){
     g_tex_dirty = false;
 }
 
-// UTC offset (hours) for the file. KST 강제 (UTC+9). 파라미터는 호환을 위해 유지.
-int header_utc_offset(const LongWaterfall::FileHeader& /*h*/){
-    return KST::OFFSET_HOURS;
-}
-
-// Format epoch → "YYYY-MM-DD HH:MM:SS" (KST 기준, off_h 무시).
-std::string fmt_local_time(uint64_t utc, int /*off_h_ignored*/){
+// Format epoch → "YYYY-MM-DD HH:MM:SS" (KST 기준).
+std::string fmt_local_time(uint64_t utc){
     struct tm tm_kst; KST::to_tm((time_t)utc, tm_kst);
     char buf[40];
     strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_kst);
@@ -470,7 +412,7 @@ void register_dl_callbacks_once(NetClient* cli){
     };
     auto prev_prog = cli->on_file_progress;
     cli->on_file_progress = [prev_prog](const std::string& name, uint64_t done, uint64_t total){
-        if(is_hist_filename(name)) return;   // chain 차단 (패널 제거 후 진행률 표시 없음)
+        if(is_hist_filename(name)) return;   // chain 차단
         if(prev_prog) prev_prog(name, done, total);
     };
     // on_file_done도 가로채야 Archive에 'IQ_*.wav 다운로드 완료' 같은 게 안 뜸
@@ -479,9 +421,6 @@ void register_dl_callbacks_once(NetClient* cli){
         if(is_hist_filename(name)) return;   // chain 차단
         if(prev_done) prev_done(path, name);
     };
-
-    // LIVE 수신 콜백 (v4.6.0 제거): JOIN은 실시간 hist row 스트림을 받지 않음.
-    // Central archive 가 source-of-truth — 미션창에서 수동 다운로드.
 }
 
 
@@ -498,7 +437,7 @@ bool lwf_open_file(const std::string& path){
 namespace LongWaterfallView {
 
 void draw_modal(FFTViewer& v, NetClient* cli){
-    // HIST 모달 새로 열릴 때마다 file panel 기본 open + HOST 탭 활성.
+    // HIST 모달 열림 edge — 미션 모달 위로 포커스.
     static bool s_prev_open = false;
     bool first_open = (v.lwf_modal_open && !s_prev_open);
     s_prev_open = v.lwf_modal_open;
@@ -523,8 +462,6 @@ void draw_modal(FFTViewer& v, NetClient* cli){
         ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoMove|
         ImGuiWindowFlags_NoCollapse|ImGuiWindowFlags_NoScrollbar);
 
-    // S키 file-panel 토글 제거 (v4.0): mission 창에서 파일 선택해 진입.
-    // 우측 file panel 자체도 항상 닫힌 채 — viewer는 viewer 본연만 담당.
     bool modal_focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
     // ESC: 도플러 패널이 열려 있으면 그것부터 닫고, 아니면 모달을 닫는다
     // (titlebar X 없음 보완).
@@ -547,10 +484,8 @@ void draw_modal(FFTViewer& v, NetClient* cli){
     std::string live_path = LongWaterfall::current_file_path();
     bool g_open_loaded = !g_reader.path().empty();
 
-    if(!g_open_loaded){
-        // (안내문 제거 — 빈 viewer 표시)
-    } else {
-        // host의 LIVE 파일이면 file size 폴링 (JOIN 측 hist/live/ mirror 는 v4.6.0 에서 제거).
+    if(g_open_loaded){
+        // host의 LIVE 파일이면 file size 폴링.
         if(g_reader.path() == live_path) refresh_size_live();
         // 색 윈도는 파일 데이터에서 — LIVE 로 자라면 새 행만 이어서 스캔.
         {
@@ -559,7 +494,6 @@ void draw_modal(FFTViewer& v, NetClient* cli){
             if(g_file_db_min != pmin || g_file_db_max != pmax) g_tex_dirty = true;
         }
         const auto& h = g_reader.hdr();
-        int off_h = header_utc_offset(h);
         float row_rate = std::max(1.0f, h.row_rate_hz);
         uint64_t dur_sec = (uint64_t)((float)g_reader.num_rows() / row_rate);
         uint64_t stop_utc = h.start_utc_unix + dur_sec;
@@ -581,8 +515,8 @@ void draw_modal(FFTViewer& v, NetClient* cli){
                 h.station_name,
                 LongWaterfall::fmt_lat_lon(h.station_lat, h.station_lon).c_str());
         }
-        ImGui::Text("Start : %s", fmt_local_time(h.start_utc_unix, off_h).c_str());
-        ImGui::Text("Stop  : %s", fmt_local_time(stop_utc, off_h).c_str());
+        ImGui::Text("Start : %s", fmt_local_time(h.start_utc_unix).c_str());
+        ImGui::Text("Stop  : %s", fmt_local_time(stop_utc).c_str());
         ImGui::Text("Color : %.1f / %.1f dB",
             g_file_db_min, g_file_db_max);
         {   // ── 우상단 조작 버튼 (df_view.cpp 의 SETUP 오버레이와 같은 방식) ──

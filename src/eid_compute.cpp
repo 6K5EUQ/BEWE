@@ -21,7 +21,6 @@ void FFTViewer::eid_start(const std::string& wav_path){
         if(!SigMF::open_source(wav_path, src)){ eid_computing.store(false); return; }
         FILE* f = src.f;   // open_source가 데이터 시작 위치로 seek 완료
         uint32_t meta_sr    = src.sample_rate;
-        uint32_t wav_sr     = src.sample_rate;   // alias (derived 계산 fallback)
         uint64_t meta_cf_hz = src.center_freq_hz;
         int64_t  meta_time  = src.start_unix;
         long     data_size  = src.data_size;
@@ -42,8 +41,7 @@ void FFTViewer::eid_start(const std::string& wav_path){
         float prev_phase = 0.f;
         const float TWO_PI = 6.283185307f;
         // inst_freq를 Hz 단위로 변환하는 스케일 (sr / 2π * dp) — 저장 시 바로 적용
-        uint32_t sr_val = meta_sr > 0 ? meta_sr : wav_sr;
-        const float HZ_SCL = (float)sr_val / TWO_PI;
+        const float HZ_SCL = (float)meta_sr / TWO_PI;
 
         while(done < n_samples){
             int64_t todo = std::min(BLOCK, n_samples - done);
@@ -120,7 +118,7 @@ void FFTViewer::eid_start(const std::string& wav_path){
             eid_phase         = std::move(phase);
             eid_inst_freq     = std::move(inst_freq);
             eid_total_samples = done;
-            eid_sample_rate   = meta_sr > 0 ? meta_sr : wav_sr;
+            eid_sample_rate   = meta_sr;
             eid_is_iq         = (nch == 2);   // stereo = IQ → Audio 탭에서 AM/FM 복조 가능
         }
         eid_view_t0        = 0.0;

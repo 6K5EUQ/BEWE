@@ -1,4 +1,4 @@
-"""AMC trainer. Reuses IQResNet1D from the AIS stack unchanged.
+"""AMC trainer.
 
 Data is generated on the fly rather than dumped to disk: a fresh burst every
 step is strictly better than replaying a fixed set, and synthesis is cheaper
@@ -16,10 +16,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-sys.path.insert(0, os.path.expanduser("~/BEWE/BEAE/ais"))
-from ais_ai.model import IQResNet1D  # noqa: E402  (shared architecture)
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from amc_ai.model import IQResNet1D  # noqa: E402
 from amc_ai.synth import CLASSES, make_batch  # noqa: E402
 
 DATA = os.path.expanduser("~/BEWE/BEAE/amc/data")

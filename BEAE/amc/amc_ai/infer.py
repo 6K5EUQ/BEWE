@@ -58,9 +58,8 @@ class ModelRegistry:
             ck = torch.load(ckpt, map_location=self.dev)
             classes = meta.get("classes") or list(CLASSES)
             m = IQResNet1D(n_classes=len(classes)).to(self.dev)
-            # AMC checkpoints are dict-wrapped ({"state": ...}), unlike the bare
-            # state_dict the AIS stack saves. Accept both so an older/newer
-            # trainer does not brick the daemon.
+            # AMC checkpoints are dict-wrapped ({"state": ...}); a bare state_dict
+            # is accepted too so an older/newer trainer does not brick the daemon.
             m.load_state_dict(ck["state"] if isinstance(ck, dict) and "state" in ck else ck)
             m.eval()
             with self.lock:

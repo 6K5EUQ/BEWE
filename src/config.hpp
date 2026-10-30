@@ -4,7 +4,7 @@
 
 // ── BEWE version (창 제목 및 About 표시용) ──────────────────────────────────
 // SemVer: vMAJOR.MINOR.PATCH — 자세한 정책은 CLAUDE.md 참조
-#define BEWE_VERSION "v16.1.1"
+#define BEWE_VERSION "v17.0.0"
 
 // ── 역할 축 ────────────────────────────────────────────────────────────────
 // HOST = CLI 빌드, JOIN = GUI 빌드. BEWE_HEADLESS 에서 파생하므로 CMake 노브가
@@ -49,7 +49,6 @@
 #else
   #define FFT_HISTORY_ROWS     MAX_FFTS_MEMORY
 #endif
-#define HANN_WINDOW_CORRECTION 2.67f
 #define NUTTALL_WINDOW_CORRECTION 3.91f  // 1/(a0²+(a1²+a2²+a3²)/2) for Nuttall
 #define COLORMAP_LUT_SIZE      65536  // 워터폴 컬러맵 해상도 (was 4096)
 #define AXIS_LABEL_WIDTH       50

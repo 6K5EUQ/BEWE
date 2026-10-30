@@ -48,8 +48,8 @@ void FFTViewer::net_bcast_worker(){
 
         if(!net_srv) continue;
         // 시청자(로컬 client / relay JOIN)가 없어도 미션이 켜져 있으면 계속 보낸다 —
-        // v13.3 부터 Central 이 이 FFT 스트림을 그대로 .bewehist 로 아카이브하므로
-        // (별도 LWF_LIVE_ROW 전송 폐지). 둘 다 없을 때만 스킵.
+        // Central 이 이 FFT 스트림을 그대로 .bewehist 로 아카이브하기 때문이다.
+        // 둘 다 없을 때만 스킵.
         // active_hist_dir() 는 파일시스템을 건드릴 수 있어 500ms 캐시로 폴링한다.
         {
             static auto   mchk = std::chrono::steady_clock::now() - std::chrono::seconds(1);

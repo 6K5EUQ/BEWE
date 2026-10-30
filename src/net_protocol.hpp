@@ -42,9 +42,8 @@ inline uint32_t kbps_to_x100(double kbps){
     return (uint32_t)x;
 }
 
-// ── Magic & version ───────────────────────────────────────────────────────
+// ── Magic & port ───────────────────────────────────────────────────────
 static constexpr uint8_t BEWE_MAGIC[4] = {'B','E','W','E'};
-static constexpr uint16_t BEWE_PROTO_VER = 1;
 static constexpr int      BEWE_DEFAULT_PORT = 7701;
 
 // ── Packet types ──────────────────────────────────────────────────────────
@@ -86,15 +85,15 @@ enum class PacketType : uint8_t {
     BAND_CAT_SYNC      = 0x35,  // host → all clients: band category list (id/name/color)
     BAND_CAT_UPSERT    = 0x36,  // any → host: insert/update one band category
     BAND_CAT_DELETE    = 0x37,  // any → host: delete one band category by id
-    LWF_LIST_REQ       = 0x38,  // any → host: request long-waterfall file list
-    LWF_LIST           = 0x39,  // host → client: long-waterfall file list
-    LWF_DL_REQ         = 0x3A,  // any → host: download long-waterfall file by name
-    LWF_DL_DATA        = 0x3B,  // host → client: (deprecated; reuses FILE_DATA)
-    LWF_LIVE_START     = 0x3C,  // host → joins: start streaming current LIVE file
-    LWF_LIVE_ROW       = 0x3D,  // host → joins: one row append to LIVE file
-    LWF_LIVE_STOP      = 0x3E,  // host → joins: LIVE file rotated/closed
-    LWF_LIVE_REQ       = 0x3F,  // any → host: opt-in request to start LIVE stream
-    LWF_DELETE_REQ     = 0x40,  // any → host: delete a long-waterfall file by name
+    // 0x38 reserved (removed)
+    // 0x39 reserved (removed)
+    // 0x3A reserved (removed)
+    // 0x3B reserved (removed)
+    LWF_LIVE_START     = 0x3C,  // host → central: HIST 아카이브 시작 (현재 LIVE 파일 헤더)
+    // 0x3D reserved (removed)
+    LWF_LIVE_STOP      = 0x3E,  // host → central: LIVE file rotated/closed
+    // 0x3F reserved (removed)
+    // 0x40 reserved (removed)
 
     // ── Signal Library / Emitter DB (central-managed) ─────────────────────
     EMITTER_LIST_REQ   = 0x41,  // client → central: 전체 emitter 목록 요청 (off/lim)
@@ -108,7 +107,7 @@ enum class PacketType : uint8_t {
     MISSION_SYNC       = 0x48,  // host → central → all: 미션 전체 스냅샷 (active + history)
     MISSION_START      = 0x49,  // any → host: 미션 시작 요청 (relay via central)
     MISSION_END        = 0x4A,  // any → host: 활성 미션 종료 요청
-    MISSION_UPDATE     = 0x4B,  // any → host: 미션 메타데이터 업데이트 (notes 등)
+    // 0x4B reserved (removed)
     MISSION_LIST_REQ   = 0x4C,  // any → central: MISSION_SYNC 재발송 요청
     MISSION_DELETE     = 0x4D,  // any → host: 특정 미션 디렉토리/메타 삭제
     // ── Mission File Archive (Central-centric, station-keyed) ────────────
@@ -119,7 +118,7 @@ enum class PacketType : uint8_t {
     MISSION_FILE_DL_REQ    = 0x52,  // any → central: 파일 다운로드 요청
     MISSION_FILE_DL_DATA   = 0x53,  // central → caller: 다운로드 청크 (첫 청크에 .info)
     MISSION_FILE_DELETE    = 0x54,  // any → central: Central archive 파일 삭제
-    MISSION_FILE_RENAME    = 0x55,  // any → central: Central archive 파일 이름 변경
+    // 0x55 reserved (removed)
     MISSION_FILE_PUSH_ACK  = 0x56,  // central → host: PUSH 전송 종료 ACK (HOST가 로컬 unlink 트리거)
     MISSION_FILE_SET_NOTE  = 0x57,  // any → central: archive 파일 note 갱신 (사이드카 Note + list 재발송)
     // ── Module data pipe (src/modules/ 선택형 모듈 공용 전송로) ─────────
@@ -174,7 +173,7 @@ static constexpr int PKT_HDR_SIZE = sizeof(PktHdr);
 // 상태 캐시/전파, 데이터 수집(일 단위 저장) + 구독 JOIN 팬아웃.
 struct __attribute__((packed)) PktModulePipe {
     char     mod_id[8];   // 모듈 wire id, null-padded ("acars")
-    uint8_t  kind;        // 아래 framework kind (0xF0+) — 모듈 자체 kind 는 0x01~0xEF
+    uint8_t  kind;        // 아래 framework kind (0xE4~0xFF) — 모듈 자체 kind 는 0x01~0xE3
     uint8_t  _rsv[3];
     uint32_t data_len;    // 이 헤더 뒤에 붙는 데이터 길이
 };
@@ -260,7 +259,7 @@ struct __attribute__((packed)) PktAuthAck {
 
 // ── FFT_FRAME ─────────────────────────────────────────────────────────────
 // header followed by float[fft_size] (dB values)
-// fft_size 의 상위 2비트 = 압축 플래그, 하위 30비트 = 실제 fft_size.
+// fft_size 의 상위 3비트 = 압축 플래그, 하위 29비트 = 실제 fft_size.
 //   bit31 FFT_FLAG_QUANT_U8: payload 가 uint8 quantized — 4배 압축.
 //     uint8 value v → dB = power_min + (v/255.0) * (power_max - power_min).
 //   bit30 FFT_FLAG_ZSTD: payload 가 uint8 양자화본을 ZSTD_compress 한 것 (무손실 추가압축).
@@ -309,7 +308,7 @@ static inline void u6_unpack(const uint8_t* src, size_t n, uint8_t* dst){
 struct __attribute__((packed)) PktFftFrame {
     uint64_t center_freq_hz;
     uint32_t sample_rate;
-    uint32_t fft_size;          // MSB = FFT_FLAG_QUANT_U8 flag, 하위 31bit = 실제 fft_size
+    uint32_t fft_size;          // 상위 3bit = FFT_FLAG_*, 하위 29bit = 실제 fft_size
     float    power_min;
     float    power_max;
     int64_t  wall_time;  // unix timestamp (time_t), 0=none
@@ -341,7 +340,6 @@ struct __attribute__((packed)) PktFftMeta {
 // Central mute 필터(ch_idx offset0 검사)는 그대로 동작. HOST 인코드/JOIN 디코드만
 // 관여 — v12 major (구 JOIN 은 이 프레임을 조용히 버림).
 static constexpr uint32_t AUDIO_FLAG_OPUS   = 0x80000000u;
-static constexpr uint32_t AUDIO_NSAMP_MASK  = 0x7FFFFFFFu;
 struct __attribute__((packed)) PktAudioFrame {
     uint8_t  ch_idx;
     uint8_t  pan;        // -1(L) 0(both) 1(R) cast as int8
@@ -356,37 +354,37 @@ enum class CmdType : uint8_t {
     CREATE_CH    = 0x03,
     DELETE_CH    = 0x04,
     SET_CH_MODE  = 0x05,
-    SET_CH_AUDIO = 0x06,  // set audio_mask for channel
-    START_REC    = 0x07,
-    STOP_REC     = 0x08,
-    SET_CH_PAN      = 0x09,
+    // 0x06 reserved (removed)
+    // 0x07 reserved (removed)
+    // 0x08 reserved (removed)
+    // 0x09 reserved (removed)
     SET_SQ_THRESH   = 0x0A,  // set squelch threshold for channel
     SET_AUTOSCALE   = 0x0B,  // trigger autoscale
     TOGGLE_RECV     = 0x0C,  // JOIN: enable/disable receiving audio for channel
     UPDATE_CH_RANGE = 0x0D,  // update channel s/e (drag move/resize)
     TOGGLE_TM_IQ    = 0x0E,  // toggle TM IQ recording
-    SET_CAPTURE_PAUSE  = 0x0F,
-    SET_SPECTRUM_PAUSE = 0x10,
+    // 0x0F reserved (removed)
+    // 0x10 reserved (removed)
     REQUEST_REGION  = 0x11,  // JOIN: request region file transfer
     CHASSIS_RESET   = 0x12,  // JOIN → server: trigger chassis 1 reset on HOST
-    DELETE_PUB_FILE = 0x13,  // JOIN → server: delete a public file (owner only)
+    // 0x13 reserved (removed)
     SET_FFT_SIZE    = 0x14,  // bidirectional: change FFT size
     SET_SR          = 0x15,  // bidirectional: change sample rate
     NET_RESET       = 0x16,  // JOIN → server: trigger chassis 2 (net-only) reset
     RX_STOP         = 0x17,  // JOIN → server: /rx stop
     RX_START        = 0x18,  // JOIN → server: /rx start
-    START_IQ_REC    = 0x19,  // JOIN → server: start per-ch IQ recording
-    STOP_IQ_REC     = 0x1A,  // JOIN → server: stop per-ch IQ recording + transfer
+    // 0x19 reserved (removed)
+    // 0x1A reserved (removed)
     SET_ANTENNA     = 0x1D,  // bidirectional: set HOST antenna free text (char[32])
-    ADD_SCHED       = 0x1E,  // JOIN → server: add scheduled IQ recording
-    REMOVE_SCHED    = 0x1F,  // JOIN → server: remove own scheduled entry
+    // 0x1E reserved (removed)
+    // 0x1F reserved (removed)
     SET_HW          = 0x21,  // JOIN → server: switch HOST SDR runtime ("bladerf"/"pluto"/"rtlsdr")
     TOGGLE_FFT_RECV = 0x22,  // JOIN → central: enable/disable FFT stream (audio/HB unaffected)
     SET_CH_DETECT   = 0x23,  // JOIN → server: toggle energy-detect mode on channel
     DF_MEASURE      = 0x24,  // JOIN → server: 표시번호 n 의 채널 필터를 방탐 측정.
                              // JOIN 에는 SDR 이 없으므로 HOST 가 대신 재고, 결과는
                              // 기존 채팅 브로드캐스트로 모두에게 돌아간다.
-    DF_SET_SNR      = 0x25,  // JOIN → server: DF SNR 임계 변경 (HOST 소유 값)
+    // 0x25 reserved (removed)
 };
 
 struct __attribute__((packed)) PktCmd {
@@ -398,28 +396,18 @@ struct __attribute__((packed)) PktCmd {
         struct { uint8_t idx; float s; float e; }          create_ch;
         struct { uint8_t idx; }                            delete_ch;
         struct { uint8_t idx; uint8_t mode; }              set_ch_mode;
-        struct { uint8_t idx; uint32_t mask; }             set_ch_audio;
-        struct { uint8_t ch_idx; }                         start_rec;
-        struct { uint8_t idx; int8_t pan; }                set_ch_pan;
         struct { uint8_t idx; float thr; }                set_sq_thresh;
         struct { uint8_t dummy; }                          set_autoscale;
         struct { uint8_t idx; uint8_t enable; }            toggle_recv;
         struct { uint8_t idx; float s; float e; }          update_ch_range;
         struct { uint8_t dummy; }                          toggle_tm_iq;
-        struct { uint8_t pause; }                          set_capture_pause;
-        struct { uint8_t pause; }                          set_spectrum_pause;
         struct { int32_t fft_top; int32_t fft_bot;
                  float freq_lo; float freq_hi;
                  int64_t time_start_ms; int64_t time_end_ms;
                  int64_t samp_start; int64_t samp_end; }  request_region;
         struct { uint32_t size; }                          set_fft_size;
         struct { float msps; }                             set_sr;
-        struct { uint8_t idx; }                            start_iq_rec;
-        struct { uint8_t idx; }                            stop_iq_rec;
         struct { char    antenna[32]; }                    set_antenna;
-        struct { int64_t start_time; float duration_sec; float freq_mhz; float bw_khz;
-                 char target[32]; }                                add_sched;
-        struct { int64_t start_time; float freq_mhz; }             remove_sched;
         struct { char    name[16]; }                       set_hw;
         struct { uint8_t enable; }                         toggle_fft_recv;
         struct { uint8_t idx; uint8_t enable; }            set_ch_detect;
@@ -427,7 +415,6 @@ struct __attribute__((packed)) PktCmd {
         // PktCmd 는 raw[64] 유니온이라 크기가 안 변한다 — 구 JOIN 은 PktCmd{} 로
         // 0 을 보내고 그게 곧 "수동" 이라 하위호환이 자연스럽다.
         struct { uint8_t dnum; uint8_t origin; }           df_measure;   // 표시번호(1..10)
-        struct { int8_t  snr_db; }                         df_set_snr;
         uint8_t raw[64];
     };
 };
@@ -578,41 +565,7 @@ struct __attribute__((packed)) PktBandCatDelete {
     uint8_t _pad[3];
 };
 
-// ── LWF: long-waterfall (host-owned image files) ─────────────────────────
-static constexpr int MAX_LWF_FILES = 64;
-struct __attribute__((packed)) LwfFileEntry {
-    char     filename[64];     // basename only
-    uint64_t size_bytes;
-    uint64_t start_utc;        // header.start_utc_unix
-    uint64_t center_freq_hz;
-    uint64_t sample_rate_hz;
-    uint32_t fft_size;
-    uint32_t num_rows;         // (size_bytes - sizeof(FileHeader)) / fft_size
-    char     station_name[32]; // v3: host station name
-    float    station_lat;      // v3
-    float    station_lon;      // v3
-};
-static_assert(sizeof(LwfFileEntry) == 144, "LwfFileEntry size");
-struct __attribute__((packed)) PktLwfList {
-    uint16_t     count;
-    uint8_t      _pad[2];
-    LwfFileEntry entries[MAX_LWF_FILES];
-};
-struct __attribute__((packed)) PktLwfDlReq {
-    char filename[64];
-};
-struct __attribute__((packed)) PktLwfDlData {
-    char     filename[64];
-    uint64_t total_bytes;
-    uint64_t offset;
-    uint32_t chunk_bytes;
-    uint8_t  is_first;
-    uint8_t  is_last;
-    uint8_t  _pad[6];
-    // raw chunk bytes follow (chunk_bytes)
-};
-
-// ── LWF_LIVE_*: host의 누적 행을 JOIN에 실시간 push ─────────────────────
+// ── LWF_LIVE_*: HOST LIVE 파일 시작/종료 → Central HIST 아카이브 ────────
 struct __attribute__((packed)) PktLwfLiveStart {
     char     filename[64];
     uint32_t fft_size;            // padded (디스크 row 폭)
@@ -631,11 +584,6 @@ struct __attribute__((packed)) PktLwfLiveStart {
     // (HOST 로컬 파일의 row_rate_hz=5Hz max-hold flush 와 다르다). SR/fft_size 에 따라
     // 변하는 실측값 — 0 이면 Central 은 row_rate_hz 로 폴백한다.
     float    fft_row_rate_hz;
-};
-struct __attribute__((packed)) PktLwfLiveRowHdr {
-    char     filename[64];
-    uint32_t row_index;
-    // raw row bytes (fft_size 길이) follow
 };
 struct __attribute__((packed)) PktLwfLiveStop {
     char     filename[64];
@@ -682,10 +630,6 @@ struct __attribute__((packed)) PktDiskStat {
     char     station[64];  // HOST: 자기 station_name / Central: 빈문자열
 };
 
-// ── HEARTBEAT (server → all clients) ─────────────────────────────────────
-// Sent every 3 seconds.
-// host_state: 0=OK, 1=CHASSIS_RESETTING, 2=SPECTRUM_PAUSED
-// sdr_state:  0=OK, 1=ERROR (stall/buffer problem)
 // ── DF_CONFIG ─────────────────────────────────────────────────────────────
 // 필드 추가는 반드시 말미에. 수신 측이 len 게이트로 구버전과 호환한다.
 struct __attribute__((packed)) PktDfConfig {
@@ -819,35 +763,31 @@ struct __attribute__((packed)) PktDfStatus {
     char     last_error[64];  // HOST 는 96 자를 쓰지만 앞 63 자면 원인을 안다
 };
 
+// ── HEARTBEAT (server → all clients) ─────────────────────────────────────
+// Sent every 3 seconds.
 struct __attribute__((packed)) PktHeartbeat {
     uint8_t host_state;      // 0=OK, 1=CHASSIS_RESETTING, 2=SPECTRUM_PAUSED
     uint8_t sdr_temp_c;      // SDR 온도 (°C 정수, 0=미지원/미측정)
     uint8_t sdr_state;       // 0=OK 1=중단·SDR없음(빨강) 2=중단·SDR감지됨(노랑,/rx start 대기) 3=스트림에러(빨강)
-                              // 구 JOIN 은 !=0 이면 전부 에러 취급 — 필드 크기 불변, 하위호환
     uint8_t iq_on;           // 0=IQ 롤링 off, 1=on
     uint8_t host_cpu_pct;    // HOST CPU % (0-100)
-    uint8_t host_ram_pct;    // HOST RAM % (0-100)
     uint8_t host_cpu_temp_c; // HOST CPU 온도 °C
     uint8_t host_bat_pct;    // HOST 배터리 % (0-100). 254=UPS 는 붙어 있는데 게이지 무응답,
-                             // 255=배터리 자체가 없음(데스크탑). 구 JOIN 은 >100 을 전부 "없음" 취급
+                             // 255=배터리 자체가 없음(데스크탑).
     char    antenna[32];     // HOST 안테나 자유텍스트 (JOIN/HOST 모두에 표시)
     char    sdr_kind[16];    // HOST SDR 모델명 (BladeRF/Pluto/RTL-SDR/Unknown)
     uint32_t host_up_x100;   // HOST→Central 업로드 레이트 (0.01 KB/s 단위, 상한 ~41GB/s = 실질 무포화)
-    uint8_t host_bat_ac;     // 0=방전 중, 1=AC 연결, 2=알 수 없음. 말미 추가 필드 —
-                             // 구 JOIN 은 무시하고, 신 JOIN 은 len 게이트로 구 HOST 와도 동작
-    int8_t  df_snr_thr;      // HOST 의 DF SNR 임계 (dB, 정수). HOST 소유이고 전원이
-                             // 공유한다 — JOIN 은 이 값을 그대로 보여주고 쓴다.
-                             // 같은 말미-추가 규칙 (len 게이트).
     uint8_t df_state;        // HOST 방탐 가용도: 0=불가 1=가능(캘리 완료) 2=준비중/측정중.
-                             // 같은 말미-추가 규칙. JOIN 이 DF 램프를 HOST 와 같은 색으로
-                             // 그리려면 sync_state 결과가 필요하다 — 그걸 한 바이트로 준다.
+                             // JOIN 이 DF 램프를 HOST 와 같은 색으로 그리려면
+                             // sync_state 결과가 필요하다 — 그걸 한 바이트로 준다.
     uint8_t uplink_kind;     // HOST 상행 회선: 0=미상 1=LTE 2=WiFi 3=유선.
                              // 이동 기지(드론)는 LTE 가 끊기면 WiFi 로 넘어가므로 운용자가
-                             // 지금 어느 경로인지 알아야 한다. 같은 말미-추가 규칙.
+                             // 지금 어느 경로인지 알아야 한다.
     uint8_t uplink_bars;     // 상행 신호 0~5, 255=해당 없음(회선이 세기를 알려주지 않음).
                              // LTE 동글만 채운다 — WiFi 는 종류만 보여주고 세기는 비운다.
-    uint8_t fpga_state;      // BladeRF FPGA 스펙트럼 모드: 0=꺼짐 1=켜짐 2=전환중. 같은 말미-추가 규칙.
+    uint8_t fpga_state;      // BladeRF FPGA 스펙트럼 모드: 0=꺼짐 1=켜짐 2=전환중.
 };
+static_assert(sizeof(PktHeartbeat) == 63, "PktHeartbeat wire size");
 
 // ── IQ_CHUNK ──────────────────────────────────────────────────────────────
 // HOST → JOIN (central MUX 경유): IQ 파일 청크 스트리밍
@@ -1049,8 +989,7 @@ struct __attribute__((packed)) PktSightingLink {
 static constexpr int MAX_MISSION_HISTORY_PER_PKT = 32;
 
 // 한 미션의 wire-form representation (fixed POD)
-// v4.0: removed name/purpose/target/notes. Added station/host/lat/lon/sdr/antenna
-// captured automatically at mission start (no user-entered fields).
+// station/host/lat/lon/sdr/antenna 는 미션 시작 시 자동 캡처 (사용자 입력 필드 없음).
 struct __attribute__((packed)) MissionSyncEntry {
     uint8_t  valid;          // 1=유효, 0=빈 슬롯
     uint8_t  state;          // Mission::State (0=IDLE,1=ACTIVE,2=CLOSING)
@@ -1127,7 +1066,7 @@ struct __attribute__((packed)) PktHistStat {
 static_assert(sizeof(PktHistStatReq) == 92,  "PktHistStatReq size");
 static_assert(sizeof(PktHistStat)    == 244, "PktHistStat size");
 
-// JOIN/HOST → Central → HOST (relay) — v4.0: payload reduced to trigger only.
+// JOIN/HOST → Central → HOST (relay) — payload 는 트리거뿐.
 // started_by is filled by HOST from op_name; op_index is filled by central.
 struct __attribute__((packed)) PktMissionStart {
     uint8_t op_index;         // central이 채움 (JOIN op_index)
@@ -1137,18 +1076,6 @@ struct __attribute__((packed)) PktMissionStart {
 struct __attribute__((packed)) PktMissionEnd {
     uint8_t op_index;
     uint8_t _pad[3];
-};
-
-struct __attribute__((packed)) PktMissionUpdate {
-    char    code[8];
-    uint16_t year;
-    uint8_t  _pad[2];
-    char    name[64];
-    char    purpose[128];
-    char    target[64];
-    char    notes[256];
-    uint8_t op_index;
-    uint8_t _pad2[3];
 };
 
 struct __attribute__((packed)) PktMissionListReq {
@@ -1262,12 +1189,6 @@ struct __attribute__((packed)) PktMissionFileDelete {
 struct __attribute__((packed)) PktMissionFileSetNote {
     MissionFileKey key;
     char           note[256];
-};
-
-// any → Central: 파일 이름 변경 (subdir 내에서만)
-struct __attribute__((packed)) PktMissionFileRename {
-    MissionFileKey key;
-    char           new_filename[128];
 };
 
 // Central → HOST: PUSH 완료 (or 실패) ACK

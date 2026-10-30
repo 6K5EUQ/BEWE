@@ -151,10 +151,9 @@ bool export_segment(const std::string& src, const LocalInfo& li,
     std::string dir = (slash == std::string::npos) ? "." : src.substr(0, slash);
     char station[33]={}; memcpy(station, li.h.station_name, 32);
     std::string live = LongWaterfall::build_hist_filename_live(
-                          seg_start, li.h.center_freq_hz,
-                          (int)li.h.utc_offset_hours, station);
+                          seg_start, li.h.center_freq_hz, station);
     uint64_t seg_end = li.h.start_utc_unix + (uint64_t)(li.rows / rr);
-    std::string name = LongWaterfall::build_hist_filename_finalize(live, seg_end, 0);
+    std::string name = LongWaterfall::build_hist_filename_finalize(live, seg_end);
     std::string full = dir + "/" + name;
     for(int n=2; access(full.c_str(), F_OK)==0 && n<100; ++n){
         auto p = name.rfind(".bewehist");

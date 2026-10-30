@@ -1,6 +1,6 @@
 #pragma once
 // ── ELRS LoRa 수동 해독 DSP 코어 (FFTW 비의존) ──────────────────────────────
-// 검증된 오프라인 파이프(uav_elrs/elrs_demod_r.c, cr_li_model.py)를 C++ 로 옮긴 것.
+// 검증된 오프라인 파이프(ELRS_UAV decoder/elrs_demod_r.c, cr_li_model.py)를 C++ 로 옮긴 것.
 //   · FHSS: LCG(214013/2531011/2^31) + per-block Fisher-Yates 홉 시퀀스
 //   · chirp 디처프(자체 radix-2 FFT) + gray decode → 심볼
 //   · CR_LI: 대수적 affine GF(2) 맵 O = c ⊕ G·p → H 로 payload 역산, P 로 parity

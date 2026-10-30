@@ -409,8 +409,7 @@ void df_draw_panel(FFTViewer& v, bool just_opened){
     // df_hist_n 은 64 에서 포화하므로 링이 한 번 차면 개수 비교가 영원히 거짓이 된다.
     if(v.df_hist_seq != last_seq) last_seq = v.df_hist_seq;
 
-    // 헤더 스트립 제거 — 검색·수동 LOB·MEASURE 는 쓰지 않는다. 남은 조작
-    // (SETUP/CLEAR/주파수 잠금 해제)은 지도 우상단 오버레이로 옮겼다.
+    // 조작(SETUP/CLEAR/주파수 잠금 해제)은 지도 우상단 오버레이에 있다.
     const float W  = ImGui::GetContentRegionAvail().x;
     const float Hh = ImGui::GetContentRegionAvail().y;
     const float HDR = 0.f;
@@ -432,10 +431,7 @@ void df_draw_panel(FFTViewer& v, bool just_opened){
     // ══════════════════ 가시 목록 (필터 + 정렬) ══════════════════
     static std::vector<int> vis;
     vis.clear();
-    for(int i = 0; i < v.df_hist_n; i++){
-        const FFTViewer::DFFix& f = v.df_hist_at(i);
-        vis.push_back(i);
-    }
+    for(int i = 0; i < v.df_hist_n; i++) vis.push_back(i);
     // 기본 정렬(헤더를 누르지 않은 상태) = 주파수 먼저, 그 안에서 시간순.
     // 시간만으로 죽 늘어놓으면 여러 주파수를 번갈아 재는 동안 한 대상의 이력이
     // 다른 것들 사이에 흩어져, 같은 신호가 어떻게 움직였는지 읽을 수가 없다.
@@ -1398,7 +1394,6 @@ void df_draw_panel(FFTViewer& v, bool just_opened){
         const int removed = v.df_hist_erase(kill);
         if(removed > 0){
             sel.clear();
-            v.df_last_valid = false;   // 지운 것이 마지막 결과였을 수 있다
             last_vis_n = 0;
         }
     }
@@ -1411,7 +1406,7 @@ void df_draw_panel(FFTViewer& v, bool just_opened){
             if((uint32_t)(f.cf_mhz * 1000.0f + 0.5f) == freq_lock) kill.insert(f.seq);
         }
         if(v.df_hist_erase(kill) > 0){
-            freq_lock = 0; v.df_last_valid = false; last_vis_n = 0;
+            freq_lock = 0; last_vis_n = 0;
             drill_khz = 0;   // 상세로 들어가 있었다면 빈 표가 남는다 — 목록으로
         }
     }

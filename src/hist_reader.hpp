@@ -101,10 +101,6 @@ public:
         return !(hdr_.station_lat == 0.0f && hdr_.station_lon == 0.0f);
     }
 
-    // 파일을 열지 않고 헤더만. (뷰어의 read_header_only 대체)
-    static bool read_header(const std::string& path, LongWaterfall::FileHeader& h, uint64_t& size);
-    static uint64_t rows_from_header(const LongWaterfall::FileHeader& h, uint64_t file_size);
-
 private:
     bool map_file();
     void unmap_file();

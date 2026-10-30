@@ -96,7 +96,6 @@ static std::string rename_with_end_hms(const std::string& old_path){
 
 // ── 녹음 .info 자동 생성 ─────────────────────────────────────────────────
 // source_type 파라미터는 Recorder 필드(장비 이름)로 사용됨
-// utc_offset_hours = INT_MIN이면 시스템 TZ 사용
 void write_default_info_file(const std::string& wav_path,
                              const char* source_type,
                              double freq_mhz,
@@ -106,7 +105,6 @@ void write_default_info_file(const std::string& wav_path,
                              const char* operator_name,
                              const char* station_name,
                              time_t start_wall_time,
-                             int utc_offset_hours,
                              uint32_t sample_rate)
 {
     if(start_wall_time <= 0) start_wall_time = time(nullptr);
@@ -132,7 +130,6 @@ void write_default_info_file(const std::string& wav_path,
     FILE* f = fopen(info_path.c_str(), "w");
     if(!f) return;
     struct tm tm2; KST::to_tm(start_wall_time, tm2);
-    (void)utc_offset_hours;  // 호환 위해 남기지만 KST 강제
     char day_buf[64], up_buf[64];
     strftime(day_buf, sizeof(day_buf), "%b %d, %Y", &tm2);
     fmt_time_hms(up_buf, sizeof(up_buf), tm2);
@@ -377,7 +374,6 @@ void FFTViewer::start_rec(){
     rec_rp.store(ring_wp.load());
     rec_ch=fi;
     rec_stop.store(false); rec_on.store(true);
-    rec_t0=std::chrono::steady_clock::now();
 
     // RecEntry 추가
     {
@@ -398,7 +394,7 @@ void FFTViewer::start_rec(){
     write_default_info_file(rec_filename, recorder_name(),
                             (double)rec_cf_mhz, (se-ss)*1000.0, 0.0,
                             "", login_get_id(), station_name.c_str(),
-                            time(nullptr), utc_offset_hours(), rec_sr);
+                            time(nullptr), rec_sr);
 }
 
 // 예약 전대역 녹음 — 호출 시점에 SDR 이 이미 CF=목표, SR=요청값으로 맞춰져 있다.
@@ -415,7 +411,6 @@ bool FFTViewer::start_sched_fullband_rec(){
     rec_rp.store(ring_wp.load());
     rec_ch=-1;
     rec_stop.store(false); rec_on.store(true);
-    rec_t0=std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(rec_entries_mtx);
         RecEntry e;
@@ -431,7 +426,7 @@ bool FFTViewer::start_sched_fullband_rec(){
     write_default_info_file(fn, recorder_name(),
                             (double)rec_cf_mhz, rec_sr/1000.0, 0.0,
                             "", login_get_id(), station_name.c_str(),
-                            time(nullptr), utc_offset_hours(), rec_sr);
+                            time(nullptr), rec_sr);
     return true;
 }
 
@@ -641,8 +636,6 @@ void FFTViewer::start_iq_rec(int ch_idx){
     setvbuf(fp, nullptr, _IOFBF, 1<<16);  // 64KB stdio 버퍼 → 샘플당 write() syscall 제거
     ch.iq_rec_frames=0;
     ch.iq_rec_buf.clear();
-    ch.iq_rec_cf_hz=(uint64_t)(cf_mhz*1e6);
-    ch.iq_rec_start_time=(int64_t)t;
     // raw IQ(.sigmf-data): 헤더 없이 데이터부터 기록. 메타는 아래 .sigmf-meta.
 
     ch.iq_rec_fp=fp;
@@ -679,7 +672,7 @@ void FFTViewer::start_iq_rec(int ch_idx){
                             (double)cf_mhz, (double)bw_khz_iq, 0.0,
                             dem_mode_name(ch.mode), login_get_id(),
                             station_name.c_str(), time(nullptr),
-                            utc_offset_hours(), actual_inter);
+                            actual_inter);
 }
 
 void FFTViewer::stop_iq_rec(int ch_idx, bool push){
@@ -792,8 +785,7 @@ void FFTViewer::start_join_audio_rec(int ch_idx){
     write_default_info_file(fn, recorder_name(),
                             (double)cf_mhz, (double)bw_khz_jaud, 0.0,
                             dem_mode_name(ch.mode), login_get_id(),
-                            station_name.c_str(), time(nullptr),
-                            utc_offset_hours());
+                            station_name.c_str(), time(nullptr));
 }
 
 void FFTViewer::stop_join_audio_rec(int ch_idx){

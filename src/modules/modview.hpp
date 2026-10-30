@@ -3,7 +3,7 @@
 // 모든 해독 모듈(acars/ais/wifi/…)의 데이터 뷰가 동일한 헤더바·셀정렬·행 다중선택·
 // 세부창·복사 동작을 "한 구현"으로 공유하기 위한 재사용 컴포넌트.
 // 표준 동작 기준 = ACARS 뷰 (이 헬퍼들은 거기서 추출). 새 해독 모듈은 이 헬퍼만
-// 호출하면 자동으로 통일성을 갖춘다 (CLAUDE.md/BE_WE.md "해독 모듈 UI 통일" 참조).
+// 호출하면 자동으로 통일성을 갖춘다 (CLAUDE.md "해독 모듈 UI 통일" 참조).
 #include "fft_viewer.hpp"
 #include "module_api.hpp"
 #include <imgui.h>
@@ -26,10 +26,6 @@ inline void cell(const char* s){
 }
 inline void cell(const char* s, const ImVec4& col){
     ImGui::PushStyleColor(ImGuiCol_Text, col); cell(s); ImGui::PopStyleColor();
-}
-inline void cell_left(const char* s, const ImVec4* col=nullptr){
-    if(col){ ImGui::PushStyleColor(ImGuiCol_Text,*col); ImGui::TextUnformatted(s); ImGui::PopStyleColor(); }
-    else ImGui::TextUnformatted(s);
 }
 
 // ── 대소문자 무시 부분일치 (필터 공용) ──────────────────────────────────────
@@ -295,14 +291,6 @@ inline void detail_begin(const char* id, float x0, float W, float h){
     ImGui::BeginChild(cid, ImVec2(W,h), true);
 }
 inline void detail_end(){ ImGui::EndChild(); ImGui::PopStyleVar(); ImGui::PopStyleColor(); }
-// 읽기전용 복사가능 본문 텍스트 (남은 영역 채움)
-inline void detail_body(const char* uid, const char* text){
-    static char buf[2048];
-    snprintf(buf,sizeof(buf),"%s",text?text:"");
-    ImVec2 ta=ImGui::GetContentRegionAvail();
-    ImGui::InputTextMultiline(uid, buf, sizeof(buf),
-        ImVec2(ta.x, ta.y>0?ta.y:ImGui::GetTextLineHeight()*2), ImGuiInputTextFlags_ReadOnly);
-}
 // 세부창 "키:값" 한 항목 (같은 줄 누적). 첫 항목은 same_line=false.
 inline void kv(const char* key, const char* val, const ImVec4& vcol, bool same_line=true){
     if(same_line) ImGui::SameLine(0,16);

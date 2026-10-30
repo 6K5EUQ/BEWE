@@ -11,11 +11,11 @@
 //
 // 폴더 구조:
 //   recordings/
-//     record/iq/       ← 세션 중 실시간 녹음 (IQ)
-//     record/audio/    ← 세션 중 실시간 녹음 (Audio)
-//     private/iq/      ← 이전 세션 녹음 (프로그램 종료 시 record에서 이동)
-//     private/audio/
-//     Time_temp/       ← TM IQ rolling (기존 유지)
+//     record/iq/       ← 미션 밖 녹음 (IQ)
+//     record/audio/    ← 미션 밖 녹음 (Audio)
+//     Time_temp/       ← TM IQ rolling
+//     hist/join/       ← JOIN 이 받은 HIST
+//     missions/        ← 미션 녹음 (아래 SIGINT Missions)
 
 namespace BEWEPaths {
 
@@ -74,13 +74,9 @@ static inline std::string time_temp_dir(){
 }
 
 // ── HIST (Long-Waterfall image) ─────────────────────────────────────────
-// recordings/hist/host : 본인이 HOST일 때 worker가 누적 기록한 파일
-// recordings/hist/join : 다른 HOST에 JOIN해서 다운로드 받은 파일
+// recordings/hist/join : JOIN 이 다운로드 받은 파일 (HOST 기록은 미션 hist/ 로 간다)
 static inline std::string hist_dir()      { return recordings_dir()+"/hist"; }
-static inline std::string hist_host_dir() { return hist_dir()+"/host"; }
 static inline std::string hist_join_dir() { return hist_dir()+"/join"; }
-// hist_live_dir: JOIN 실시간 수신 임시 파일. 룸 disconnect / 프로그램 종료 시 비움.
-static inline std::string hist_live_dir() { return hist_dir()+"/live"; }
 
 // ── Downloads (JOIN side: Central archive에서 받은 파일 평탄 저장) ──────
 // 모든 다운로드는 station/year/code 폴더 안 만들고 한 곳에 모음.
@@ -99,31 +95,11 @@ static inline std::string db_downloads_sub(const char* sub){
     return db_downloads_dir() + "/" + sub;
 }
 
-// ── Central archive (Central server 머신 측: station-keyed mission archive) ──
-// $HOME/BEWE/DataBase/missions/<station>/<year>/<code>/{iq,audio,hist}/
-static inline std::string central_missions_root(){ return database_dir()+"/missions"; }
-static inline std::string central_mission_station_dir(const std::string& station){
-    return central_missions_root()+"/"+station;
-}
-static inline std::string central_mission_year_dir(const std::string& station, int year){
-    char b[16]; snprintf(b, sizeof(b), "/%04d", year);
-    return central_mission_station_dir(station)+b;
-}
-static inline std::string central_mission_code_dir(const std::string& station, int year,
-                                                   const std::string& code){
-    return central_mission_year_dir(station,year)+"/"+code;
-}
-static inline std::string central_mission_sub_dir(const std::string& station, int year,
-                                                  const std::string& code, const char* sub){
-    return central_mission_code_dir(station,year,code)+"/"+sub;
-}
-
 // ── SIGINT Missions ──────────────────────────────────────────────────────
 // recordings/missions/<station>/<YYYY>/<code>/{iq,audio,hist}/  + mission.info
 // 활성 미션이 있을 때만 신규 녹음이 이 디렉토리로 라우팅됨.
-// station 키가 항상 포함됨 — DGS-1 / DGS-3 같은 다른 station 데이터가 같은 머신에서도
-// 완전히 격리되어 충돌 불가능 (v3.20.0 이전 layout 은 station 없이 recordings/missions/<YYYY>/<code>/
-// 였음 — mission_migrate_old_layout() 에서 한 번만 새 layout 으로 이동).
+// station 키가 항상 포함됨 — DGS-1 / DGS-2 같은 다른 station 데이터가 같은 머신에서도
+// 완전히 격리되어 충돌 불가능.
 static inline std::string missions_root(){ return recordings_dir()+"/missions"; }
 static inline std::string mission_station_dir(const std::string& station){
     return missions_root()+"/"+station;
@@ -156,10 +132,9 @@ static inline void ensure_dirs(){
     mk(data_dir());
     mk(recordings_dir());
     mk(record_dir());    mk(record_iq_dir());    mk(record_audio_dir());
-    // private/ 폐지 — record/ 가 영구 보존. (private_* helper 는 legacy 호환 위해 정의만 유지)
     mk(database_dir());
     mk(time_temp_dir());
-    mk(hist_dir()); mk(hist_host_dir()); mk(hist_join_dir()); mk(hist_live_dir());
+    mk(hist_dir()); mk(hist_join_dir());
     mk(missions_root());
     mk(downloads_dir());
     mk(db_downloads_dir());

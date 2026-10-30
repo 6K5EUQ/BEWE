@@ -1,7 +1,7 @@
 """Daemon wiring: UDS server thread + status writer.
 
 No auto-retrain by design — the operator runs `python -m amc_ai train` and the
-registry hot-swaps when current.json changes. Mirror of ais_ai/daemon.py.
+registry hot-swaps when current.json changes.
 """
 import json
 import logging

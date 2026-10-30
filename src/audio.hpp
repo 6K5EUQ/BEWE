@@ -12,11 +12,9 @@
 // 장치 오픈/recover 실패 시 재연결 지원.
 struct AlsaOut {
     snd_pcm_t* pcm=nullptr;
-    uint32_t   open_sr=AUDIO_SR;
 
     bool open(uint32_t sr=AUDIO_SR){
         close();
-        open_sr=sr;
         int err=snd_pcm_open(&pcm,AUDIO_DEVICE,SND_PCM_STREAM_PLAYBACK,0);
         if(err<0){ fprintf(stderr,"ALSA open: %s\n",snd_strerror(err)); pcm=nullptr; return false; }
 

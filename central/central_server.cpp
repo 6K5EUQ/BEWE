@@ -150,40 +150,6 @@ static std::string db_unique_name(const std::string& base, const char* subdir,
     return cand;
 }
 
-// 기존 flat DataBase/*.wav 를 subdir 로 1회 마이그레이션.
-static void db_migrate_flat_to_subdirs(){
-    std::string base = db_base_dir();
-    DIR* d = opendir(base.c_str());
-    if(!d) return;
-    struct dirent* de;
-    int moved = 0;
-    while((de = readdir(d))){
-        if(de->d_name[0] == '.') continue;
-        std::string fn(de->d_name);
-        // .wav / .bewehist 만 대상 (subdir 폴더는 d_type == DT_DIR 로 skip)
-        bool is_wav  = (fn.size() >= 4 && fn.compare(fn.size()-4, 4, ".wav") == 0);
-        bool is_hist = (fn.size() >= 9 && fn.compare(fn.size()-9, 9, ".bewehist") == 0);
-        if(!is_wav && !is_hist) continue;
-        std::string src = base + "/" + fn;
-        struct stat st{};
-        if(stat(src.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        const char* sub = db_subdir_for(fn.c_str());
-        std::string dst_path;
-        std::string final_name = db_unique_name(base, sub, fn.c_str(), dst_path);
-        if(rename(src.c_str(), dst_path.c_str()) == 0){
-            rename(SigMF::sidecar_path(src).c_str(), SigMF::sidecar_path(dst_path).c_str());
-            moved++;
-            if(final_name != fn){
-                printf("[Central] DB migrate: %s → %s/%s\n", fn.c_str(), sub, final_name.c_str());
-            } else {
-                printf("[Central] DB migrate: %s → %s/\n", fn.c_str(), sub);
-            }
-        }
-    }
-    closedir(d);
-    if(moved) printf("[Central] DB migration: %d file(s) moved into subdirs\n", moved);
-}
-
 static const char* mux_type_name(uint8_t t){
     switch(t){
         case 0x00: return "HB";
@@ -217,11 +183,10 @@ bool CentralServer::start(int port){
         std::string base = home ? std::string(home)+"/BEWE/DataBase" : "/tmp/BEWE/DataBase";
         mkdir(base.c_str(), 0755);
         db_ensure_dirs();
-        db_migrate_flat_to_subdirs();
         schedules_json_path_ = base + "/schedules.json";
         load_schedules_from_json();
 
-        // Mission 영속화 (Phase E)
+        // Mission 영속화
         missions_json_path_ = base + "/missions.json";
         load_missions_from_json();
 
@@ -388,8 +353,6 @@ void CentralServer::handshake(int fd){
                        room->station_id.c_str(), saved_m.size());
             }
         }
-        // (band plan: now host-owned. Host pushes BAND_PLAN_SYNC on each CONN_OPEN.)
-
         // HOST 연결 직후 첫 OP_LIST(HOST만) 전송 → HOST UI 초기화
         build_and_broadcast_op_list(room);
 
@@ -456,12 +419,11 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
     std::vector<uint8_t> buf(PIPE_BUF_SZ);
     uint64_t mux_pkts = 0;
     uint64_t hb_count = 0;
-    uint64_t fft_count = 0, audio_count = 0, other_count = 0;
+    uint64_t fft_count = 0, audio_count = 0;
     uint64_t recv_bytes = 0;
     // 3초 윈도우 카운터 (구간 값)
-    uint64_t win_hb = 0, win_fft = 0, win_audio = 0;
     uint64_t win_bytes = 0;
-    uint64_t win_hb_bytes = 0, win_fft_bytes = 0, win_audio_bytes = 0, win_hist_bytes = 0;
+    uint64_t win_hb_bytes = 0, win_fft_bytes = 0, win_audio_bytes = 0;
     auto last_stat = std::chrono::steady_clock::now();
     auto start_time = last_stat;
 
@@ -509,18 +471,17 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
             }
             double win_sec = stat_elapsed / 1000.0;
             printf("[Central] [STATS] room='%s' uptime=%llds | recv: %.1f KB/s | "
-                   "hb=%.1f KB/s fft=%.1f KB/s audio=%.1f KB/s hist=%.1f KB/s | joins=%zu\n",
+                   "hb=%.1f KB/s fft=%.1f KB/s audio=%.1f KB/s | joins=%zu\n",
                    room->station_id.c_str(),
                    (long long)total_sec,
                    (double)win_bytes / win_sec / 1024.0,
                    (double)win_hb_bytes / win_sec / 1024.0,
                    (double)win_fft_bytes / win_sec / 1024.0,
                    (double)win_audio_bytes / win_sec / 1024.0,
-                   (double)win_hist_bytes / win_sec / 1024.0,
                    join_count);
             last_stat = now_s;
-            win_hb = win_fft = win_audio = win_bytes = 0;
-            win_hb_bytes = win_fft_bytes = win_audio_bytes = win_hist_bytes = 0;
+            win_bytes = 0;
+            win_hb_bytes = win_fft_bytes = win_audio_bytes = 0;
         }
 
         // ── HB ─────────────────────────────────────────────────────────────
@@ -530,7 +491,7 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
             if(hb_count == 0){
                 broadcast_db_list(room);
             }
-            hb_count++; win_hb++;
+            hb_count++;
             win_hb_bytes += CENTRAL_MUX_HDR_SIZE + mux.len;
             if(mux.len > 0){
                 if(buf.size() < mux.len) buf.resize(mux.len);
@@ -623,10 +584,8 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
         // BEWE 타입별 카운트
         if(mux.len >= BEWE_HDR_SIZE){
             uint8_t bt = buf[4];
-            if(bt == BEWE_TYPE_FFT)        { fft_count++;   win_fft++;   win_fft_bytes   += mux.len; }
-            else if(bt == BEWE_TYPE_AUDIO) { audio_count++; win_audio++; win_audio_bytes += mux.len; }
-            else if(bt == BEWE_TYPE_LWF_LIVE_ROW)         win_hist_bytes  += mux.len;
-            else                           other_count++;
+            if(bt == BEWE_TYPE_FFT)        { fft_count++;   win_fft_bytes   += mux.len; }
+            else if(bt == BEWE_TYPE_AUDIO) { audio_count++; win_audio_bytes += mux.len; }
         }
 
         // BEWE 패킷 중앙 처리: 오디오 필터링, CHANNEL_SYNC 인터셉트
@@ -792,7 +751,6 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                 if(!c_op.empty()){ target->enqueue_ctrl(c_op.data(), c_op.size()); cache_count++; }
                 if(!c_sched.empty()){ target->enqueue_ctrl(c_sched.data(), c_sched.size()); cache_count++; }
                 if(!c_mission.empty()){ target->enqueue_ctrl(c_mission.data(), c_mission.size()); cache_count++; }
-                // (band plan: host pushes via CONN_OPEN trigger, no cached send here.)
                 printf("[Central] sent %d cached packets to conn_id=%u\n", cache_count, conn_id);
                 // OPERATOR_LIST 갱신 (새 유저 반영)
                 build_and_broadcast_op_list(room);
@@ -811,8 +769,6 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                                                          : room->cached_status;
         cache.assign(bewe_pkt, bewe_pkt + bewe_len);
     }
-
-    // (BAND_ADD/REMOVE/UPDATE: relay only; host owns the band plan and rebroadcasts.)
 
     // ── SCHED_SYNC 인터셉트: 최신 스냅샷 캐시 + JSON 영속화 후 그대로 브로드캐스트
     if(bewe_type == BEWE_TYPE_SCHED_SYNC){
@@ -849,7 +805,7 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
         // fall-through to dispatch_to_joins
     }
 
-    // ── Mission File Archive (Phase 1): HOST→Central PUSH 처리 ──────────────
+    // ── Mission File Archive: HOST→Central PUSH 처리 ──────────────
     if(bewe_type == BEWE_TYPE_MISSION_FILE_PUSH_META){
         handle_mission_file_push_meta(room, bewe_pkt + BEWE_HDR_SIZE,
                                       bewe_len - BEWE_HDR_SIZE);
@@ -860,66 +816,18 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                                       bewe_len - BEWE_HDR_SIZE);
         return;
     }
-    // HOST가 직접 archive를 조회/조작할 수도 있음 (HOST UI 측에서)
-    if(bewe_type == BEWE_TYPE_MISSION_FILE_LIST_REQ){
-        handle_mission_file_list_req(room, nullptr,
-                                     bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
-    if(bewe_type == BEWE_TYPE_MISSION_FILE_DL_REQ){
-        handle_mission_file_dl_req(room, nullptr,
-                                   bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
     if(bewe_type == BEWE_TYPE_HIST_STAT_REQ){
         handle_hist_stat_req(room, bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
         return;  // HOST→Central 전용
     }
-    if(bewe_type == BEWE_TYPE_MISSION_SYNC_REQ){
-        handle_mission_sync_req(room, nullptr,
-                                bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
-    if(bewe_type == BEWE_TYPE_MISSION_FILE_DELETE){
-        handle_mission_file_delete(room, nullptr,
-                                   bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
-    if(bewe_type == BEWE_TYPE_MISSION_FILE_RENAME){
-        handle_mission_file_rename(room, nullptr,
-                                   bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
-    if(bewe_type == BEWE_TYPE_MISSION_FILE_SET_NOTE){
-        handle_mission_file_set_note(room, nullptr,
-                                     bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
-    if(bewe_type == BEWE_TYPE_DB_SAVE_FROM_ARCHIVE){
-        handle_db_save_from_archive(room, nullptr,
-                                    bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return;
-    }
 
     // ── LWF live stream tap: Central archive 전용 (JOIN으로는 relay 안 함) ──
-    // JOIN은 미션창에서 archive 파일을 수동 다운로드만 — 실시간 row 스트림 불필요.
-    // 예전엔 fall-through 로 JOIN에 broadcast 했으나 80+ KB/s 대역폭만 낭비 (v4.6.0).
-    // 길이 게이트는 fft_row_rate_hz(v13.3 추가) 이전까지만 요구한다 — 구 HOST 의 짧은
-    // LIVE_START 도 받아들이고, 새 필드는 0 으로 채워 넘긴다 (Central 이 row_rate_hz 폴백).
+    // JOIN은 미션창에서 archive 파일을 수동 다운로드만 — 실시간 스트림 불필요.
     if(bewe_type == BEWE_TYPE_LWF_LIVE_START &&
-       bewe_len >= BEWE_HDR_SIZE + offsetof(PktLwfLiveStart, fft_row_rate_hz)){
+       bewe_len >= BEWE_HDR_SIZE + sizeof(PktLwfLiveStart)){
         PktLwfLiveStart ls{};
-        size_t avail = (size_t)bewe_len - BEWE_HDR_SIZE;
-        memcpy(&ls, bewe_pkt + BEWE_HDR_SIZE, std::min(avail, sizeof(ls)));
+        memcpy(&ls, bewe_pkt + BEWE_HDR_SIZE, sizeof(ls));
         archive_hist_on_live_start(room, ls);
-        return;
-    }
-    if(bewe_type == BEWE_TYPE_LWF_LIVE_ROW &&
-       bewe_len >= BEWE_HDR_SIZE + sizeof(PktLwfLiveRowHdr)){
-        const auto* h = reinterpret_cast<const PktLwfLiveRowHdr*>(bewe_pkt + BEWE_HDR_SIZE);
-        uint32_t row_bytes = (uint32_t)(bewe_len - BEWE_HDR_SIZE - sizeof(PktLwfLiveRowHdr));
-        const uint8_t* row = bewe_pkt + BEWE_HDR_SIZE + sizeof(PktLwfLiveRowHdr);
-        archive_hist_on_live_row(room, *h, row, row_bytes);
         return;
     }
     if(bewe_type == BEWE_TYPE_LWF_LIVE_STOP &&
@@ -1046,7 +954,7 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
             }
             char op[33]={}; memcpy(op, payload+128, 32);
             std::string db_base = db_base_dir();
-            // subdir-aware lookup: 분류된 곳 → fallback 3개 subdir → flat 루트
+            // subdir-aware lookup: 분류된 곳 → fallback 3개 subdir
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
             struct stat _st{};
@@ -1056,10 +964,6 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                 for(int i=0;i<3 && !found;i++){
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
                     if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
-                }
-                if(!found){
-                    std::string p = db_base + "/" + fn;  // legacy flat
-                    if(stat(p.c_str(), &_st) == 0) fpath = p;
                 }
             }
             printf("[Central] DB_DOWNLOAD_REQ(HOST): '%s' by '%s' → %s\n", fn, op, fpath.c_str());
@@ -1126,7 +1030,7 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
             char op[33]={}; memcpy(op, payload+128, 32);
             (void)op;
             std::string db_base = db_base_dir();
-            // subdir-aware: 분류 → fallback 3개 → flat
+            // subdir-aware: 분류 → fallback 3개
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
             struct stat _st{};
@@ -1137,7 +1041,6 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
                     if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
                 }
-                if(!found) fpath = db_base + "/" + fn;
             }
             std::string ipath = SigMF::sidecar_path(fpath);
             int r1 = remove(fpath.c_str());
@@ -1153,24 +1056,12 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
         return;
     }
 
-    // ── REPORT_ADD from HOST: emitter DB ingest only (no .info disk) ──
-    if(bewe_type == 0x23){
-        const uint8_t* payload = bewe_pkt + BEWE_HDR_SIZE;
-        size_t plen = bewe_len - BEWE_HDR_SIZE;
-        if(plen >= sizeof(PktReportAdd)){
-            auto* ra = reinterpret_cast<const PktReportAdd*>(payload);
-            printf("[Central] REPORT_ADD(HOST): '%s'\n", ra->filename);
-            ingest_report_to_emitter_db(ra->filename, ra->reporter, ra->info_data);
-        }
-        return;
-    }
-
     // ── 기타 패킷 (FFT, HEARTBEAT, STATUS 등): 타입에 따라 분류 ─────────
     // FFT: auth 완료된 JOIN에게만, 전용 send_queue (대용량, 드롭 허용)
     // 제어(HEARTBEAT/STATUS/CMD_ACK 등): ctrl_queue (우선 전송, 드롭 없음)
     bool is_fft = (bewe_type == BEWE_TYPE_FFT);
-    // v13.3: 미션 활성이면 FFT 스트림을 그대로 .bewehist 로 기록 (HOST 가 LWF_LIVE_ROW
-    // 를 따로 보내지 않는다). relay 는 그대로 이어진다 — JOIN 은 종전대로 FFT 를 받는다.
+    // 미션 활성이면 FFT 스트림을 그대로 .bewehist 로 기록한다. relay 는 그대로
+    // 이어진다 — JOIN 은 FFT 를 받는다.
     if(is_fft) archive_hist_on_fft(room, bewe_pkt, bewe_len);
     // FILE_DATA(0x0D)/FILE_META(0x0E)는 별도 file_queue로 분리해 backpressure 유발
     bool is_file = (bewe_type == 0x0D || bewe_type == 0x0E);
@@ -1181,12 +1072,6 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                     bewe_type == BEWE_TYPE_SCHED_SYNC || // 예약 리스트 동기화
                     bewe_type == 0x31 ||                 // BAND_PLAN_SYNC (드롭 불가, 큰 패킷)
                     bewe_type == 0x35 ||                 // BAND_CAT_SYNC
-                    bewe_type == 0x39 ||                 // LWF_LIST (single-target, 6.6KB)
-                    bewe_type == 0x3C ||                 // LWF_LIVE_START
-                    bewe_type == 0x3D ||                 // LWF_LIVE_ROW (행 누락 = stream 깨짐)
-                    bewe_type == 0x3E ||                 // LWF_LIVE_STOP
-                    bewe_type == 0x3F ||                 // LWF_LIVE_REQ (JOIN→host opt-in)
-                    bewe_type == 0x40 ||                 // LWF_DELETE_REQ (JOIN→host)
                     // DF 는 전부 드롭 불가다. 설정은 정본이라 한 번 놓치면 JOIN 이
                     // 하드코딩 기본값을 든 채로 남고, 결과는 사건 그 자체라
                     // 유실되면 그 측정이 통째로 없던 일이 된다. 셋 다 저빈도
@@ -1281,8 +1166,6 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
         broadcast_db_list(room, je.get());
         return true;
     }
-
-    // (BAND_ADD/REMOVE/UPDATE: relay to host. Host applies + rebroadcasts.)
 
     // ── AUTH_REQ: HOST에 포워드 (HOST가 처리), 릴레이는 이름만 캐시 ──
     if(bewe_type == BEWE_TYPE_AUTH_REQ){
@@ -1422,10 +1305,6 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
                     if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
                 }
-                if(!found){
-                    std::string p = db_base + "/" + fn;
-                    if(stat(p.c_str(), &_st) == 0) fpath = p;
-                }
             }
             printf("[Central] DB_DOWNLOAD_REQ: '%s' by '%s' → %s conn_id=%u\n", fn, op, fpath.c_str(), je->conn_id);
 
@@ -1505,7 +1384,6 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
                     if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
                 }
-                if(!found) fpath = db_base + "/" + fn;
             }
             std::string ipath = SigMF::sidecar_path(fpath);
             int r1 = remove(fpath.c_str());
@@ -1544,7 +1422,6 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
                     if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
                 }
-                if(!found) fpath = db_base + "/" + fn;
             }
             bool ok = SigMF::update_note(fpath, nt);
             printf("[Central] DB_SET_NOTE %s (ok=%d, %zu chars)\n", fpath.c_str(), (int)ok, strlen(nt));
@@ -1576,7 +1453,7 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             lim = r->limit > 0 ? r->limit : MAX_EMITTERS_PER_PKT;
             if(lim > MAX_EMITTERS_PER_PKT) lim = MAX_EMITTERS_PER_PKT;
         }
-        send_emitter_list_page(je, room, je->conn_id, off, lim);
+        send_emitter_list_page(je, off, lim);
         return true;
     }
     if(bewe_type == BEWE_TYPE_SIGHTING_LIST_REQ){
@@ -1593,7 +1470,7 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             lim = r->limit > 0 ? r->limit : MAX_SIGHTINGS_PER_PKT;
             if(lim > MAX_SIGHTINGS_PER_PKT) lim = MAX_SIGHTINGS_PER_PKT;
         }
-        send_sighting_list_page(je, room, je->conn_id, filter, off, lim);
+        send_sighting_list_page(je, filter, off, lim);
         return true;
     }
     if(bewe_type == BEWE_TYPE_EMITTER_UPSERT){
@@ -1673,7 +1550,7 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
         return false;  // 소스 방 HOST에도 포워드
     }
 
-    // ── Mission File Archive (Phase 1): JOIN→Central 조회/조작 ───────────
+    // ── Mission File Archive: JOIN→Central 조회/조작 ───────────
     // 응답은 je->enqueue_ctrl/file로 직접 전송. HOST 포워드 안 함 (Central 자체 처리).
     if(bewe_type == BEWE_TYPE_MISSION_FILE_LIST_REQ){
         handle_mission_file_list_req(room, je,
@@ -1693,11 +1570,6 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
     }
     if(bewe_type == BEWE_TYPE_MISSION_FILE_DELETE){
         handle_mission_file_delete(room, je,
-                                   bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
-        return true;
-    }
-    if(bewe_type == BEWE_TYPE_MISSION_FILE_RENAME){
-        handle_mission_file_rename(room, je,
                                    bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
         return true;
     }
@@ -1802,12 +1674,9 @@ void CentralServer::build_and_broadcast_op_list(std::shared_ptr<HostRoom> room){
     printf("[Central] OP_LIST broadcast: %d operators room='%s'\n", count, room->station_id.c_str());
 }
 
-
-// ── DB_LIST broadcast ─────────────────────────────────────────────────────
-// ── 미션 아카이브 → DB 서버 내부 복사 (v13.15) ───────────────────────────
-// 예전엔 JOIN 이 아카이브 파일을 통째로 내려받았다가 DB_SAVE_META/DATA 로 다시
-// 올렸다. 두 트리 모두 Central 디스크 위에 있으므로 왕복이 통째로 낭비다.
-// 여기서는 파일을 읽어 그대로 쓰기만 한다 — 네트워크로 나가는 바이트가 없다.
+// ── 미션 아카이브 → DB 서버 내부 복사 ───────────────────────────────────
+// 두 트리 모두 Central 디스크 위에 있으므로 JOIN 왕복(내려받았다 다시 올리기)이
+// 필요 없다. 여기서는 파일을 읽어 그대로 쓰기만 한다 — 네트워크로 나가는 바이트가 없다.
 void CentralServer::handle_db_save_from_archive(std::shared_ptr<HostRoom> room,
                                                 std::shared_ptr<JoinEntry> requester,
                                                 const uint8_t* payload, size_t plen){
@@ -1903,6 +1772,7 @@ void CentralServer::handle_db_save_from_archive(std::shared_ptr<HostRoom> room,
     broadcast_db_list(room);
 }
 
+// ── DB_LIST broadcast ─────────────────────────────────────────────────────
 void CentralServer::broadcast_db_list(std::shared_ptr<HostRoom> room, JoinEntry* only){
     // ~/BEWE/DataBase/{iq,audio,hist}/ 모두 스캔.
     // 1단계: (mtime, path) 만 수집 — sidecar 파싱은 목록에 실릴 상위 500개만 한다.
@@ -2015,7 +1885,6 @@ void CentralServer::broadcast_db_list(std::shared_ptr<HostRoom> room, JoinEntry*
     printf("[Central] DB_LIST broadcast: %u files\n", cnt);
 }
 
-// ── CHANNEL_SYNC audio_mask 재작성 + broadcast ───────────────────────────
 // ── Module control plane ────────────────────────────────────────────────
 // 일 단위 저장 (Central 집계본): ~/BEWE/modules/<mod>/<mod>_YYYYMMDD.dat
 // 레코드 = u32 len + (MpData + 모듈 payload)
@@ -2116,7 +1985,8 @@ static bool module_read_today(const char* mod, std::string& out){
 
 // ── AIS 온디맨드 스트림 빌더 (Central) ───────────────────────────────────────
 // 저장 .dat 레코드 = u32 len + (MpData + AisWireMsg). 아래 빌더는 재직렬화하여 항상
-// 현행 AisWireMsg 포맷으로 출력 (구버전 .dat 레코드는 앞 필드 오프셋 불변 → 안전, rx_cnt=0).
+// 현행 AisWireMsg 포맷으로 출력. 길이가 다른 레코드도 min(plen,sizeof) 로 읽는다
+// (짧으면 나머지 0, 길면 꼬리 무시 — 앞 필드 오프셋은 불변).
 namespace {
 struct AisRB { std::array<uint8_t, sizeof(MpData)> md; AisWireMsg w; };
 
@@ -3132,8 +3002,8 @@ static std::vector<uint8_t> pkt_sched_sync_from_entries(
 //   {"stations":[
 //     {"station_id":"...","missions":[
 //       {"state":N,"op_index":N,"rollover":N,"year":N,"code":"A03",
-//        "start_utc":N,"end_utc":N,"name":"...","purpose":"...",
-//        "target":"...","started_by":"...","notes":"..."},
+//        "start_utc":N,"end_utc":N,"started_by":"...","station":"...",
+//        "host":"...","lat":N,"lon":N,"sdr":"...","antenna":"..."},
 //       ...
 //     ]}
 //   ]}
@@ -3490,9 +3360,6 @@ void CentralServer::load_schedules_from_json(){
            total_loaded, sched_by_station_.size());
 }
 
-// (Band plan persistence: removed. Each HOST owns ~/BEWE/band_plan.json.
-//  Central just relays BAND_PLAN_SYNC and BAND_ADD/UPDATE/REMOVE.)
-
 // ── Signal Library / Emitter DB ────────────────────────────────────────
 
 // helper: copy std::string into fixed char[N] (NUL-terminated)
@@ -3577,8 +3444,6 @@ void CentralServer::ingest_report_to_emitter_db(const char* filename,
 
 // 한 conn에 emitter 페이지 전송 (sender == je: JOIN으로 / je == nullptr + room: HOST에).
 void CentralServer::send_emitter_list_page(std::shared_ptr<JoinEntry> je,
-                                           std::shared_ptr<HostRoom> room,
-                                           uint16_t conn_id,
                                            uint16_t off, uint16_t lim){
     std::vector<BeweCentral::Emitter> rows;
     uint16_t total = 0;
@@ -3593,16 +3458,11 @@ void CentralServer::send_emitter_list_page(std::shared_ptr<JoinEntry> je,
     for(size_t i=0;i<rows.size();i++) emitter_to_wire(rows[i], arr[i]);
 
     auto bewe = make_bewe_packet(BEWE_TYPE_EMITTER_LIST, payload.data(), (uint32_t)payload_sz);
-    if(je && je->fd >= 0 && je->authed){
+    if(je && je->fd >= 0 && je->authed)
         je->enqueue_ctrl(bewe.data(), bewe.size());
-    } else if(room){
-        enqueue_host_send(room, conn_id, CentralMuxType::DATA, bewe.data(), (uint32_t)bewe.size());
-    }
 }
 
 void CentralServer::send_sighting_list_page(std::shared_ptr<JoinEntry> je,
-                                             std::shared_ptr<HostRoom> room,
-                                             uint16_t conn_id,
                                              const std::string& euid_filter,
                                              uint16_t off, uint16_t lim){
     std::vector<BeweCentral::Sighting> rows;
@@ -3619,10 +3479,7 @@ void CentralServer::send_sighting_list_page(std::shared_ptr<JoinEntry> je,
     for(size_t i=0;i<rows.size();i++) sighting_to_wire(rows[i], arr[i]);
 
     auto bewe = make_bewe_packet(BEWE_TYPE_SIGHTING_LIST, payload.data(), (uint32_t)payload_sz);
-    if(je && je->fd >= 0 && je->authed){
+    if(je && je->fd >= 0 && je->authed)
         je->enqueue_ctrl(bewe.data(), bewe.size());
-    } else if(room){
-        enqueue_host_send(room, conn_id, CentralMuxType::DATA, bewe.data(), (uint32_t)bewe.size());
-    }
 }
 

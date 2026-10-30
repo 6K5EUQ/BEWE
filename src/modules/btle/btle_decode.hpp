@@ -28,8 +28,6 @@
 class BtleDecoder {
 public:
     std::function<void(const BtleRecord&)> on_record;
-    // 디버그: 길이정상 후보마다 (pdu,len,dewhitened bytes, calc/rx CRC). 기본 null.
-    std::function<void(int,int,const uint8_t*,uint32_t,uint32_t)> on_debug;
 
     // ── 진단 카운터 (워커가 주기적으로 읽어 로그) ──
     long  dg_samp=0, dg_sync=0, dg_lenok=0, dg_ok=0, dg_fail=0;
@@ -180,7 +178,6 @@ private:
         uint32_t rx   = (uint32_t)raw[2+length] | ((uint32_t)raw[3+length]<<8)
                       | ((uint32_t)raw[4+length]<<16);
         bool ok = (calc==rx);
-        if(on_debug) on_debug(pdu_type, length, raw, calc, rx);
         // CRC 통과 시에만 패킷만큼 소비. 실패면 0 반환 → 가짜 sync 가 근처 진짜
         // 패킷을 건너뛰지 않게(다음 샘플부터 재스캔). 실측: 수율 ↑, 임계 민감도 ↓.
         if(!ok){ dg_fail++; return 0; }

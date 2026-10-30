@@ -18,10 +18,6 @@ struct HWConfig {
     uint32_t sample_rate     = 0;       // Hz (실제 설정값)
     float    sample_rate_mhz = 0.0f;    // sample_rate / 1e6
 
-    // 주파수 범위
-    double   freq_min_hz     = 0.0;
-    double   freq_max_hz     = 0.0;
-
     // IQ 스케일: BladeRF SC16_Q11 = 2048.0, RTL-SDR uint8 offset = 128
     float    iq_scale        = 2048.0f; // int16→float 정규화
     float    iq_offset       = 0.0f;    // uint8 중심값 (RTL=127.5, BladeRF=0)
@@ -79,12 +75,10 @@ struct HWConfig {
         }
         return best;
     }
-    // 워터폴 행 속도를 HW에 관계없이 동일하게 유지 (37.5 rows/sec 기준)
     // 워터폴 갱신 속도 (1초당 행 수). 18 Hz 이상이면 인간 시각에 부드럽게 보임.
     // 네트워크 트래픽 절약을 위해 기본 18 Hz. 너무 낮추면 (<10) 끊겨 보임.
     static constexpr float TARGET_ROWS_PER_SEC = 18.0f;
 
-    float eff_bw_mhz() const { return sample_rate_mhz * eff_bw_ratio; }
     float nyq_mhz()    const { return sample_rate_mhz * 0.5f; }
 
     // fft_size에 맞는 time_average 자동 계산
@@ -104,8 +98,6 @@ inline HWConfig make_bladerf_config(uint32_t actual_sr){
     c.type            = HWType::BLADERF;
     c.sample_rate     = actual_sr;
     c.sample_rate_mhz = actual_sr / 1e6f;
-    c.freq_min_hz     = 47e6;
-    c.freq_max_hz     = 6000e6;
     c.iq_scale        = 2048.0f;
     c.iq_offset       = 0.0f;
     c.eff_bw_ratio    = 1.0f;
@@ -122,8 +114,6 @@ inline HWConfig make_pluto_config(uint32_t actual_sr){
     c.type            = HWType::PLUTO;
     c.sample_rate     = actual_sr;
     c.sample_rate_mhz = actual_sr / 1e6f;
-    c.freq_min_hz     = 70e6;       // firmware hack 없으면 325MHz
-    c.freq_max_hz     = 6000e6;     // firmware hack 없으면 3800MHz
     c.iq_scale        = 2048.0f;    // libiio 12-bit signed
     c.iq_offset       = 0.0f;
     c.eff_bw_ratio    = 1.0f;
@@ -151,8 +141,6 @@ inline HWConfig make_rtlsdr_config(uint32_t actual_sr){
     c.type            = HWType::RTLSDR;
     c.sample_rate     = actual_sr;
     c.sample_rate_mhz = actual_sr / 1e6f;
-    c.freq_min_hz     = 500e3;
-    c.freq_max_hz     = 1766e6;
     c.iq_scale        = 127.5f;
     c.iq_offset       = 127.5f;
     c.eff_bw_ratio    = 1.0f;
@@ -175,8 +163,6 @@ inline HWConfig make_kraken_config(uint32_t actual_sr){
     c.type            = HWType::KRAKEN;
     c.sample_rate     = actual_sr;
     c.sample_rate_mhz = actual_sr / 1e6f;
-    c.freq_min_hz     = 24e6;       // R820T2. heimdall 은 direct sampling 을 안 쓴다
-    c.freq_max_hz     = 1766e6;
     c.iq_scale        = 2048.0f;
     c.iq_offset       = 0.0f;
     c.eff_bw_ratio    = 1.0f;

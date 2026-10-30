@@ -1,15 +1,13 @@
 #pragma once
-// Long-Waterfall (host-side): post-FFT magnitude → 1 byte/bin → disk file,
-// rotated on SR/CF/fft_size/IQ-rolling on-off changes. CLI/GUI 공용.
+// Long-Waterfall (HIST, host-side): post-FFT magnitude → 1 byte/bin → disk file,
+// rotated on SR/CF/fft_size changes.
 //
 // Worker thread polls FFTViewer::fft_data + total_ffts, max-hold compresses
 // capture rows down to ~5 row/sec, quantizes float dB to uint8 (db_min..db_max
-// → 0..255), appends to .bewewf file under ~/BEWE/recordings/long_waterfall/.
+// → 0..255), appends to .bewehist under the active mission hist dir.
 //
-// File format (62B header rounded to 64, then raw rows):
-//   "BWWF"(4) ver(2) fft_size(4) sample_rate(8) center_freq(8)
-//   row_rate_hz(4 float) db_min(4 float) db_max(4 float) start_utc(8) reserved(16)
-// Each row = fft_size bytes.
+// File format: FileHeader (128 B, 아래) + rows (v3 raw fft_size bytes/row,
+// v4 block-zstd — V4Ext 참조).
 
 #include <cstdint>
 #include <cstdio>
@@ -126,10 +124,6 @@ void set_drop_counter(std::function<uint64_t()> fn);
 // Currently-open file path (empty if worker idle / not recording). Thread-safe snapshot.
 std::string current_file_path();
 
-// Scan ~/BEWE/recordings/long_waterfall/ → fill PktLwfList from on-disk headers.
-// Skips files that are not valid .bewewf (header missing / wrong magic).
-void scan_dir_into_list(::PktLwfList& out);
-
 // Scan `dir` for stale "...-LIVE.bewehist" files (host crashed before close → rename
 // never ran) and finalize them using file mtime as end time. Skips `active_basename`
 // if it matches the currently-recording file. Safe to call from any thread.
@@ -137,23 +131,21 @@ void finalize_stale_live_in_dir(const std::string& dir,
                                  const std::string& active_basename);
 
 // Convenience: finalize stale LIVE files in well-known HIST dirs
-// (host dir, join dir, live dir, active mission hist dir). Called from
+// (join dir, active mission hist dir, all mission hist dirs). Called from
 // start_worker() and on mission start.
 void finalize_stale_live_all();
 
-// ── Live broadcast hooks ───────────────────────────────────────────────
-// Set by host wiring (cli_host / ui). Worker calls these inside open/flush/close
-// so NetServer can fan out LIVE_START / LIVE_ROW / LIVE_STOP to all JOINs.
+// ── Live hooks ─────────────────────────────────────────────────────────
+// Set by host wiring (cli_host). Worker calls these on file open/close so
+// NetServer can send LIVE_START / LIVE_STOP to Central (HIST archive).
 // Callbacks must be cheap (queue-only); worker thread invokes them directly.
 struct LiveCallbacks {
     std::function<void(const ::PktLwfLiveStart&)> on_start;
-    std::function<void(const ::PktLwfLiveRowHdr& hdr,
-                       const uint8_t* row, uint32_t row_bytes)> on_row;
     std::function<void(const ::PktLwfLiveStop&)>  on_stop;
 };
 void set_live_callbacks(const LiveCallbacks& cbs);
 
-// Build PktLwfLiveStart from currently open LIVE file header (for new JOIN).
+// Build PktLwfLiveStart from currently open LIVE file header.
 // Returns false if no file is currently open.
 bool snapshot_live_start(::PktLwfLiveStart& out);
 
@@ -192,7 +184,6 @@ inline double hist_lon_east(float station_lon){ return -(double)station_lon; }
 // 종료 시 -LIVE → -<HHMM> 로 rename (KST 기준).
 // MissCode: A=Jan, B=Feb, ..., L=Dec (alphabet, 'I' 포함).
 // HHMM/날짜는 항상 KST(UTC+9) — viewer 상단 Start/Stop 표시와 일치.
-// utc_offset_hours 파라미터는 호환성을 위해 남기지만 무시 (KST 강제).
 inline char mission_letter(int mon0_11){ return (char)('A' + mon0_11); }
 inline const char* month_abbr3(int mon0_11){
     static const char* m[] = {"Jan","Feb","Mar","Apr","May","Jun",
@@ -210,7 +201,6 @@ inline std::string sanitize_station_hist(const char* sn){
     return s;
 }
 inline std::string build_hist_filename_live(uint64_t start_utc, uint64_t cf_hz,
-                                             int /*utc_offset_hours_ignored*/,
                                              const char* station_name = nullptr){
     struct tm tm_loc; KST::to_tm((time_t)start_utc, tm_loc);
     double cf_mhz = (double)cf_hz / 1e6;
@@ -226,11 +216,9 @@ inline std::string build_hist_filename_live(uint64_t start_utc, uint64_t cf_hz,
 }
 // Returns finalized basename when given a "...-LIVE.bewehist" basename + end_utc.
 // If input doesn't match, returns input unchanged.
-// 새 형식: 1600-1624.bewehist (KST 기준, Z 접미사 제거).
-// 기존 -HHMMZ.bewehist 파일도 같은 dir에 공존 가능 (둘 다 valid).
+// 형식: 1600-1624.bewehist (KST 기준).
 inline std::string build_hist_filename_finalize(const std::string& live_name,
-                                                 uint64_t end_utc,
-                                                 int /*utc_offset_hours_ignored*/){
+                                                 uint64_t end_utc){
     auto pos = live_name.rfind("-LIVE.bewehist");
     if(pos == std::string::npos) return live_name;
     struct tm tm_loc; KST::to_tm((time_t)end_utc, tm_loc);

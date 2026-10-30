@@ -192,7 +192,6 @@ static bool s_registered = [](){
     BeweModule m{};
     m.id    = "wifi";
     m.label = "WiFi";
-    m.planned = false;
     m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 복조 없는 채널필터에 활성화
 #ifndef BEWE_HEADLESS
     m.draw_content = &draw_content;

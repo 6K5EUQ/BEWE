@@ -249,7 +249,6 @@ static bool s_registered = [](){
     BeweModule m{};
     m.id    = "elrs";
     m.label = "ELRS";
-    m.planned = false;
     m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 광대역 raw 채널 — 자체 복조
 #ifndef BEWE_HEADLESS
     m.draw_content = &draw_content;

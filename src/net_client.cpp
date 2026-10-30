@@ -46,7 +46,7 @@ bool NetClient::connect_fd(int fd, const char* id, const char* pw, uint8_t tier)
     if(!cpy(id))
         if(!cpy(login_get_id()))
             cpy("guest");
-    // strncpy 도 사용자 id 가 char[32] 꽉 차면 null 안 들어감 → memset 으로 보장
+    // strncpy 도 사용자 id 가 char[32] 꽉 차면 null 안 들어감 → req{} 0 초기화 + size-1 복사로 보장
     PktAuthReq req{};
     strncpy(req.id, id_buf, sizeof(req.id) - 1);
     strncpy(req.pw, pw ? pw : "", sizeof(req.pw) - 1);
@@ -141,7 +141,7 @@ bool NetClient::connect_fd(int fd, const char* id, const char* pw, uint8_t tier)
     return true;
 }
 
-// ── FFT buffer pop (1s delay) ─────────────────────────────────────────────
+// ── FFT buffer pop (DISPLAY_DELAY_US delay) ─────────────────────────────────────────────
 bool NetClient::pop_fft_frame(FftFrame& out){
     auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -300,8 +300,6 @@ void NetClient::recv_loop(){
                 stat_rx_fft_bytes.fetch_add(total_bytes, std::memory_order_relaxed); break;
             case PacketType::AUDIO_FRAME:
                 stat_rx_audio_bytes.fetch_add(total_bytes, std::memory_order_relaxed); break;
-            case PacketType::HEARTBEAT:
-                stat_rx_hb_bytes.fetch_add(total_bytes, std::memory_order_relaxed); break;
             case PacketType::DB_SAVE_META:
             case PacketType::DB_SAVE_DATA:
             case PacketType::DB_DOWNLOAD_DATA:
@@ -338,7 +336,7 @@ void NetClient::handle_packet(PacketType type,
 
     case PacketType::FFT_META: {
         // HOST 의 실제 입력 FFT 크기 (pad 역산 불가한 헤드리스 HOST 대응).
-        // 구 HOST 는 이 패킷을 안 보내므로 fft_input_size_ 가 0 으로 남고 → 역산 폴백.
+        // 첫 FFT_META 가 오기 전까지는 0 → 수신측이 /FFT_PAD_FACTOR 로 폴백.
         if(len < sizeof(PktFftMeta)) break;
         auto* mm = reinterpret_cast<const PktFftMeta*>(payload);
         if(mm->fft_input_size > 0 && mm->fft_size > 0)
@@ -408,7 +406,7 @@ void NetClient::handle_packet(PacketType type,
         frm.cf_hz     = fh->center_freq_hz;
         frm.sr        = fh->sample_rate;
         frm.fft_sz    = real_fft_size;
-        frm.fft_input_size = fis;   // 0 = 구 HOST(FFT_META 없음) → 수신측이 /FFT_PAD_FACTOR 로 폴백
+        frm.fft_input_size = fis;   // 0 = FFT_META 미수신 → 수신측이 /FFT_PAD_FACTOR 로 폴백
         frm.pmin      = fh->power_min;
         frm.pmax      = fh->power_max;
         frm.wall_time = fh->wall_time;
@@ -422,16 +420,6 @@ void NetClient::handle_packet(PacketType type,
             if(fft_queue_.size() >= FFT_QUEUE_MAX)
                 fft_queue_.pop_front();
             fft_queue_.push_back(std::move(frm));
-        }
-        // 단일 프레임도 업데이트 (legacy 호환)
-        {
-            std::lock_guard<std::mutex> lk(fft_mtx);
-            cf_hz        = fh->center_freq_hz;
-            sr           = fh->sample_rate;
-            fft_sz       = (uint16_t)real_fft_size;   // 플래그(bit30/31) 제거한 실제 크기
-            pmin         = fh->power_min;
-            pmax         = fh->power_max;
-            fft_wall_time= fh->wall_time;
         }
         fft_seq.fetch_add(1, std::memory_order_release);
         break;
@@ -537,24 +525,6 @@ void NetClient::handle_packet(PacketType type,
         break;
     }
 
-    case PacketType::LWF_LIST: {
-        if(len < sizeof(PktLwfList)) break;
-        if(on_lwf_list){
-            PktLwfList list{};
-            memcpy(&list, payload, sizeof(list));
-            on_lwf_list(list);
-        }
-        break;
-    }
-    case PacketType::LWF_DL_DATA: {
-        // Deprecated: HIST download now uses FILE_META/FILE_DATA. Drop silently.
-        break;
-    }
-
-    // LWF_LIVE_START/ROW/STOP (v4.6.0): JOIN은 실시간 hist 스트림 안 받음 — Central
-    // archive 가 source-of-truth, 미션창에서 수동 다운로드만. Central 이 fan-out
-    // 차단하지만 구버전 경로로 도달해도 silently drop.
-
     case PacketType::WF_EVENT: {
         if(len < sizeof(PktWfEvent)) break;
         auto* ev = reinterpret_cast<const PktWfEvent*>(payload);
@@ -636,7 +606,6 @@ void NetClient::handle_packet(PacketType type,
             if(off + esz > len) break;
             memcpy(&op_list.ops[i], payload + off, esz);
         }
-        op_list_updated.store(true);
         fprintf(stderr, "[net_cli] OPERATOR_LIST recv cnt=%u len=%zu first='%s'\n",
                 (unsigned)cnt, len, cnt > 0 ? op_list.ops[0].name : "(empty)");
         break;
@@ -719,43 +688,28 @@ void NetClient::handle_packet(PacketType type,
         auto* d = reinterpret_cast<const PktDiskStat*>(payload);
         if(d->source == 0){
             remote_host_disk_free.store(d->free_bytes,  std::memory_order_relaxed);
-            remote_host_disk_total.store(d->total_bytes, std::memory_order_relaxed);
         } else if(d->source == 1){
             remote_central_disk_free.store(d->free_bytes,  std::memory_order_relaxed);
-            remote_central_disk_total.store(d->total_bytes, std::memory_order_relaxed);
         }
         break;
     }
 
     case PacketType::HEARTBEAT: {
-        if(len < 4) break; // 최소 기존 4바이트 호환
+        if(len < sizeof(PktHeartbeat)) break;
         auto* hb = reinterpret_cast<const PktHeartbeat*>(payload);
         host_state.store((int)hb->host_state);
         remote_sdr_temp_c.store(hb->sdr_temp_c);
         remote_sdr_state.store(hb->sdr_state);
         remote_iq_on.store(hb->iq_on);
-        // 말미 추가 필드. 구 HOST 는 여기까지 안 보내므로 len 으로 가른다.
-        if(len >= (int)(offsetof(PktHeartbeat, df_state) + 1)){
-            remote_df_state.store(hb->df_state);
-            remote_df_snr_thr.store(hb->df_snr_thr);
-        }
-        // 구 HOST(host_up_x100 이전)와의 호환 — 확장 필드는 별도 게이트
-        if(len >= offsetof(PktHeartbeat, host_up_x100)){
-            remote_host_cpu.store(hb->host_cpu_pct);
-            remote_host_ram.store(hb->host_ram_pct);
-            remote_host_cpu_temp.store(hb->host_cpu_temp_c);
-            remote_host_bat.store(hb->host_bat_pct);
-            // 말미 확장 필드는 각각 자기 오프셋으로 게이트 — 구 HOST 와 섞여도 안전
-            if(len >= offsetof(PktHeartbeat, host_bat_ac))
-                remote_host_up_x100.store(hb->host_up_x100);
-            if(len >= (int)(offsetof(PktHeartbeat, host_bat_ac) + 1))
-                remote_host_bat_ac.store(hb->host_bat_ac);
-            if(len >= (int)(offsetof(PktHeartbeat, uplink_bars) + 1)){
-                remote_uplink_kind.store(hb->uplink_kind);
-                remote_uplink_bars.store(hb->uplink_bars);
-            }
-            remote_fpga_state.store(len >= (int)(offsetof(PktHeartbeat, fpga_state) + 1)
-                                    ? hb->fpga_state : 0);
+        remote_df_state.store(hb->df_state);
+        remote_host_cpu.store(hb->host_cpu_pct);
+        remote_host_cpu_temp.store(hb->host_cpu_temp_c);
+        remote_host_bat.store(hb->host_bat_pct);
+        remote_host_up_x100.store(hb->host_up_x100);
+        remote_uplink_kind.store(hb->uplink_kind);
+        remote_uplink_bars.store(hb->uplink_bars);
+        remote_fpga_state.store(hb->fpga_state);
+        {
             std::lock_guard<std::mutex> lk(remote_antenna_mtx);
             memcpy(remote_antenna, hb->antenna, sizeof(remote_antenna));
             remote_antenna[sizeof(remote_antenna)-1] = '\0';
@@ -861,12 +815,6 @@ void NetClient::handle_packet(PacketType type,
         if(len < sizeof(PktMissionFileDlData) + cb) break;
         const uint8_t* raw = payload + sizeof(PktMissionFileDlData);
         if(on_mission_file_dl_data) on_mission_file_dl_data(*p, raw, cb);
-        break;
-    }
-    case PacketType::MISSION_FILE_PUSH_ACK: {
-        if(len < sizeof(PktMissionFilePushAck)) break;
-        auto* p = reinterpret_cast<const PktMissionFilePushAck*>(payload);
-        if(on_mission_file_push_ack) on_mission_file_push_ack(*p);
         break;
     }
     case PacketType::MISSION_SYNC_FOR: {

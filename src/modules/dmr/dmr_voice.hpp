@@ -38,7 +38,7 @@ public:
     // Embedded LC (음성 B–E 조각 4개) 복원 성공 시: 슬롯 0/1, LC 9바이트 (FLCO·FID·SVC·DST·SRC)
     std::function<void(int, const uint8_t*)> on_elc;
 
-    // 튜닝 파라미터 (하니스 비교용으로 노출)
+    // 튜닝 파라미터
     float thr_acq  = 0.85f;   // 포착: 정규화 상관 하한
     int   mis_acq  = 1;       // 포착: 하드 불일치 상한
     float thr_cf   = 0.80f;   // 확정(2번째 SYNC)·새 통화 A

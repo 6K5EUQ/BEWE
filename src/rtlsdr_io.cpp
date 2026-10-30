@@ -12,11 +12,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-// (v13.19.0) rtl_usb_reset() 제거. 호출처가 하나도 없는 죽은 코드였고, 동작도
-// "첫 번째 0bda:2838" 을 잡는 방식이라 KrakenSDR 처럼 동글 5개가 꽂힌 환경에선
-// 남의 장치를 리셋했다. 살아있는 리셋 경로는 bladerf_io.cpp 의
-// usb_reset_vidpid() / usb_deep_powercycle() 이고, 둘 다 소유 시리얼로 스코프된다.
-
 // RTL-SDR V4 고정 파라미터
 static constexpr uint32_t RTL_SAMPLE_RATE = 2560000;  // 2.56 MSPS (3.2M 은 USB/Pi 에서 샘플드롭 잦음)
 static constexpr int      RTL_BUF_COUNT   = 32;       // async 버퍼 수
@@ -131,9 +126,7 @@ bool FFTViewer::initialize_rtlsdr(float cf_mhz){
     fft_data.resize((size_t)FFT_HISTORY_ROWS*fft_size);
     current_spectrum.resize(fft_size,-100.0f);
 
-    char title[256]; snprintf(title,256,"BEWE (" BEWE_VERSION ")");
-    (void)cf_mhz;
-    window_title=title; display_power_min=-100; display_power_max=0;
+    display_power_min=-100; display_power_max=0;
     fft_in =fftwf_alloc_complex(fft_size);
     fft_out=fftwf_alloc_complex(fft_size);
     memset(fft_in, 0, fft_size*sizeof(fftwf_complex));

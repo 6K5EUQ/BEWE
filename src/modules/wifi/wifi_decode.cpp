@@ -1,5 +1,5 @@
 // ── WiFi HOST 워커: IQ ring 독립 read-ptr 탭 → 채널 DDC(주파수이동+LPF+데시메이트)
-//    → ~20 MSPS 채널 baseband → (M1) 진단 측정 + IQ 덤프 / (M2+) 802.11 비콘 디코드.
+//    → ~20 MSPS 채널 baseband → 진단 측정 + IQ 덤프 + 802.11 비콘 디코드 (OFDM/DSSS).
 // demod_worker / 오디오 ring 과 완전 분리. 결과는 host_emit() 으로 로그+저장+브로드캐스트.
 #include "fft_viewer.hpp"
 #include "wifi_module.hpp"
@@ -29,7 +29,7 @@ static int64_t now_ms(){
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// IQ 덤프 플래그 (env BEWE_WIFI_IQDUMP=1). 1회 평가 캐시. (AIS BEWE_AIS_FPCAP 패턴)
+// IQ 덤프 플래그 (env BEWE_WIFI_IQDUMP=1). 1회 평가 캐시.
 static bool iqdump_enabled(){
     static int c=-1; if(c<0){ const char* e=getenv("BEWE_WIFI_IQDUMP"); c=(e&&e[0]=='1')?1:0; }
     return c==1;
@@ -57,9 +57,8 @@ void worker(FFTViewer& v, int ch_idx){
     double dec_i=0, dec_q=0; uint32_t dec_cnt=0;
 
     WifiDecoder dec; dec.reset(out_sr);
-    dec.on_record = [&v,ch_idx](const WifiRecord& r){ /* M2+: 실제 비콘 */ (void)v;(void)ch_idx;(void)r; };
 
-    // ── M1 IQ 덤프 (complex float32 interleaved). census/EVM 오프라인 분석용. 약 3초 cap.
+    // ── IQ 덤프 (complex float32 interleaved). census/EVM 오프라인 분석용. 약 3초 cap.
     //    env BEWE_WIFI_IQDUMP=1 일 때만 (기본 OFF — 워커 시작마다 ~0.5GB 디스크 기록 방지) ──
     char fn[320]; fn[0]=0;
     FILE* dump = nullptr;

@@ -44,11 +44,6 @@ struct __attribute__((packed)) AisWireMsg {
     uint32_t rx_cnt;
     uint32_t imo; char dest[21]; float draught;
     uint8_t  eta_mon, eta_day, eta_hour, eta_min;
-    // ── 예비 (구 RF 지문·Match_AI·이상탐지 자리). 항상 0 — 크기 유지로 구버전 기지/Central/.dat 호환 ──
-    uint16_t rsv_fp_ver; uint8_t rsv_has_rf;
-    float    rsv_rf[5];
-    uint8_t  rsv_ai_status; uint32_t rsv_ai_mmsi; uint16_t rsv_ai_conf;
-    uint8_t  rsv_anom_flag; uint8_t rsv_anom_reason; uint16_t rsv_anom_score;
 };
 
 inline void ais_msg_to_wire(const AisRecord& m, AisWireMsg& w){

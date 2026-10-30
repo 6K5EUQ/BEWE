@@ -263,7 +263,7 @@ bool FFTViewer::mission_start(const char* started_by, uint8_t op_index, bool rol
         time_t now = time(nullptr);
         struct tm tm_kst; KST::to_tm(now, tm_kst);
         mission_year = 1900 + tm_kst.tm_year;
-        auto code = Mission::make_code(mission_year, tm_kst.tm_mon, tm_kst.tm_mday);
+        auto code = Mission::make_code(tm_kst.tm_mon, tm_kst.tm_mday);
 
         auto cpy = [](char* dst, size_t cap, const char* src){
             if(!src){ dst[0] = 0; return; }
@@ -588,84 +588,6 @@ void FFTViewer::mission_load_history(){
                   mission_history.size());
 }
 
-// ── v3.20.0 마이그레이션 ─────────────────────────────────────────────────
-// 기존 layout: recordings/missions/<YYYY>/<code>/
-// 새 layout:   recordings/missions/<station>/<YYYY>/<code>/
-// missions.json 의 (year,code) → station_name lookup 으로 매핑 결정.
-// 매칭 안 되면 _unknown_ station 폴더로 옮김.
-void FFTViewer::mission_migrate_old_layout(){
-    DIR* dr = opendir(BEWEPaths::missions_root().c_str());
-    if(!dr) return;
-    int moved = 0;
-    struct dirent* de;
-    std::vector<std::string> legacy_years;
-    while((de = readdir(dr)) != nullptr){
-        const char* n = de->d_name;
-        if(!n || n[0]=='.') continue;
-        // 4자리 숫자 (YYYY) 형태만 legacy 로 간주.
-        size_t L = strlen(n);
-        if(L != 4) continue;
-        bool all_digit = true;
-        for(int i = 0; i < 4; i++){ if(!isdigit((unsigned char)n[i])){ all_digit = false; break; } }
-        if(!all_digit) continue;
-        legacy_years.emplace_back(n);
-    }
-    closedir(dr);
-
-    for(const std::string& yn : legacy_years){
-        int year = atoi(yn.c_str());
-        std::string ydir = BEWEPaths::missions_root() + "/" + yn;
-        DIR* d2 = opendir(ydir.c_str());
-        if(!d2) continue;
-        std::vector<std::string> codes;
-        while((de = readdir(d2)) != nullptr){
-            const char* nm = de->d_name;
-            if(!nm || nm[0]=='.') continue;
-            codes.emplace_back(nm);
-        }
-        closedir(d2);
-
-        for(const std::string& code : codes){
-            // missions.json (in-memory history) 에서 station_name lookup
-            std::string station;
-            {
-                std::lock_guard<std::mutex> lk(mission_mtx);
-                for(auto& h : mission_history){
-                    if(h.year == year && strncmp(h.code, code.c_str(), sizeof(h.code)) == 0){
-                        if(h.station_name[0]) station = h.station_name;
-                        break;
-                    }
-                }
-                // 현재 ACTIVE 도 검사
-                if(station.empty() && mission_state == Mission::State::ACTIVE
-                   && mission_year == year
-                   && strncmp(mission_code, code.c_str(), sizeof(mission_code)) == 0){
-                    if(mission_station_name[0]) station = mission_station_name;
-                }
-            }
-            if(station.empty()) station = "_unknown_";
-
-            // mkdir -p target
-            mkdir(BEWEPaths::missions_root().c_str(), 0755);
-            mkdir(BEWEPaths::mission_station_dir(station).c_str(), 0755);
-            mkdir(BEWEPaths::mission_year_dir(station, year).c_str(), 0755);
-            std::string src_path = ydir + "/" + code;
-            std::string dst_path = BEWEPaths::mission_dir(station, year, code);
-            if(::rename(src_path.c_str(), dst_path.c_str()) == 0){
-                bewe_log_push(0, "[MIGRATE] moved %04d/%s -> %s/%04d/%s\n",
-                              year, code.c_str(), station.c_str(), year, code.c_str());
-                moved++;
-            } else {
-                bewe_log_push(1, "[MIGRATE] rename failed %s -> %s (errno=%d)\n",
-                              src_path.c_str(), dst_path.c_str(), errno);
-            }
-        }
-        rmdir(ydir.c_str()); // 비었으면 정리 (남은 파일 있으면 실패만 함)
-    }
-    if(moved > 0)
-        bewe_log_push(0, "[MIGRATE] mission layout migration complete (%d entries)\n", moved);
-}
-
 // ── Broadcast ────────────────────────────────────────────────────────────
 static void fill_sync_entry(MissionSyncEntry& dst,
                             const FFTViewer::MissionEntry& src,
@@ -870,10 +792,3 @@ std::string FFTViewer::active_hist_dir() const {
     }
     return std::string();
 }
-
-std::string FFTViewer::mission_active_station_name() const {
-    std::lock_guard<std::mutex> lk(mission_mtx);
-    if(mission_state != Mission::State::ACTIVE) return std::string();
-    return std::string(mission_station_name);
-}
-

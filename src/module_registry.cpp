@@ -16,7 +16,6 @@
 #include <zlib.h>
 #include <chrono>
 #include <utility>
-#include <deque>
 #include <string>
 #include <thread>
 #include <atomic>
@@ -536,9 +535,8 @@ static void apply_ch_del_local(FFTViewer& v, int ch){
 }
 #endif  // BEWE_HOST_BUILD (apply_ch_*_local)
 
-// ── 채널별 디코드 레이트 통계 (id|station|ch → 최근 60s 타임스탬프 deque) ──
+// ── 채널별 디코드 통계 (id|station|ch → 누적 건수) ──
 static std::mutex g_stat_mtx;
-static std::map<std::string, std::deque<int64_t>> g_stat;
 static std::map<std::string, long> g_stat_total;   // 누적 수신 건수 (트림 안 함 — Data 컬럼)
 static std::string stat_key(const char* id, const char* station, int ch){
     const char* s = (station && station[0]) ? station : "LOCAL";   // 빈 station = LOCAL (타깃표와 일치)
@@ -547,16 +545,11 @@ static std::string stat_key(const char* id, const char* station, int ch){
 }
 static void stat_rollover_locked();                // 아래 정의 (KST 자정 통계 리셋)
 void bewe_mod_stat_bump(const char* id, const char* station, int ch, int64_t t_ms){
+    (void)t_ms;
     if(!id) return;
     std::lock_guard<std::mutex> lk(g_stat_mtx);
     stat_rollover_locked();                        // KST 자정 넘으면 통계 0
-    std::string k = stat_key(id, station, ch);
-    auto& dq = g_stat[k];
-    dq.push_back(t_ms);
-    int64_t cut = t_ms - 60000;
-    while(!dq.empty() && dq.front() < cut) dq.pop_front();
-    if(dq.size() > 4096) dq.pop_front();           // 폭주 가드
-    g_stat_total[k]++;                              // 누적 (Data 컬럼)
+    g_stat_total[stat_key(id, station, ch)]++;     // 누적 (Data 컬럼)
 }
 // ── HOST 디코드 통계: decode 동작 시각(steady ms) + 누적건수 ──
 // runtime = active(Active=가시대역 안) 구간만 누적. Holding(범위밖) 중엔 freeze.
@@ -672,20 +665,6 @@ void bewe_mod_host_ch_decstat(int ch, uint32_t& count, uint32_t& runtime_s){
     long c = live>today ? live : today;
     count = (uint32_t)(c<0?0:c);
 }
-void bewe_mod_ch_stat(const char* id, const char* station, int ch, int64_t now_ms,
-                      int& cnt60, int64_t& last_ms){
-    cnt60 = 0; last_ms = 0;
-    if(!id) return;
-    std::lock_guard<std::mutex> lk(g_stat_mtx);
-    auto it = g_stat.find(stat_key(id, station, ch));
-    if(it == g_stat.end()) return;
-    auto& dq = it->second;
-    int64_t cut = now_ms - 60000;
-    while(!dq.empty() && dq.front() < cut) dq.pop_front();
-    cnt60 = (int)dq.size();
-    if(!dq.empty()) last_ms = dq.back();
-}
-
 // HOST 워커 → 디코드 1건: Central 전송 + 로컬 뷰 반영
 void bewe_mod_emit(FFTViewer& v, const char* id, const void* payload, size_t n){
     const BeweModule* m = find_mod(id);

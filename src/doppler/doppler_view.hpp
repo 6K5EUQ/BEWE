@@ -46,7 +46,6 @@ void  note_file_changed(const HistReader& R);
 std::string needed_tle_name(const HistReader& R);   // 비면 이미 있음/불필요
 // ui.cpp 가 NetClient 를 물려 준다 — doppler 모듈은 net 계층을 모른다.
 void  set_tle_requester(std::function<bool(const std::string&)> fn);
-bool  tle_pending();                                 // 요청해 놓고 기다리는 중
 void  note_tle_arrived(const std::string& filename); // 수신 완료 통보 (ui.cpp 에서)
 
 } // namespace DopplerView

@@ -22,7 +22,7 @@ public:
     // dg_crcok  = CRC 통과 (= 유효 프레임)
     long dg_pre=0, dg_gate=0, dg_crctry=0, dg_crcok=0;
 
-    void reset_all(){ reset_frame(); state=ST_SKURR; nskurr=0; npreamble=0; last=0; }
+    void reset_all(){ reset_frame(); state=ST_SKURR; last=0; }
 
     // NRZI 디코드된 데이터 비트 1개 투입 (0/1)
     void feed_bit(uint8_t in){
@@ -42,8 +42,7 @@ public:
 
         case ST_SKURR:                                         // 잡음/탐색: 프리앰블(교번) 누적
             if(in!=last) antallpreamble++; else antallpreamble=0;
-            if(antallpreamble>14 && in==0){ state=ST_PREAMBLE; nskurr=0; antallpreamble=0; dg_pre++; }
-            nskurr++;
+            if(antallpreamble>14 && in==0){ state=ST_PREAMBLE; antallpreamble=0; dg_pre++; }
             break;
 
         case ST_PREAMBLE:                                      // 교번 끝 → 플래그의 연속 1 검출
@@ -51,13 +50,12 @@ public:
             else {
                 if(in==1){
                     if(nstartsign==0){ nstartsign=3; last=in; }
-                    else if(nstartsign==5){ nstartsign++; npreamble=0; antallpreamble=0; state=ST_STARTSIGN; }
+                    else if(nstartsign==5){ nstartsign++; antallpreamble=0; state=ST_STARTSIGN; }
                     else nstartsign++;
                 } else {
                     if(nstartsign==0) nstartsign=1; else reset_all();
                 }
             }
-            npreamble++;
             break;
 
         case ST_STARTSIGN:                                     // 플래그 닫는 0 → 데이터 시작
@@ -88,7 +86,7 @@ private:
     uint8_t rbuffer[BUFSZ]={};   // 옥텟 MSB-first 재배열 비트 (henten 입력)
     int     bufferpos=0;
     uint8_t last=0;
-    int     antallpreamble=0, nstartsign=0, antallenner=0, bitstuff=0, nskurr=0, npreamble=0;
+    int     antallpreamble=0, nstartsign=0, antallenner=0, bitstuff=0;
 
     void reset_frame(){ bufferpos=0; antallenner=0; bitstuff=0; nstartsign=0; antallpreamble=0; }
 

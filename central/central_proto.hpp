@@ -29,9 +29,6 @@ static constexpr int      CENTRAL_PORT    = 7700;
 // MUX DATA로 JOIN에게 전달: IQ_CHUNK (net_protocol.hpp의 PktIqChunkHdr 사용)
 static constexpr uint8_t BEWE_TYPE_IQ_CHUNK = 0x20;
 
-// BEWE_TYPE_IQ_PROGRESS: 전송 진행 브로드캐스트 (net_protocol.hpp의 PktIqProgress 사용)
-static constexpr uint8_t BEWE_TYPE_IQ_PROGRESS = 0x21;
-
 // ── 핸드셰이크 패킷 헤더 ──────────────────────────────────────────────────
 struct __attribute__((packed)) CentralPktHdr {
     uint8_t  magic[4];
@@ -42,7 +39,7 @@ static constexpr int CENTRAL_HDR_SIZE = sizeof(CentralPktHdr);
 
 enum class CentralPktType : uint8_t {
     HOST_OPEN = 0x01,
-    HOST_HB   = 0x02,
+    // 0x02 reserved (removed)
     JOIN_ROOM = 0x10,
     LIST_REQ  = 0x20,
     LIST_RESP = 0x21,
@@ -63,7 +60,7 @@ struct __attribute__((packed)) CentralHostOpen {
     uint8_t _pad[2];
 };
 
-// ── HOST_HB payload ────────────────────────────────────────────────────────
+// ── MUX keepalive payload (CentralMuxHdr.type=0x00) ─────────────────────────
 struct __attribute__((packed)) CentralHostHb {
     uint8_t user_count;
 };
@@ -116,12 +113,9 @@ static constexpr uint8_t BEWE_TYPE_DB_LIST_REQ  = 0x2E;
 static constexpr uint8_t BEWE_TYPE_SCHED_SYNC      = 0x30;
 
 static constexpr uint8_t BEWE_TYPE_LWF_LIVE_START  = 0x3C;
-static constexpr uint8_t BEWE_TYPE_LWF_LIVE_ROW    = 0x3D;
 static constexpr uint8_t BEWE_TYPE_LWF_LIVE_STOP   = 0x3E;
-static constexpr uint8_t BEWE_TYPE_LWF_LIVE_REQ    = 0x3F;
 
 // ── Signal Library / Emitter DB (relay 내부 dispatch에 사용) ─────────────
-static constexpr uint8_t BEWE_TYPE_RPT_ADD            = 0x23;  // REPORT_ADD (intercept 후 emitter ingest)
 static constexpr uint8_t BEWE_TYPE_EMITTER_LIST_REQ   = 0x41;
 static constexpr uint8_t BEWE_TYPE_EMITTER_LIST       = 0x42;
 static constexpr uint8_t BEWE_TYPE_EMITTER_UPSERT     = 0x43;
@@ -134,8 +128,6 @@ static constexpr uint8_t BEWE_TYPE_SIGHTING_LINK      = 0x47;
 static constexpr uint8_t BEWE_TYPE_MISSION_SYNC     = 0x48;
 static constexpr uint8_t BEWE_TYPE_MISSION_START    = 0x49;
 static constexpr uint8_t BEWE_TYPE_MISSION_END      = 0x4A;
-static constexpr uint8_t BEWE_TYPE_MISSION_UPDATE   = 0x4B;
-static constexpr uint8_t BEWE_TYPE_MISSION_LIST_REQ = 0x4C;
 static constexpr uint8_t BEWE_TYPE_MISSION_DELETE   = 0x4D;
 // Mission File Archive (Central-centric, station-keyed)
 static constexpr uint8_t BEWE_TYPE_MISSION_FILE_PUSH_META = 0x4E;
@@ -145,7 +137,6 @@ static constexpr uint8_t BEWE_TYPE_MISSION_FILE_LIST      = 0x51;
 static constexpr uint8_t BEWE_TYPE_MISSION_FILE_DL_REQ    = 0x52;
 static constexpr uint8_t BEWE_TYPE_MISSION_FILE_DL_DATA   = 0x53;
 static constexpr uint8_t BEWE_TYPE_MISSION_FILE_DELETE    = 0x54;
-static constexpr uint8_t BEWE_TYPE_MISSION_FILE_RENAME    = 0x55;
 static constexpr uint8_t BEWE_TYPE_MISSION_FILE_PUSH_ACK  = 0x56;
 static constexpr uint8_t BEWE_TYPE_MISSION_FILE_SET_NOTE  = 0x57;
 // v13.4 — 크로스 스테이션 미션 메타 조회 (JOIN 이 남의 기지 메타/ACTIVE 를 보기 위함)
@@ -162,8 +153,6 @@ static constexpr uint8_t BEWE_TYPE_CHAT     = 0x07;
 
 // AUTH_REQ payload: id[32] + pw[64] + tier[1] = 97 bytes
 static constexpr int BEWE_AUTH_REQ_SIZE = 97;
-// AUTH_ACK payload: ok[1] + op_index[1] + reason[48] = 50 bytes
-static constexpr int BEWE_AUTH_ACK_SIZE = 50;
 
 // OPERATOR_LIST: count[1] + OpEntry[16]
 // OpEntry: index[1] + tier[1] + name[32] = 34 bytes
@@ -173,21 +162,17 @@ static constexpr int BEWE_MAX_OPERATORS = 16;
 // CMD subtypes (BEWE payload offset 0 = cmd byte)
 static constexpr uint8_t BEWE_CMD_TOGGLE_RECV = 0x0C;
 static constexpr uint8_t BEWE_CMD_CREATE_CH    = 0x03;
-static constexpr uint8_t BEWE_CMD_DELETE_CH    = 0x04;
 static constexpr uint8_t BEWE_CMD_TOGGLE_FFT_RECV = 0x22;
 
-// AUDIO_FRAME header: ch_idx[1] + pan[1] + n_samples[4]
-// → ch_idx is at BEWE payload offset 0
-static constexpr int BEWE_AUDIO_HDR_SIZE = 6;
+// AUDIO_FRAME: ch_idx 는 BEWE payload offset 0
 
-// CHANNEL_SYNC: ChSyncEntry[10] (MUST match sizeof(ChSyncEntry) in src/net_protocol.hpp)
+// CHANNEL_SYNC: ChSyncEntry[MAX_CHANNELS_RELAY] (MUST match sizeof(ChSyncEntry) in src/net_protocol.hpp)
 // Layout: idx[1] active[1] s[4] e[4] mode[1] pan[1] audio_mask[4] sq_threshold[4] sq_sig[4]
 //         sq_gate[1] dem_paused[1] det_state[1] _pad2[1] owner_name[32]
 //         iq_rec_secs[4] audio_rec_secs[4]
 //         iq_rec_on[1] audio_rec_on[1] _pad3[2] dec_count[4] dec_runtime_s[4]
 static constexpr int CH_SYNC_ENTRY_SIZE = 80;
 static constexpr int CH_SYNC_MASK_OFFSET = 12;  // audio_mask offset within ChSyncEntry
-static constexpr int CH_SYNC_OWNER_OFFSET = 28; // owner_name offset within ChSyncEntry
 static constexpr int MAX_CHANNELS_RELAY = 50;  // == MAX_CHANNELS (src/config.hpp)
 
 // ── 스테이션 목록 ─────────────────────────────────────────────────────────

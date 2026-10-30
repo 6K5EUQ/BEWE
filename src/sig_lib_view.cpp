@@ -99,7 +99,7 @@ void draw_emitter_table(FFTViewer& v, NetClient* cli){
     (void)cli;
     std::lock_guard<std::mutex> lk(v.sig_lib_mtx);
     if(v.sig_lib_emitters.empty()){
-        ImGui::TextDisabled("(no emitters yet — waiting for Central data)");
+        ImGui::TextDisabled("(no emitters yet - waiting for Central data)");
         return;
     }
     ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg
@@ -169,10 +169,7 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
     for(auto& e : v.sig_lib_emitters){
         if(v.sig_lib_selected_uid == e.emitter_uid){ sel = &e; break; }
     }
-    if(!sel){
-        ImGui::TextDisabled("(select an emitter from the list)");
-        return;
-    }
+    if(!sel) return;
 
     static char name_buf[EMITTER_NAME_LEN];
     static char notes_buf[EMITTER_NOTES_LEN];
@@ -208,7 +205,7 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
         ImGui::TextWrapped("Stations: %s", sel->contributing_stations);
 
     ImGui::Spacing();
-    ImGui::Text("Tags ID (e.g. \"MMSI:1234\")");
+    ImGui::Text("Tags ID");
     ImGui::SetNextItemWidth(-1);
     ImGui::InputText("##tags", tags_buf, sizeof(tags_buf));
 
@@ -404,11 +401,10 @@ void draw_overlay(FFTViewer& v, NetClient* cli){
     // ── Header bar ───────────────────────────────────────────────────────
     ImGui::Indent(8.f);
     ImGui::Dummy(ImVec2(0,4));
-    ImGui::Text("SIGNAL LIBRARY  [M to toggle, ESC to close]");
+    ImGui::Text("SIGNAL LIBRARY");
     ImGui::Dummy(ImVec2(0,2));
     ImGui::SetNextItemWidth(360.f);
-    ImGui::InputTextWithHint("##search", "Search name / mod / proto / tags / station / freq",
-                             v.sig_lib_search, sizeof(v.sig_lib_search));
+    ImGui::InputText("##search", v.sig_lib_search, sizeof(v.sig_lib_search));
     ImGui::SameLine();
     if(ImGui::Button("Refresh") && cli){
         cli->cmd_emitter_list_req(0, MAX_EMITTERS_PER_PKT);

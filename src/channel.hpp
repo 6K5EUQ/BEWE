@@ -93,8 +93,6 @@ struct Channel {
     std::thread         iq_only_thr;
     std::atomic<size_t> iq_only_rp{0};
 
-    // ACARS decode thread (demod 우회 — IQ ring 자체 read-ptr 로 탭 → AM 포락선 → 디코드)
-
     // Per-channel audio ring (float mono)
     static constexpr size_t AR_SZ   = 16384;
     static constexpr size_t AR_MASK = AR_SZ-1;
@@ -205,13 +203,6 @@ struct Channel {
     std::string       iq_rec_path;
     int      iq_sqr_state       = SQR_IDLE;
     uint32_t iq_sqr_tail_remain = 0;
-
-    uint64_t iq_rec_cf_hz = 0;   // center freq for bewe chunk
-
-    // ── HOST→JOIN 동기화 녹음 시간 (CH_SYNC 경유) ────────────────────────
-    uint32_t synced_iq_rec_secs    = 0;
-    uint32_t synced_audio_rec_secs = 0;
-    int64_t  iq_rec_start_time = 0;
 
     // 라이브 IQ 녹음은 raw int16 stereo(.sigmf-data)로 append. 헤더 없음.
     // 메타(cf/시각/SR)는 .sigmf-meta 파일이 담는다 (start_iq_rec에서 생성).
@@ -408,23 +399,7 @@ struct Channel {
 };
 
 // ── DSP helpers ───────────────────────────────────────────────────────────
-static inline void apply_hann(fftwf_complex* in, int n){
-    for(int i=0;i<n;i++){
-        float w=0.5f*(1-cosf(2*M_PI*i/(n-1)));
-        in[i][0]*=w; in[i][1]*=w;
-    }
-}
-
 // Nuttall window: -93dB sidelobe suppression (vs Hann -31dB)
-static inline void apply_nuttall(fftwf_complex* in, int n){
-    const double a0=0.355768, a1=0.487396, a2=0.144232, a3=0.012604;
-    for(int i=0;i<n;i++){
-        double x=2.0*M_PI*i/(n-1);
-        float w=(float)(a0 - a1*cos(x) + a2*cos(2*x) - a3*cos(3*x));
-        in[i][0]*=w; in[i][1]*=w;
-    }
-}
-
 // Pre-compute Nuttall window into float buffer (for VOLK multiply)
 static inline void fill_nuttall_window(float* buf, int n){
     const double a0=0.355768, a1=0.487396, a2=0.144232, a3=0.012604;

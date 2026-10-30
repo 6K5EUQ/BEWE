@@ -19,20 +19,15 @@
 #include <cstdio>
 #include <cstring>
 
-// ── Mission File Archive (Phase 1) ─────────────────────────────────────────
+// ── Mission File Archive ─────────────────────────────────────────
 // In-flight HOST → Central file transfer state (per transfer_id).
 struct MissionFileTransfer {
     MissionFileKey key{};
     FILE*       fp = nullptr;
-    uint64_t    expected_bytes = 0;  // 0 = streaming (size unknown)
     uint64_t    written_bytes  = 0;  // monotonically increasing
-    uint64_t    high_water     = 0;  // max(offset + chunk) seen
     std::string archive_path;        // absolute path on Central disk
     std::string info_data;           // captured at PUSH_META, written as .info sidecar at close
 };
-
-// In-flight Central → JOIN download (server-side, just temporary streaming state).
-// (Most state lives on the JOIN side; Central just sends chunks.)
 
 // Live HIST stream tap (one per active LWF file per HOST room).
 struct MissionHistStream {
@@ -306,8 +301,6 @@ struct HostRoom {
     uint16_t                              next_conn_id = 1;
 
     // ── 중앙 상태 캐시 (새 JOIN 접속 시 즉시 전송) ────────────────────
-    uint32_t ch_audio_mask[MAX_CHANNELS_RELAY] = {};  // 서버 기준 audio_mask
-
     // 최신 패킷 캐시 (HOST가 보낸 원본 BEWE 패킷)
     std::mutex                cache_mtx;
     std::vector<uint8_t>      cached_heartbeat;
@@ -330,17 +323,16 @@ struct HostRoom {
     CentralHostHistInfo       hist_info{};
 
     // 인증/오퍼레이터 관리 (릴레이가 중앙 관리)
-    uint8_t                   next_op_idx = 1;
     char                      host_name[32] = {};
     uint8_t                   host_tier = 1;
 
-    // ── Mission File Archive (Phase 1, v3.8.0) ──────────────────────────────
+    // ── Mission File Archive ──────────────────────────────
     // HOST→Central 파일 push 진행 중인 transfer 들 (transfer_id → state).
     // host_mux_loop 단일 스레드만 접근 → mutex 불필요.
     std::unordered_map<uint8_t, MissionFileTransfer> mission_xfers;
 
     // LWF live stream tap → HIST archive 파일.
-    // host_mux_loop가 LWF_LIVE_START에서 open, LWF_LIVE_ROW에서 append, LWF_LIVE_STOP에서 close.
+    // host_mux_loop가 LWF_LIVE_START에서 open, FFT_FRAME 에서 append, LWF_LIVE_STOP에서 close.
     // key = filename (PktLwfLiveStart.filename) — basename only.
     std::unordered_map<std::string, MissionHistStream> hist_streams;
 
@@ -452,13 +444,10 @@ private:
     void ingest_report_to_emitter_db(const char* filename,
                                      const char* reporter,
                                      const char* info_data);
-    // 한 JOIN 또는 HOST에게 응답 형태로 페이지 송신.
+    // 요청한 JOIN 에게 응답 페이지 송신.
     void send_emitter_list_page(std::shared_ptr<JoinEntry> je,
-                                std::shared_ptr<HostRoom> room,
-                                uint16_t conn_id, uint16_t off, uint16_t lim);
+                                uint16_t off, uint16_t lim);
     void send_sighting_list_page(std::shared_ptr<JoinEntry> je,
-                                 std::shared_ptr<HostRoom> room,
-                                 uint16_t conn_id,
                                  const std::string& euid_filter,
                                  uint16_t off, uint16_t lim);
 
@@ -478,8 +467,6 @@ private:
     void load_missions_from_json();
     void save_missions_to_json();
 
-    // (band plan: now host-owned. Central just relays BAND_PLAN_SYNC and BAND_ADD/UPDATE/REMOVE.)
-
     // 전역 채팅: 중앙서버에 접속한 모든 JOIN + 다른 방의 HOST에게 CHAT BEWE 패킷 전달
     // skip_host_room: 소스 방의 HOST는 제외 (이미 알고 있음)
     // skip_join:      메시지를 보낸 JOIN 본인은 제외 — 안 그러면 자기가 친 줄이
@@ -491,7 +478,7 @@ private:
                                HostRoom* skip_host_room = nullptr,
                                JoinEntry* skip_join = nullptr);
 
-    // ── Mission File Archive (Phase 1, v3.8.0) ──────────────────────────────
+    // ── Mission File Archive ──────────────────────────────
     // Archive root: ~/BEWE/DataBase/missions/  (Central 머신의 $HOME/BEWE/...)
     std::string archive_root() const;
     std::string archive_dir(const char* station, uint16_t year,
@@ -509,8 +496,7 @@ private:
                        const MissionFileKey& key, uint8_t transfer_id,
                        uint8_t status, uint64_t total_bytes, const char* err);
 
-    // any → Central: LIST/DL/DELETE/RENAME (intercept_join_cmd에서 호출 OR host_mux_loop)
-    // requester == nullptr 이면 HOST가 요청한 것 (응답은 host_send_queue로).
+    // JOIN → Central: LIST/DL/DELETE/SET_NOTE (intercept_join_cmd에서 호출). 응답은 requester 로.
     void handle_mission_file_list_req(std::shared_ptr<HostRoom> room,
                                       std::shared_ptr<JoinEntry> requester,
                                       const uint8_t* payload, size_t plen);
@@ -533,9 +519,6 @@ private:
     void handle_mission_file_delete(std::shared_ptr<HostRoom> room,
                                     std::shared_ptr<JoinEntry> requester,
                                     const uint8_t* payload, size_t plen);
-    void handle_mission_file_rename(std::shared_ptr<HostRoom> room,
-                                    std::shared_ptr<JoinEntry> requester,
-                                    const uint8_t* payload, size_t plen);
     void handle_mission_file_set_note(std::shared_ptr<HostRoom> room,
                                       std::shared_ptr<JoinEntry> requester,
                                       const uint8_t* payload, size_t plen);
@@ -547,12 +530,9 @@ private:
     // LWF live stream → HIST archive 탭 (host_mux_loop의 LWF_LIVE_* 분기에서 호출)
     void archive_hist_on_live_start(std::shared_ptr<HostRoom> room,
                                     const PktLwfLiveStart& ls);
-    // v13.3: FFT_FRAME 을 HIST 행으로 아카이브 (LWF_LIVE_ROW 전송 폐지)
+    // FFT_FRAME 을 HIST 행으로 아카이브
     void archive_hist_on_fft       (std::shared_ptr<HostRoom> room,
                                     const uint8_t* bewe_pkt, uint32_t bewe_len);
-    void archive_hist_on_live_row  (std::shared_ptr<HostRoom> room,
-                                    const PktLwfLiveRowHdr& hdr,
-                                    const uint8_t* row, uint32_t row_bytes);
     void archive_hist_on_live_stop (std::shared_ptr<HostRoom> room,
                                     const PktLwfLiveStop& stop);
     // MISSION_SYNC.active 변동 시 HostRoom shadow 갱신 (cached_mission_sync 업데이트 직후 호출)

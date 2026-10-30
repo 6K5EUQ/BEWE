@@ -132,72 +132,6 @@ namespace {
     }
 }
 
-void sat_tle_fetch(bool force) {
-    const time_t WEEK = 7 * 86400;
-    std::string dir = BEWEPaths::assets_dir() + "/tle";
-
-    // sot_tle.txt + SOI_tle.txt are user-managed (never auto-fetched).
-    // starlink_tle.txt = GROUP=starlink. etc_tle.txt = GROUP=gnss + GROUP=geo.
-    bool starlink_fresh = !force && file_age_under(dir + "/starlink_tle.txt", WEEK);
-    bool etc_fresh      = !force && file_age_under(dir + "/etc_tle.txt",      WEEK);
-    bool leo_fresh      = !force && file_age_under(dir + "/leo_tle.txt",      WEEK);
-    if (starlink_fresh && etc_fresh && leo_fresh) {
-        fprintf(stderr, "[sat_tle] cached files <1 week old, skipping fetch\n");
-        return;
-    }
-
-    auto fetch_single = [&](const char* group, const char* fname) {
-        std::string final_path = dir + "/" + fname;
-        std::string tmp_path   = final_path + ".tmp";
-        char cmd[1024];
-        snprintf(cmd, sizeof cmd,
-            "curl --max-time 30 -fsS -A 'Mozilla/5.0' -o '%s' "
-            "'https://celestrak.org/NORAD/elements/gp.php?GROUP=%s&FORMAT=tle' "
-            "&& mv '%s' '%s' || rm -f '%s'",
-            tmp_path.c_str(), group,
-            tmp_path.c_str(), final_path.c_str(),
-            tmp_path.c_str());
-        fprintf(stderr, "[sat_tle] fetching GROUP=%s ...\n", group);
-        int rc = system(cmd);
-        if (rc == 0)
-            fprintf(stderr, "[sat_tle] update complete: %s (GROUP=%s)\n",
-                    fname, group);
-        else
-            fprintf(stderr, "[sat_tle] update FAILED: %s (GROUP=%s, rc=%d)\n",
-                    fname, group, rc);
-    };
-
-    auto fetch_combined = [&](const char* g1, const char* g2, const char* fname) {
-        std::string final_path = dir + "/" + fname;
-        std::string t1 = final_path + ".g1.tmp";
-        std::string t2 = final_path + ".g2.tmp";
-        char cmd[2048];
-        snprintf(cmd, sizeof cmd,
-            "curl --max-time 30 -fsS -A 'Mozilla/5.0' -o '%s' "
-            "'https://celestrak.org/NORAD/elements/gp.php?GROUP=%s&FORMAT=tle' && "
-            "curl --max-time 30 -fsS -A 'Mozilla/5.0' -o '%s' "
-            "'https://celestrak.org/NORAD/elements/gp.php?GROUP=%s&FORMAT=tle' && "
-            "cat '%s' '%s' > '%s' && rm -f '%s' '%s' || rm -f '%s' '%s'",
-            t1.c_str(), g1,
-            t2.c_str(), g2,
-            t1.c_str(), t2.c_str(), final_path.c_str(),
-            t1.c_str(), t2.c_str(),
-            t1.c_str(), t2.c_str());
-        fprintf(stderr, "[sat_tle] fetching GROUP=%s+%s ...\n", g1, g2);
-        int rc = system(cmd);
-        if (rc == 0)
-            fprintf(stderr, "[sat_tle] update complete: %s (GROUP=%s+%s)\n",
-                    fname, g1, g2);
-        else
-            fprintf(stderr, "[sat_tle] update FAILED: %s (GROUP=%s+%s, rc=%d)\n",
-                    fname, g1, g2, rc);
-    };
-
-    if (!starlink_fresh) fetch_single  ("starlink",       "starlink_tle.txt");
-    if (!etc_fresh)      fetch_combined("gnss", "geo",    "etc_tle.txt");
-    if (!leo_fresh)      fetch_single  ("active",         "leo_tle.txt");
-}
-
 // 관심위성 목록. **여기가 목록의 정본이다** — SOI_tle.txt 는 그 원소를 담아 두는
 // 캐시일 뿐이다. 예전에는 파일이 곧 목록이라 git 이 추적해야 했는데, 같은 파일을
 // 런타임이 24시간마다 덮어쓰는 바람에 모든 머신에서 영구 수정 상태가 되어
@@ -403,10 +337,6 @@ std::string sat_view_update_tle_status() {
     return "Central has no satellite data yet.";
 }
 
-void sat_view_update_tle() {
-    (void)sat_view_update_tle_status();
-}
-
 // 캐시가 바뀐 뒤 다시 읽는다 (Central 수신 완료 시 ui.cpp 가 부른다).
 void sat_view_reload() {
     g_all_loaded = false;
@@ -457,8 +387,6 @@ void sat_view_draw(GlobeRenderer& globe, ImGuiIO& io, time_t now_utc) {
         if (ImGui::RadioButton("LEO", &g_mode, SAT_LEO)) sat_view_reload();
         ImGui::SameLine();
         if (ImGui::RadioButton("ALL", &g_mode, SAT_ALL)) sat_view_reload();
-
-        // (Update TLE 버튼 제거 — chat 입력 `/Update TLEs` 명령어로 트리거)
         ImGui::End();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();

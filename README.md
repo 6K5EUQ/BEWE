@@ -82,8 +82,8 @@ Forward collection nodes (HOST) · analyst command and control (JOIN) · SIGINT 
               ┌──────────────────────┼──────────────────────┐
               │                      │                      │
        ┌──────┴───────┐       ┌──────┴───────┐       ┌──────┴───────┐
-       │  Station 1   │       │  Station 2   │       │  Station 3   │
-       │  HOST + SDR  │       │  HOST + SDR  │       │  HOST + SDR  │
+       │    DGS-1     │       │    DGS-2     │       │    DGS-T     │
+       │  HOST + SDR  │       │  HOST + SDR  │       │ (temporary)  │
        └──────────────┘       └──────────────┘       └──────────────┘
 
                        ┌──────────────────────────┐
@@ -95,7 +95,7 @@ Forward collection nodes (HOST) · analyst command and control (JOIN) · SIGINT 
 
 | Component | Role |
 |---|---|
-| **HOST** | Forward collection node. Owns the receiver; produces live waterfall, demodulator channels, IQ captures, and HIST archive segments. Runs unattended as a headless CLI service. |
+| **HOST** | Forward collection node. Owns the receiver; produces live waterfall, demodulator channels, IQ captures, and HIST archive segments. Runs unattended as a headless CLI service. Fixed stations DGS-1 and DGS-2; a temporary station DGS-T is opened on demand at any coordinates. |
 | **Central Server** | Single-port relay between HOST and JOIN. Holds the permanent archive of all sites and the cross-station emitter database. |
 | **JOIN** | Analyst workstation (the GUI build). Observes and commands any authorized HOST. Multiple JOINs may share a single HOST simultaneously. |
 
@@ -165,22 +165,13 @@ Radar, missile seeker, and telemetry signals — automatic parameter extraction 
 ![Frequency domain with PRI / PRF / PD / Baud](assets/analyzer_freq_pri.png)
 ![Demodulated bit stream](assets/analyzer_bits.png)
 
-### GPS Jamming Source Detection and Impact Mapping
-
-A single receive site cannot bound the jamming footprint. Only distributed nodes can produce real-time triangulation.
-
-- **Continuous wideband GNSS monitoring** — GPS L1/L2, GLONASS, BeiDou, Galileo
-- **Multi-site TDOA jamming source estimation** — not possible with single-site listening posts
-- **Automatic jamming-event IQ preservation** — post-event signal characterization and admissible evidence for international filings
-- **3D globe footprint visualization** — per-node signal strength mapped in real time
-
 ### Adversary Satellite Downlink Surveillance
 
 Chinese, Russian, and DPRK ISR satellites — every overhead pass automatically captured and recorded.
 
-- **Auto-updated TLE and pass prediction** — Celestrak catalog synchronization; collection schedule auto-populated from overflight times
-- **Per-pass automatic IQ recording** — mission-coded auto-classification; signals available for Doppler-corrected modulation analysis
-- **Distributed Doppler fingerprinting** — Doppler curves compared across receive sites to disambiguate satellite mission (comms / ISR / GNSS jamming)
+- **Daily orbital elements on Central** — the Central Server collects the catalog every day and keeps a dated archive; every station predicts passes from it
+- **Per-pass automatic IQ recording** — a standing rule per satellite records every pass with Doppler tracking, then trims the capture to the occupied bandwidth
+- **Frame comparison across passes and stations** — FSK downlinks are demodulated after each pass and compared bit-by-bit with the latest frame of the same satellite from any station
 
 ![3D Globe satellite view](assets/globe_sat_soi.png)
 
@@ -222,7 +213,7 @@ The 2-month HOST retention exists to bound storage at forward and low-cost sites
 
 | Domain | Design |
 |---|---|
-| **Authentication and access control** | Three analyst tiers — Tier 1 (collection) / Tier 2 (analysis) / Tier 3 (command) · per-station ID/PW authentication |
+| **Authentication and access control** | Three operator tiers — Tier 1 joins every station, Tier 2 only Tier 2 stations, Tier 3 views the globe without joining · ID/PW authentication through Central |
 | **Data classification and isolation** | IQ · audio · HIST partitioned by mission code · local disk primary · Central download restricted to authorized analysts |
 | **Audit and supply chain** | Analyst sessions and recording start times automatically logged · COTS firmware verifiable · open-source codebase available for audit |
 

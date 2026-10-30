@@ -58,8 +58,8 @@ Press **`M`** to open the Mission archive modal.
   segments produced during the mission are tagged with the mission code and
   consolidated under
   `recordings/missions/<station>/<year>/<code>/{iq,audio,hist}/`.
-- **End** — On mission end (manual `End` button, `Ctrl+C` on the host, or
-  midnight KST rollover), remaining files are pushed to Central archive
+- **End** — On mission end (manual `End` button, `/mission end` on the host,
+  or midnight KST rollover), remaining files are pushed to Central archive
   automatically.
 - **Recovery** — Past missions are visible in the left tree of the Mission
   modal. The tree consolidates host-local missions, in-memory history, and
@@ -247,13 +247,12 @@ If the left tree is empty after a fresh HOST or Central restart:
 
 ## 5. Operator Tiers
 
-Operator tiers govern the privileges an analyst can exert against a HOST.
+Operator tiers decide which stations an analyst can join.
 
-| Tier | Privileges |
+| Tier | Access |
 |---|---|
-| 1 | Full command (re-tune, change FFT size, swap receiver, delete archive, end mission) |
-| 2 | Operational command (re-tune, channel deployment, mission start/end, recording) |
-| 3 | Observation only (view waterfall, listen to demodulated channels) |
+| 1 | Joins every station |
+| 2 | Joins only stations hosted at Tier 2 |
+| 3 | No password; globe view only, cannot join a station |
 
-Tier is selected at login (`Ctrl+1` / `Ctrl+2` / `Ctrl+3`) and is enforced at
-the HOST. Unauthorized commands are silently dropped.
+Tier is selected at login (`Ctrl+1` / `Ctrl+2` / `Ctrl+3`).

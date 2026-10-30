@@ -213,7 +213,6 @@ static bool s_registered = [](){
     BeweModule m{};
     m.id    = "adsb";
     m.label = "ADS-B";
-    m.planned = false;
     m.target_modes = (uint8_t)(1u << Channel::DM_NONE);   // 자체 복조 — 채널 오디오 복조 불필요
 #ifndef BEWE_HEADLESS
     m.draw_content = &draw_content;

@@ -7,8 +7,8 @@
 #include <cstdlib>
 #include <string>
 
-// 전역 강제 선택자 (main/login에서 설정). 빈 문자열 = 자동 감지.
-// "bladerf" / "rtlsdr" / "pluto" 중 하나.
+// 전역 강제 선택자 (main --sdr / cli_host SDR 전환에서 설정). 빈 문자열 = 자동 감지.
+// "bladerf" / "rtlsdr" / "pluto" / "kraken" 중 하나.
 std::string g_sdr_force;
 
 
@@ -62,7 +62,7 @@ static bool detect_pluto(){
 }
 
 // ── HW 자동 감지 후 초기화 ────────────────────────────────────────────────
-// g_sdr_force가 설정되면 그 장치만 시도. 아니면 우선순위: Pluto > BladeRF > RTL-SDR
+// g_sdr_force가 설정되면 그 장치만 시도. 아니면 우선순위: BladeRF > Pluto > RTL-SDR
 bool FFTViewer::initialize(float cf_mhz, float sr_msps){
     // KrakenSDR 은 자동 감지 대상이 아니다. 명시 지정일 때만, 그리고 다른
     // 프로브보다 먼저 처리한다 — 여기서 리턴해야 rtlsdr_get_device_count() 가
@@ -113,7 +113,7 @@ bool FFTViewer::initialize(float cf_mhz, float sr_msps){
         return false;
     }
 
-    // 우선순위: BladeRF > Pluto > RTL-SDR (기존 BladeRF 우선 유지)
+    // 우선순위: BladeRF > Pluto > RTL-SDR
     if(has_blade){
         bewe_log_push(0,"HW: BladeRF detected%s%s\n",
             has_pluto ? " (Pluto also present)" : "",

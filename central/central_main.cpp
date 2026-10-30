@@ -77,7 +77,7 @@ static void tle_sync_thread(const std::atomic<bool>& stop){
 int main(int argc, char** argv){
     setbuf(stdout, nullptr);  // stdout 라인 버퍼링 해제 → 즉시 출력
     setbuf(stderr, nullptr);
-    int port = CENTRAL_PORT; // 기본 7700 (단일 포트) 나중에 보안검토 다시 할때 수정하기 ...
+    int port = CENTRAL_PORT; // 기본 7700 (단일 포트)
     for(int i=1; i<argc; i++){
         if(!strcmp(argv[i],"--port") && i+1<argc) port = atoi(argv[++i]);
     }

@@ -107,7 +107,7 @@ bool draw_login_screen(int win_w, int win_h){
     static bool auto_checked =false;
     init_bg_paths();
 
-    // /restart 또는 자식 세션 spawn으로 재실행된 경우: 환경변수로 자동 로그인
+    // 자식 세션 spawn으로 실행된 경우: 환경변수로 자동 로그인
     if(!auto_checked){
         auto_checked = true;
         const char* a_id     = getenv("BEWE_AUTO_ID");

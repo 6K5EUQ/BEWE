@@ -101,20 +101,6 @@ static std::string fmt_filesize(const std::string& dir, const std::string& fname
     return buf;
 }
 
-// ── 채널 스컬치: FFT 스펙트럼에서 직접 채널 파워 계산 ─────────────────────
-// filter_active인 모든 채널에 대해 동작 (복조 없어도 회색 상태에서 작동)
-// dB값이 FFT 스펙트럼과 동일한 스케일 (-100~0)
-void FFTViewer::update_channel_squelch(){
-    // JOIN 전용 빌드: 스컬치 계산은 HOST 전담이다. CH_SYNC 로 받은
-    // sq_threshold/sq_sig/sq_gate 를 그대로 표시할 뿐 여기서 계산하지 않는다.
-    // (원래 있던 로컬 계산 경로는 HOST 를 GUI 에서 걷어내면서 삭제했다 —
-    //  같은 로직의 정본은 cli_host.cpp 에 있다.)
-}
-
-void FFTViewer::set_channel_detect(int, bool){
-    // 동상. detect 무장/해제는 HOST 가 한다 (JOIN 은 SET_CH_DETECT 커맨드로 요청).
-}
-
 // ── Channel overlays ──────────────────────────────────────────────────────
 void FFTViewer::handle_new_channel_drag(float gx, float gw){
     ImVec2 m=ImGui::GetIO().MousePos;
@@ -282,7 +268,7 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
             if(net_cli) net_cli->audio[ci].clear();
             local_ch_out[ci] = 1;
             ch_created_by_me[ci] = false; ch_pending_create[ci] = false;
-            auto_df_on[ci] = false; auto_df_gate_prev[ci] = false; auto_df_last_t[ci] = 0.f;
+            auto_df_on[ci] = false; auto_df_last_t[ci] = 0.f;
             if(selected_ch==ci) selected_ch=-1;
         }
         return;
@@ -335,7 +321,6 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
     }
 }
 
-// 배열 인덱스 > 주파수 순 표시 번호 (1-based). 비활성 채널은 0 반환.
 void FFTViewer::draw_all_channels(ImDrawList* dl, float gx, float gw, float gy, float gh, bool show_label){
     float cf=header.center_frequency/1e6f;
     float ds,de; get_disp(ds,de); float dw=de-ds;
@@ -362,9 +347,7 @@ void FFTViewer::draw_all_channels(ImDrawList* dl, float gx, float gw, float gy, 
         // fill alpha: normal=25, selected=60
         ImU32 fill, bord;
         bool is_rec=(rec_on.load()&&i==rec_ch);
-        bool dem = remote_mode
-            ? (ch.mode != Channel::DM_NONE)
-            : ch.dem_run.load();
+        bool dem = (ch.mode != Channel::DM_NONE);
 
         bool has_dec = bewe_mod_ch_decode_on(remote_mode, i);
         if(is_rec){
@@ -456,7 +439,7 @@ void FFTViewer::handle_zoom_scroll(float gx, float gw, float mouse_x){
         return;
     }
 
-    // 일반 휠: 주파수 줌. v4.4.1 — full nyquist 범위 (get_disp 와 일치).
+    // 일반 휠: 주파수 줌. full nyquist 범위 (get_disp 와 일치).
     float nyq=header.sample_rate/2.0f/1e6f, rng=2*nyq;
     float mx=(mouse_x-gx)/gw; mx=std::max(0.0f,std::min(1.0f,mx));
     float fmx=-nyq+freq_pan*rng+mx*(rng/freq_zoom);
@@ -753,9 +736,6 @@ void FFTViewer::draw_spectrum_area(ImDrawList* dl, float full_x, float full_y, f
                 notches[ni].edge_lvl_L   = nlocal[ni].edge_lvl_L;
                 notches[ni].edge_lvl_R   = nlocal[ni].edge_lvl_R;
                 notches[ni].edge_inited  = nlocal[ni].edge_inited;
-                notches[ni].mh_edge_lvl_L   = nlocal[ni].mh_edge_lvl_L;
-                notches[ni].mh_edge_lvl_R   = nlocal[ni].mh_edge_lvl_R;
-                notches[ni].mh_edge_inited  = nlocal[ni].mh_edge_inited;
             }
         }
     }
@@ -1581,7 +1561,7 @@ void FFTViewer::draw_spectrum_area(ImDrawList* dl, float full_x, float full_y, f
             }
         }
     }
-    // 파워 축 드래그 (클릭 편집 제거됨; 드래그만 유지)
+    // 파워 축 드래그
     // 드래그 방향: 위로 > 값 증가, 아래로 > 값 감소
     // 상반부 드래그 > max 조절, 하반부 > min 조절
     {
@@ -1693,7 +1673,6 @@ void FFTViewer::draw_waterfall_area(ImDrawList* dl, float full_x, float full_y, 
         float vb=vt-dh/MAX_FFTS_MEMORY+half_texel_v;
         ImTextureID tid=(ImTextureID)(intptr_t)waterfall_texture;
         dl->AddImage(tid,ImVec2(gx,gy),ImVec2(gx+gw,gy+dh),ImVec2(us,vt),ImVec2(ue,vb),IM_COL32(255,255,255,255));
-        // IQ 가용 오버레이 제거됨 - 좌측 태그로 대체
     }
     draw_freq_axis(dl,gx,gw,gy,gh,true);
     draw_all_channels(dl,gx,gw,gy,gh,false);
@@ -1755,7 +1734,7 @@ void FFTViewer::draw_waterfall_area(ImDrawList* dl, float full_x, float full_y, 
 
         // ── 신규 선택: Ctrl+우클릭 드래그 ──────────────────────────────
         if(!main_mouse_blocked()
-           &&ctrl&&ImGui::IsMouseClicked(ImGuiMouseButton_Right)&&in_wf&&(tm_iq_file_ready||remote_mode)){
+           &&ctrl&&ImGui::IsMouseClicked(ImGuiMouseButton_Right)&&in_wf){
             region.selecting=true; region.active=false;
             region.edit_mode=RegionSel::EDIT_NONE;
             region.drag_x0=mp.x; region.drag_y0=mp.y;
@@ -2002,8 +1981,6 @@ static const ChatCmdInfo CHAT_CMDS[] = {
     {"/mission status",  "Show mission state",    false},
     {"/hist check",      "Verify retained HIST",  false},
     {"/update_tle",      "Update satellite TLEs", true },
-    // /logout 제거 — 로그인 후 사용자 변경은 보안상 불가. 계정을 바꾸려면
-    // BEWE 를 완전히 종료하고 다시 실행해 로그인해야 한다.
     {"/shutdown",        "Exit BEWE",             true },
 };
 static const int CHAT_CMD_N = (int)(sizeof(CHAT_CMDS)/sizeof(CHAT_CMDS[0]));
@@ -2102,8 +2079,6 @@ static constexpr float STATUS_DEFAULT_W_PX = 462.0f;
 
 // ─────────────────────────────────────────────────────────────────────────────
 void run_streaming_viewer(){
-    float cf=450.0f;
-
     // 한글 IME: GLFW 가 XIM(입력컨텍스트)을 열려면 (1) LC_CTYPE UTF-8 (2) XMODIFIERS 로
     // IM 서버 지정이 glfwInit 전에 돼 있어야 함. 데스크톱 런처 등에서 XMODIFIERS 가 상속
     // 안 되면 IME 미동작 → 없을 때만 ibus 로 지정(있으면 사용자 설정 유지). LC_NUMERIC 불변.
@@ -2348,37 +2323,13 @@ void run_streaming_viewer(){
         }
     }
 
-    // ── 모드 선택 화면 ───────────────────────────────────────────────────
-    // ── 모드선택 outer 루프 (do_main_menu 시 재진입) ─────────────────────
     static std::atomic<bool> reconn_busy{false};
-    bool do_main_menu = false;
-    // 항상 false — /logout 은 보안상 제거됐다 (로그인 후 사용자 변경 불가, 계정을
-    // 바꾸려면 BEWE 를 끄고 다시 켠다). 아래 재시작 분기는 도달하지 않는 잔여 경로다.
-    const bool do_logout = false;
-    bool do_chassis_reset = false;
-    int  chassis_reset_mode = 0; // 0=LOCAL, 1=HOST
-    // chassis 1 reset 시 USB 딥 재열거 수행 플래그. 재연결 경로(fft plan 재생성·
-    // dem 재기동·autoscale)는 그대로 재사용한다.
-    bool usb_reset_pending = false;
-    std::atomic<bool> pending_chassis1_reset{false}; // 네트워크 스레드 > 메인 루프 전달
-    std::atomic<bool> pending_chassis2_reset{false}; // 네트워크 스레드 > 메인 루프 전달
-    std::atomic<bool> pending_rx_stop{false};        // JOIN > HOST: /rx stop
-    std::atomic<bool> pending_rx_start{false};       // JOIN > HOST: /rx start
-    // HOST 모드 로컬 채팅 로그 (do-while 외부에서 선언해야 콜백 람다에서 접근 가능)
     // 함수 레벨 파일 목록 (스코프 공유 필요)
     // Record 탭: 세션 중 실시간 녹음 (record/iq, record/audio)
     static std::vector<std::string> rec_iq_files;
     static std::vector<std::string> rec_audio_files;
     static std::atomic<bool> g_arch_rescan{false}; // 파일 목록 강제 재스캔 플래그 (thread-safe)
-    // Private 탭: 이전 세션 녹음 (private/iq, private/audio)
-    static std::vector<std::string> priv_iq_files;
-    static std::vector<std::string> priv_audio_files;
-    // 레거시: priv_files > priv_iq+priv_audio 합산 (일부 기존 코드 참조용)
-    static std::vector<std::string> priv_files; // 스캔 후 priv_iq+priv_audio 합산
-    static std::map<std::string,std::string> priv_extra_paths; // filename > full path
-    static std::atomic<bool> ch_sync_dirty_flag{false};
-    do {
-    do_main_menu = false;
+    {
     FFTViewer v;
     extern FFTViewer* g_log_viewer;
     g_log_viewer = &v;
@@ -2390,10 +2341,6 @@ void run_streaming_viewer(){
     // (bewe_mod_set_broadcast 는 HOST 전용 — module_registry 가 g_broadcast 를
     //  null-guard 하므로 JOIN 빌드에서는 아예 설정하지 않는다.)
     v.create_waterfall_texture();
-    // 0=LOCAL, 1=HOST, 2=CONNECT
-    // /reset 재진입을 위해 루프 간 상태 보존
-    static char  s_connect_host[128] = "192.168.1.";
-    static int   s_connect_port = 7701;
     static char  s_connect_id[32]  = {};
     static char  s_connect_pw[64]  = {};
     static uint8_t s_connect_tier  = 1;
@@ -2404,14 +2351,11 @@ void run_streaming_viewer(){
     static constexpr int s_central_port = CENTRAL_PORT;
     // Central Server 경유 JOIN 시 station_id 보존 (재연결용)
     static std::string s_central_join_station_id;
-    char (&connect_host)[128] = s_connect_host;
-    int& connect_port = s_connect_port;
     char (&connect_id)[32]   = s_connect_id;
     char (&connect_pw)[64]   = s_connect_pw;
     uint8_t& connect_tier    = s_connect_tier;
     bool  mode_done = false;
     NetClient* cli = nullptr;
-    bool g_arch_cache_dirty = false;  // arch_info_cache / arch_info_tip_cache 무효화 (전 구간 가시성 필요)
 
     // ── Globe-based station discovery ─────────────────────────────────────
     // 자식 세션(JOIN/HOST spawn)은 지구본 화면에 진입하지 않으므로 earth 텍스처
@@ -2455,8 +2399,6 @@ void run_streaming_viewer(){
                         ns.name       = rs.name;
                         ns.lat        = rs.lat;
                         ns.lon        = rs.lon;
-                        ns.tcp_port   = 0;
-                        ns.ip         = "";
                         ns.user_count = rs.user_count;
                         ns.host_tier  = rs.host_tier ? rs.host_tier : 1;
                         ns.last_seen  = now + FFTViewer::STATION_GRACE_SEC;
@@ -2472,7 +2414,7 @@ void run_streaming_viewer(){
     bool  was_dragging = false;
 
     // ── Multi-window: parent-globe tracks JOIN/HOST children spawned from
-    // this loop. Static so /reset preserves the list. Children themselves
+    // this loop. Children themselves
     // never enter this loop (they jump to operation mode below) so this
     // stays empty in child processes. ────────────────────────────────────
     static std::vector<ChildSession> child_sessions;
@@ -3077,27 +3019,17 @@ void run_streaming_viewer(){
         // Parent globe is shutting down: terminate any spawned session children.
         kill_all_children(child_sessions);
         child_sessions.clear();
-        if(cli){ cli->disconnect(); delete cli; }
         ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext(); glfwDestroyWindow(win); glfwTerminate();
         return;
     }
 
     // JOIN 접속 실패 시 이 플래그가 서면 운용 화면 전체를 건너뛰고 곧장 teardown
-    // 으로 떨어진다. 예전엔 LOCAL 로 fallback 했지만 LOCAL 모드 자체가 없어졌다.
+    // 으로 떨어진다. GUI 는 접속(cli) 없이 운용 화면을 띄우지 않는다.
     bool join_failed = false;
 
-    if(do_logout){
-        // On logout, also kill spawned children so the next login starts clean.
-        kill_all_children(child_sessions);
-        child_sessions.clear();
-        if(cli){ cli->disconnect(); delete cli; cli=nullptr; }
-    }
-    if(!do_logout && !join_failed){
-
-    // ── 모드에 따라 초기화 ────────────────────────────────────────────────
-    // /reset(JOIN): cli가 ��으면 저장된 connect 정보로 Central Relay 경유 자동 재접속
-    if(!cli && !s_central_join_station_id.empty() && s_central_host[0] != '\0'){
+    // ── JOIN: 저장된 connect 정보로 Central Relay 경유 접속 ─────────────
+    if(!s_central_join_station_id.empty() && s_central_host[0] != '\0'){
         int rfd = central_cli.join_room(s_central_host, s_central_port,
                                        s_central_join_station_id);
         if(rfd >= 0){
@@ -3113,9 +3045,12 @@ void run_streaming_viewer(){
             join_failed = true;
         }
     }
+    if(!cli) join_failed = true;
+
+    if(!join_failed){
 
     if(cli){
-        // CONNECT 모드: 하드웨어 없이 원격 수신
+        // 하드웨어 없이 원격 수신
         v.remote_mode = true;
         v.net_cli     = cli;
         v.my_op_index = cli->my_op_index;
@@ -3133,7 +3068,6 @@ void run_streaming_viewer(){
         cli->on_channel_sync = [&](const PktChannelSync& sync){
             for(int i=0;i<MAX_CHANNELS;i++){
                 bool was_active = v.channels[i].filter_active;
-                auto  was_mode  = v.channels[i].mode;
                 bool now_active = (sync.ch[i].active != 0);
                 auto now_mode   = (Channel::DemodMode)sync.ch[i].mode;
 
@@ -3172,9 +3106,6 @@ void run_streaming_viewer(){
                                                std::memory_order_relaxed);
                 strncpy(v.channels[i].owner, sync.ch[i].owner_name, 31);
                 v.srv_audio_mask[i] = sync.ch[i].audio_mask; // 전체 서버 마스크 보존
-                // HOST 녹음 시간 동기화
-                v.channels[i].synced_iq_rec_secs   = sync.ch[i].iq_rec_secs;
-                v.channels[i].synced_audio_rec_secs= sync.ch[i].audio_rec_secs;
                 // JOIN 로컬 녹음 중이면 HOST 값으로 덮어쓰지 않음
                 if(!v.channels[i].iq_rec_on.load())
                     v.channels[i].iq_rec_on.store(sync.ch[i].iq_rec_on != 0);
@@ -3208,9 +3139,6 @@ void run_streaming_viewer(){
                 }
             }
         };
-
-        // (SCHED 패널 삭제와 함께 on_sched_sync 미러 제거 — HOST 쪽 예약 녹음 로직은
-        //  cli_host 소유. GUI 는 더 이상 sched_entries 를 읽지 않는다.)
 
         // Central archive 파일 목록 / 다운로드 청크 → mission_view 캐시에 반영
         cli->on_mission_file_list = [&](const PktMissionFileList& page,
@@ -3407,12 +3335,12 @@ void run_streaming_viewer(){
                 bool found=false;
                 for(auto& x : v.file_xfers){
                     if(x.filename==name && !x.finished){
-                        x.finished=true; x.local_path=path; x.is_sa=true; found=true; break;
+                        x.finished=true; x.local_path=path; found=true; break;
                     }
                 }
                 if(!found){
                     FFTViewer::FileXfer xf{}; xf.filename=name; xf.finished=true;
-                    xf.local_path=path; xf.is_sa=true;
+                    xf.local_path=path;
                     xf.dir=FFTViewer::FileXfer::DIR_DOWNLOAD;
                     v.file_xfers.push_back(xf);
                 }
@@ -3444,7 +3372,7 @@ void run_streaming_viewer(){
                 write_default_info_file(path, "Region IQ",
                     rgn_cf_mhz, rgn_bw_khz, rgn_dur_sec, "",
                     login_get_id(), v.station_name.c_str(),
-                    rgn_start_wt, v.utc_offset_hours(), rgn_sr);
+                    rgn_start_wt, rgn_sr);
                 bool f2=false; for(auto& s:rec_iq_files) if(s==name){f2=true;break;}
                 if(!f2) rec_iq_files.push_back(name);
             }
@@ -3641,7 +3569,7 @@ void run_streaming_viewer(){
                         write_default_info_file(save_path, "Region IQ",
                             rgn_cf_mhz, rgn_bw_khz, rgn_dur_sec, "",
                             login_get_id(), v.station_name.c_str(),
-                            rgn_start_wt, v.utc_offset_hours(), ctx->sr);
+                            rgn_start_wt, ctx->sr);
                     }
                     // Archive 강제 재스캔 → 다음 프레임에 디스크 기준으로 rec_iq_files 재구성
                     // (수동 push_back 대신 scan_dir에 일임하여 경쟁 조건 회피)
@@ -3831,7 +3759,6 @@ void run_streaming_viewer(){
                     if(!dup) rec_audio_files.push_back(fn2);
                 }
                 // 캐시 무효화: 다운로드 진행중 stat()으로 캐싱된 작은 size 폐기
-                g_arch_cache_dirty = true;
                 g_arch_rescan.store(true);
             }
         };
@@ -3877,9 +3804,6 @@ void run_streaming_viewer(){
 
     // ── System monitor state ──────────────────────────────────────────────
     auto cpu_last_time  =std::chrono::steady_clock::now();
-    auto status_last    =std::chrono::steady_clock::now();
-    auto sq_sync_last   =std::chrono::steady_clock::now();
-    auto heartbeat_last =std::chrono::steady_clock::now();
     long long cpu_last_idle=0, cpu_last_total=0;
 
     auto read_cpu=[&](long long& idle, long long& total){
@@ -3899,8 +3823,6 @@ void run_streaming_viewer(){
         fclose(f);
         return (total>0)?(float)(total-avail)/total*100.0f:0.0f;
     };
-    // (read_ghz / read_io_ms 제거 — JOIN 화면 어디에도 표시되지 않는 값을 매초
-    //  sysfs 순회 + /proc/diskstats 파싱으로 만들고 있었다. HOST 쪽은 cli_host.cpp.)
     // sysfs 에 안 뜨는 I2C 연료게이지(Pi + X1200 UPS 등) 폴백: ups-log 데몬이 남기는
     // ~/ups_history.csv 마지막 줄. 형식 = timestamp,volt,soc,ac,status
     // 파일이 없거나 5분 이상 갱신이 없으면 UPS 가 없는 것으로 본다(255).
@@ -3973,8 +3895,6 @@ void run_streaming_viewer(){
 
     // DB 전용 우클릭 상태 + 좌클릭 selected
     static struct { bool open=false; float x=0,y=0; std::string filename, operator_name; bool is_iq=false; bool selected=false; } db_ctx;
-
-    // (g_arch_cache_dirty는 위쪽 함수 진입부에서 선언됨)
 
     // ── .info 메타데이터 모달 ────────────────────────────────────────────
     // 인덱스: 0=File Name, 1=Day, 2=Up Time, 3=Down Time, 4=Duration,
@@ -4140,7 +4060,7 @@ void run_streaming_viewer(){
     using clk = std::chrono::steady_clock;
     clk::time_point frame_last = clk::now();
     extern std::atomic<bool> g_signal_shutdown;
-    while(!glfwWindowShouldClose(win) && !do_logout && !do_main_menu){
+    while(!glfwWindowShouldClose(win)){
         // SIGINT/SIGTERM 받으면 윈도우 닫기 트리거 → 루프 탈출 후 cleanup 경로 거침
         if(g_signal_shutdown.load()) glfwSetWindowShouldClose(win, GLFW_TRUE);
         {   // TLE 수신 완료 알림 (채팅 한 줄)
@@ -4179,7 +4099,7 @@ void run_streaming_viewer(){
                 cpu_last_idle=idle; cpu_last_total=total; cpu_last_time=now;
                 v.sysmon_cpu=cpu_pct;
                 v.sysmon_ram=read_ram();
-                { uint8_t bac=2; v.sysmon_bat.store(read_bat_pct(&bac)); v.sysmon_bat_ac.store(bac); }
+                { uint8_t bac=2; v.sysmon_bat.store(read_bat_pct(&bac)); }
                 // 네트워크 레이트 (1초 창) — HOST: Central 업로드 / JOIN: Central 다운로드.
                 // 누적 카운터를 read-only 로 샘플링 (기존 [HOST]/[JOIN] 통계 로거와 무간섭).
                 {
@@ -4197,7 +4117,6 @@ void run_streaming_viewer(){
                     std::string rec = BEWEPaths::recordings_dir();
                     if(statvfs(rec.c_str(), &vfs) == 0){
                         v.local_disk_free.store((uint64_t)vfs.f_bavail * vfs.f_frsize);
-                        v.local_disk_total.store((uint64_t)vfs.f_blocks * vfs.f_frsize);
                     }
                 }
                 glfwSetWindowTitle(win,"BEWE (" BEWE_VERSION ")");
@@ -4207,8 +4126,8 @@ void run_streaming_viewer(){
 
         // ── CONNECT 모드: 60초마다 active 채널의 recv 상태 재선언 (자가치유) ──
         // HOST audio_mask 의 JOIN 비트가 어떤 경로로든 사라져서 audio=0 stuck 되어도
-        // idempotent TOGGLE_RECV 로 Central rebuild 트리거 → HOST mask 회복. v4.1.2 fix.
-        if(v.remote_mode && v.net_cli && v.net_cli->is_connected()){
+        // idempotent TOGGLE_RECV 로 Central rebuild 트리거 → HOST mask 회복.
+        if(v.net_cli && v.net_cli->is_connected()){
             static double last_recv_resync = 0.0;
             double now = ImGui::GetTime();
             if(now - last_recv_resync > 60.0){
@@ -4222,7 +4141,7 @@ void run_streaming_viewer(){
         }
 
         // ── CONNECT 모드: 연결 끊김 감지 > 자동 재연결 (백그라운드) ────────
-        if(v.remote_mode && v.net_cli && !v.net_cli->is_connected()){
+        if(v.net_cli && !v.net_cli->is_connected()){
             if(v.mission_state != Mission::State::IDLE){
                 v.mission_state         = Mission::State::IDLE;
                 v.mission_code[0]       = 0;
@@ -4261,7 +4180,7 @@ void run_streaming_viewer(){
                         // 재연결 후 모든 active 채널의 desired recv 상태를 Central 에 명시 재선언.
                         // 이전엔 muted(lco=3) 만 보냈는데, unmuted 도 안 보내면 Central recv_audio[ch]
                         // 가 새 op_index 에 대해 갱신되지 않아 HOST audio_mask 가 JOIN 비트를 못 얻고
-                        // 영구 stuck → audio=0 버그 (v4.1.2 fix).
+                        // 영구 stuck → audio=0 버그.
                         for(int ci=0;ci<MAX_CHANNELS;ci++){
                             if(!v_ptr->channels[ci].filter_active) continue;
                             bool mute = (v_ptr->local_ch_out[ci]==3);
@@ -4278,7 +4197,7 @@ void run_streaming_viewer(){
         }
 
         // ── CONNECT 모드: STATUS > gain/hw 동기화 + 주파수 변화 감지 ────────
-        if(v.remote_mode && v.net_cli && v.net_cli->is_connected()){
+        if(v.net_cli && v.net_cli->is_connected()){
             v.gain_db = v.net_cli->remote_gain_db.load();
             uint8_t hwt = v.net_cli->remote_hw.load();
             // Kraken(3) 은 소자마다 RTL 튜너라 RTL 과 같은 범위를 쓴다.
@@ -4308,7 +4227,7 @@ void run_streaming_viewer(){
 
         // ── CONNECT 모드: 수신 FFT > waterfall 업데이트 (1초 버퍼) ─────────
         // 수신된 프레임은 1초 지연 후 표시 > 끊김 없는 스크롤 보장
-        if(v.remote_mode && v.net_cli && !v.spectrum_pause.load()){
+        if(v.net_cli && !v.spectrum_pause.load()){
             NetClient::FftFrame frm;
             // 한 프레임 루프 반복 (버퍼에 쌓인 모든 준비 프레임 소화)
             while(v.net_cli->pop_fft_frame(frm)){
@@ -4467,7 +4386,7 @@ void run_streaming_viewer(){
             v.spectrum_pause.store(np);
             // JOIN 모드: Central에 FFT 송신 토글 요청 — 네트워크 자체 차단/재개.
             // (audio/HB/CMD 등 다른 트래픽은 영향 없음.)
-            if(v.remote_mode && v.net_cli){
+            if(v.net_cli){
                 v.net_cli->cmd_toggle_fft_recv(/*enable=*/!np);
             }
         };
@@ -4486,7 +4405,7 @@ void run_streaming_viewer(){
         // ── Keyboard shortcuts ────────────────────────────────────────────
         if(!editing && main_kbd_active){
             if(ImGui::IsKeyPressed(ImGuiKey_R,false)){
-                if(v.remote_mode && v.net_cli){
+                if(v.net_cli){
                     if(v.region.active){
                         // R키 시점: time_start/time_end는 선택 시점에 이미
                         // fft_idx_to_wall_time_ms()으로 정확히 계산됨 (절대 wall_time_ms, ms 정밀도)
@@ -4543,8 +4462,6 @@ void run_streaming_viewer(){
                         }
                     }
                 }
-                // (영역 IQ 는 위 JOIN 분기가 REQUEST_REGION 으로 이미 처리한다.
-                //  로컬 IQ/오디오 녹음 arm 은 HOST 를 GUI 에서 걷어내며 삭제됐다.)
             }
 
 
@@ -4565,20 +4482,17 @@ void run_streaming_viewer(){
                     if(ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_0+k), false)){ want = (k==0)?10:k; break; }
                 if(want > 0) v.df_request_by_display_num(want);
             }
-            // (T 키 매핑 제거 — 사용자 요청. IQ rolling 은 항상 HOST 측에서 자동 관리)
             // 스페이스바: TM 토글 (진입/해제)
             // EID Audio 탭(mode 8) 활성 시에는 audio play/pause 전용 — TM 토글 비활성
             if(ImGui::IsKeyPressed(ImGuiKey_Space,false)
                && !(v.eid_panel_open && v.eid_view_mode == 8)){
                 toggle_tm();
             }
-            // (A/F 키 demod 모드 매핑 제거 — 사용자 요청. STATUS 의 AM/FM/DET
-            //  버튼이 그 역할을 한다. F 는 이제 DF 창 토글 전용이다.)
             if(main_kbd_active && sci>=0 && v.channels[sci].filter_active){
                 // ── 방향키: 로컬 오디오 출력 전환 (L/R/L+R/M) ──────────
                 auto arrow_set_out = [&](int ci, int lco){
                     int prev=v.local_ch_out[ci]; v.local_ch_out[ci]=lco;
-                    if(v.net_cli && v.remote_mode){
+                    if(v.net_cli){
                         bool now_mute=(lco==3), was_mute=(prev==3);
                         if(now_mute&&!was_mute) v.net_cli->cmd_toggle_recv(ci,false);
                         else if(!now_mute&&was_mute) v.net_cli->cmd_toggle_recv(ci,true);
@@ -4625,9 +4539,6 @@ void run_streaming_viewer(){
                         v2.erase(std::remove(v2.begin(),v2.end(),file_ctx.filename),v2.end());
                     };
                     rm_from(rec_iq_files); rm_from(rec_audio_files);
-                    rm_from(priv_iq_files); rm_from(priv_audio_files);
-                    rm_from(priv_files);
-                    priv_extra_paths.erase(file_ctx.filename);
                     {
                         std::lock_guard<std::mutex> lk(v.rec_entries_mtx);
                         v.rec_entries.erase(std::remove_if(v.rec_entries.begin(),v.rec_entries.end(),
@@ -4697,9 +4608,6 @@ void run_streaming_viewer(){
             }
         }
 
-        // (v4.0: 1/2/3 키로 STATUS/ARCHIVE/SCHED 전환 기능 제거 —
-        // ARCHIVE/SCHED가 mission 창에 흡수되어 STATUS만 남음)
-
         // ── 채팅창 토글 / 빠른 명령 입력 (항상 우선 처리, editing 무관) ─────
         if(ImGui::IsKeyPressed(ImGuiKey_RightShift, false) && !ImGui::GetIO().WantTextInput){
             chat_open = !chat_open;
@@ -4768,13 +4676,12 @@ void run_streaming_viewer(){
             ImGui::PopStyleVar();
         }
         if(ImGui::IsItemDeactivatedAfterEdit()){
-            if(v.remote_mode && v.net_cli){
+            if(v.net_cli){
                 v.net_cli->cmd_set_freq(new_freq);
                 v.net_cli->cmd_set_autoscale();
             }
             fdeact=true;
         }
-        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Center Frequency  [Enter] to edit");
         ImGui::SameLine();
 
         // ── FFT size combo ────────────────────────────────────────────────
@@ -4787,7 +4694,7 @@ void run_streaming_viewer(){
             float px2=std::max(2.0f,(box_w2-tw2)*0.5f-12.0f);
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(px2,ImGui::GetStyle().FramePadding.y));
             ImGui::SetNextItemWidth(box_w2);
-            // 실제 fft_input_size와 콤보 인덱스 동기화 (HOST/LOCAL/JOIN 전부)
+            // 실제 fft_input_size와 콤보 인덱스 동기화
             for(int i=0;i<6;i++) if(fft_sizes[i]==v.fft_input_size){ fft_si=i; break; }
             if(ImGui::BeginCombo("##fftsize",fft_lbls[fft_si],ImGuiComboFlags_HeightSmall)){
                 for(int i=0;i<6;i++){
@@ -4795,7 +4702,7 @@ void run_streaming_viewer(){
                     if(ImGui::Selectable(fft_lbls[i],sel2)){
                         if(i != fft_si){
                             fft_si=i;
-                            if(v.remote_mode && v.net_cli){
+                            if(v.net_cli){
                                 v.net_cli->cmd_set_fft_size((uint32_t)fft_sizes[i]);
                             } else {
                                 v.pending_fft_size=fft_sizes[i]; v.fft_size_change_req=true;
@@ -4810,7 +4717,7 @@ void run_streaming_viewer(){
         }
         ImGui::SameLine();
 
-        // ── Sample Rate combo (LOCAL/HOST/JOIN 표시) ──────────────────────
+        // ── Sample Rate combo ────────────────────────────────────
         {
             // BladeRF: 2.5/5/10/20/30.72/61.44 MSPS
             // RTL-SDR: 0.25/0.96/1.44/2.56/3.2 MSPS
@@ -4831,9 +4738,7 @@ void run_streaming_viewer(){
                 default: sr_list = rtl_srs;  sr_lbls = rtl_lbls;   sr_count = 6; break;
             }
 
-            float cur_sr_msps = v.remote_mode
-                ? (v.net_cli ? v.net_cli->remote_sr.load() / 1e6f : 0.f)
-                : v.hw.sample_rate_mhz;
+            float cur_sr_msps = v.net_cli ? v.net_cli->remote_sr.load() / 1e6f : 0.f;
 
             // KrakenSDR: 샘플레이트는 heimdall 의 daq_chain_config.ini 소유라 BEWE 가
             // 바꿀 수 없다. 목록에서 근사값을 고르면(구현 이전엔 RTL 표로 떨어져
@@ -4873,7 +4778,7 @@ void run_streaming_viewer(){
                         if(ImGui::Selectable(sr_lbls[i], sel)){
                             if(i != sr_si){
                                 sr_si = i;
-                                if(v.remote_mode && v.net_cli){
+                                if(v.net_cli){
                                     v.net_cli->cmd_set_sr(sr_list[i]);
                                 } else {
                                     v.pending_sr_msps = sr_list[i];
@@ -4901,7 +4806,7 @@ void run_streaming_viewer(){
             // Kraken 은 게인 소유자가 heimdall DAQ 라 값을 보낼 때마다 재캘리브레이션이
             // 돈다 — 드래그 중 매 프레임 보내면 DF 가 계속 멈춘다. 그래서 이산 RTL
             // 스텝으로 스냅해 두고 놓는 순간에만 보낸다.
-            const bool krk = (v.remote_mode && v.net_cli)
+            const bool krk = (v.net_cli)
                            ? (v.net_cli->remote_hw.load() == 3)
                            : (v.hw.type == HWType::KRAKEN);
             static bool  gpend_on  = false;
@@ -5006,7 +4911,7 @@ void run_streaming_viewer(){
             // detect 채널의 임계는 마진이라 자동 캘리브가 덮어쓰면 안 된다 → 항상 calibrated 유지.
             auto apply_thr=[&](float nthr){
                 nthr=nthr<DB_MIN?DB_MIN:nthr>DB_MAX?DB_MAX:nthr;
-                if(v.remote_mode && v.net_cli){ v.net_cli->cmd_set_sq_thresh(sci,nthr); return; }
+                if(v.net_cli){ v.net_cli->cmd_set_sq_thresh(sci,nthr); return; }
                 det_apply_sq_thresh(sch, nthr);
             };
             if(ImGui::IsItemHovered()){
@@ -5027,16 +4932,10 @@ void run_streaming_viewer(){
             }
         }
 
-        // ── Center: mode / station label (LOCAL / HOST : name / JOIN : name) ──
+        // ── Center: station label (JOIN : name) ──
         {
             char mbuf[96];
-            if(v.remote_mode){
-                snprintf(mbuf, sizeof(mbuf), "JOIN : %s", v.station_name.c_str());
-            } else if(!v.station_name.empty()){
-                snprintf(mbuf, sizeof(mbuf), "HOST : %s", v.station_name.c_str());
-            } else {
-                snprintf(mbuf, sizeof(mbuf), "LOCAL");
-            }
+            snprintf(mbuf, sizeof(mbuf), "JOIN : %s", v.station_name.c_str());
             ImVec2 msz = ImGui::CalcTextSize(mbuf);
             float mx = (disp_w - msz.x) * 0.5f;
             float my = (TOPBAR_H - ImGui::GetFontSize()) / 2.0f;
@@ -5128,8 +5027,6 @@ void run_streaming_viewer(){
             try_toggle(3, v.lwf_modal_open);
         }
         // ── D 키 = DEMOD 모듈 패널 토글 (모듈 설치 시에만) ──────────────
-        // (채널 Detect 토글 매핑 제거 — 사용자 요청. STATUS 의 DET 버튼이 그
-        //  역할을 한다.)
         if(ImGui::IsKeyPressed(ImGuiKey_D, false) && !io.WantTextInput
            && !ImGui::IsAnyItemActive() && !bewe_modules().empty()){
             try_toggle(6, v.demod_panel_open);
@@ -5183,10 +5080,9 @@ void run_streaming_viewer(){
         float left_w = vdiv_x;
         bool left_visible = left_w > 2.0f;
         {
-            bool was_visible = v.render_visible.load();
             v.render_visible.store(left_visible);
-            // JOIN: 수직바 왼쪽 끝이면 FFT 패킷을 큐에 넣지 않음 (트래픽 절약)
-            if(v.remote_mode && v.net_cli)
+            // 수직바 왼쪽 끝이면 FFT 패킷을 큐에 넣지 않음 (트래픽 절약)
+            if(v.net_cli)
                 v.net_cli->fft_recv_enabled.store(left_visible);
         }
 
@@ -5202,9 +5098,6 @@ void run_streaming_viewer(){
         if(left_visible && sp_h > 1.0f)
             v.draw_spectrum_area(dl, 0, content_y, left_w, sp_h);
 
-        // ── 채널 스컬치 업데이트 (FFT 기반, 필터만 있으면 동작) ──────────
-        v.update_channel_squelch();
-
         // ── AUTO DF: 스컬치가 열려 있는 동안 주기적으로 DF 요청 ───────────
         // 예전엔 "닫힘→열림" 순간(rise)만 봤다. 무전기처럼 끊겼다 이어지는 신호엔
         // 맞지만, 방송처럼 한 번 열리고 계속 열려 있는 신호는 최초 1회 뒤로 영영
@@ -5217,9 +5110,8 @@ void run_streaming_viewer(){
         if(v.df_link_state() != 0){
             float now_df = (float)ImGui::GetTime();
             for(int ci=0; ci<MAX_CHANNELS; ci++){
-                if(!v.channels[ci].filter_active){ v.auto_df_gate_prev[ci]=false; continue; }
+                if(!v.channels[ci].filter_active) continue;
                 bool g = v.channels[ci].sq_gate.load();
-                v.auto_df_gate_prev[ci] = g;
                 if(!g || !v.auto_df_on[ci]) continue;            // 열려 있는 동안만
                 if(v.channels[ci].dem_paused.load()) continue;   // Holding = 가시대역 밖
                 if(now_df - v.auto_df_last_t[ci] < FFTViewer::AUTO_DF_COOLDOWN_S) continue;
@@ -5309,12 +5201,8 @@ void run_streaming_viewer(){
         if(!right_visible) prev_right_visible_outer = false;
         if(right_visible && !fs_overlay_active){
             float rpx  = vdiv_x + vdiv_w;
-            float rp_w = disp_w - rpx;
             float rp_content_y = content_y;
             float rp_content_h = content_h;
-
-            // right_panel_x 갱신
-            v.right_panel_x = rpx;
 
             // 패널이 열릴 때: 마지막 활성 탭 복원 (없으면 STATUS)
             if(!prev_right_visible_outer){
@@ -5324,11 +5212,11 @@ void run_streaming_viewer(){
             prev_right_visible_outer = true;
 
             // ── SA 픽셀 준비되면 GL 업로드 ──────────────────────────────
-            if(v.sa_pixel_ready.load()){ v.sa_upload_texture(); v.sa_anim_timer=0.0f; }
+            if(v.sa_pixel_ready.load()) v.sa_upload_texture();
 
             // 공통: 시스템 상태 + 안테나 렌더링 (STATUS에서 호출)
             auto draw_system_status = [&](FFTViewer& vv, const char* tag){
-                // Receiver : SDR 이름 [온도°C]  — HOST/LOCAL은 클릭하면 변경 가능
+                // Receiver : SDR 이름 [온도°C]
                 const char* sdr_name = "Unknown";
                 uint8_t sdr_t = 0;
                 if(vv.net_cli){
@@ -5508,9 +5396,6 @@ void run_streaming_viewer(){
             dl->AddRectFilled(ImVec2(rpx,rp_content_y),ImVec2(disp_w,content_y+content_h),IM_COL32(12,12,15,255));
 
             // ── 파일 스캔 (STAT/ARCHIVE 공통) ─────────────────────────────
-            static bool arch_priv_open = true;
-            static bool arch_share_open = true;
-            static bool arch_pub_open = true;
             static float arch_scan_timer = 99.0f;
             static std::unordered_map<std::string,std::string> fsz_cache;
             {
@@ -5557,47 +5442,6 @@ void run_streaming_viewer(){
 
                     scan_dir(BEWEPaths::record_iq_dir(),    rec_iq_files,    fsz_cache);
                     scan_dir(BEWEPaths::record_audio_dir(), rec_audio_files, fsz_cache);
-
-                    // private/ 폐지 — record/ 가 영구 보존됨. priv_* 는 빈 채로 유지(legacy 참조 안전).
-                    priv_iq_files.clear(); priv_audio_files.clear(); priv_files.clear();
-
-                    // Database 로컬 스캔 (네트워크 소스 없을 때)
-                    bool has_net_db = (v.net_cli != nullptr);
-                    if(!has_net_db){
-                        std::string db_base = BEWEPaths::database_dir();
-                        std::vector<DbFileEntry> db_entries;
-                        DIR* top = opendir(db_base.c_str());
-                        if(top){
-                            struct dirent* de;
-                            while((de = readdir(top))){
-                                if(de->d_name[0]=='.') continue;
-                                std::string fn(de->d_name);
-                                if(fn.size()<5 || fn.substr(fn.size()-4)!=".wav") continue;
-                                std::string fp = db_base + "/" + fn;
-                                struct stat st{};
-                                if(stat(fp.c_str(),&st)!=0 || !S_ISREG(st.st_mode)) continue;
-                                DbFileEntry e{};
-                                strncpy(e.filename, fn.c_str(), 127);
-                                e.size_bytes = (uint64_t)st.st_size;
-                                // .info 의 Operator: 필드를 e.operator_name 에 채움
-                                FILE* fi = fopen((fp+".info").c_str(), "r");
-                                if(fi){
-                                    char line[256];
-                                    while(fgets(line,sizeof(line),fi)){
-                                        char k[64]={},val[128]={};
-                                        if(sscanf(line,"%63[^:]: %127[^\n]",k,val)>=2){
-                                            if(strcmp(k,"Operator")==0){ strncpy(e.operator_name,val,31); break; }
-                                        }
-                                    }
-                                    fclose(fi);
-                                }
-                                db_entries.push_back(e);
-                            }
-                            closedir(top);
-                        }
-                        { std::lock_guard<std::mutex> lk(g_db_list_mtx);
-                          g_db_list = std::move(db_entries); }
-                    }
                 }
             }
 
@@ -5679,7 +5523,7 @@ void run_streaming_viewer(){
 
                             float cf_mhz=(ch.s+ch.e)/2.0f;
                             float bw_khz=(ch.e-ch.s)*1000.0f;
-                            // 디코더 활성이면 mode 무관 'DEMOD'/보라 우선 (HOST/LOCAL 한정)
+                            // 디코더 활성이면 mode 무관 'DEMOD'/보라 우선
                             bool has_dec = !is_holding && bewe_mod_ch_decode_on(v.remote_mode, ci);
                             // Detect: 감시 중이면 'DET', 신호를 잡으면 그때의 실제 모드(AM/FM) 표시
                             bool det_locked = !is_holding && ch.det_locked.load();
@@ -5687,9 +5531,7 @@ void run_streaming_viewer(){
                             // ── 채널 색상 (draw_all_channels와 동일) ──────
                             bool is_arec = !is_holding && ch.audio_rec_on.load();
                             bool is_irec = !is_holding && (v.rec_on.load()&&ci==v.rec_ch);
-                            bool dem = !is_holding && (has_dec || (v.remote_mode
-                                ? (ch.mode!=Channel::DM_NONE)
-                                : ch.dem_run.load()));
+                            bool dem = !is_holding && (has_dec || ch.mode!=Channel::DM_NONE);
                             bool gate = !is_holding && ch.sq_gate.load();
 
                             ImU32 mode_col;
@@ -5815,7 +5657,7 @@ void run_streaming_viewer(){
                                     if(v.net_cli) v.net_cli->audio[ci].clear();
                                     v.local_ch_out[ci]=1;
                                     v.ch_created_by_me[ci] = false; v.ch_pending_create[ci] = false;
-                                    v.auto_df_on[ci] = false; v.auto_df_gate_prev[ci] = false; v.auto_df_last_t[ci] = 0.f;
+                                    v.auto_df_on[ci] = false; v.auto_df_last_t[ci] = 0.f;
                                     if(v.selected_ch==ci) v.selected_ch=-1;
                                 };
                                 if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)){
@@ -5834,7 +5676,7 @@ void run_streaming_viewer(){
                                 if(v.net_cli) v.net_cli->audio[ci].clear();
                                 v.local_ch_out[ci]=1;
                                 v.ch_created_by_me[ci] = false; v.ch_pending_create[ci] = false;
-                                v.auto_df_on[ci] = false; v.auto_df_gate_prev[ci] = false; v.auto_df_last_t[ci] = 0.f;
+                                v.auto_df_on[ci] = false; v.auto_df_last_t[ci] = 0.f;
                                 if(v.selected_ch==ci) v.selected_ch=-1;
                                 ImGui::PopID();
                                 return;
@@ -5881,7 +5723,6 @@ void run_streaming_viewer(){
                                 auto set_mode_btn = [&](Channel::DemodMode m){
                                     if(det_on){   // 탐지 중이면 먼저 해제해야 모드가 고정된다
                                         if(v.net_cli) v.net_cli->cmd_set_ch_detect(ci, false);
-                                        else          v.set_channel_detect(ci, false);
                                     }
                                     const int nm = (ch.mode == m) ? 0 : (int)m;   // 재클릭 = 해제
                                     if(v.net_cli) v.net_cli->cmd_set_ch_mode(ci, nm);
@@ -5900,7 +5741,6 @@ void run_streaming_viewer(){
                                 if(ImGui::SmallButton("DET")){
                                     const bool on2 = !det_on;
                                     if(v.net_cli) v.net_cli->cmd_set_ch_detect(ci, on2);
-                                    else          v.set_channel_detect(ci, on2);
                                 }
                                 if(det_on) ImGui::PopStyleColor();
                             }
@@ -6486,24 +6326,17 @@ void run_streaming_viewer(){
                             IM_COL32(200,200,200,255), clock_str);
             }
 
-            // (TM offset 텍스트 제거 — bottom-bar 좌측 버튼 클러스터와 위치 충돌)
-
             // ── 우측: 상태 인디케이터 (오른쪽>왼쪽) ─────────────────────
             // 초록=활성, 빨간=비활성
-            bool capturing       = !v.capture_pause.load();
-            bool spectrum_paused = v.spectrum_pause.load();
             bool fft_panel_on    = v.render_visible.load(); // 수직바: false이면 FFT 연산 스킵
             bool tm_on           = v.tm_active.load();
-            // IQ: JOIN이면 HOST의 iq 상태를 표시, LOCAL/HOST는 자체 상태
-            bool iq_on = (v.remote_mode && v.net_cli)
-                         ? (v.net_cli->remote_iq_on.load() != 0)
-                         : v.tm_iq_on.load();
+            // IQ: HOST의 iq 상태를 표시
+            bool iq_on = v.net_cli && (v.net_cli->remote_iq_on.load() != 0);
 
             // ── FFT / WF LED ──────────────────────────────────────────────
-            // LOCAL/HOST: fft_panel_on && capturing && !spectrum_paused
-            // JOIN: fft_seq가 최근 3초 이내에 변한 경우 > 실제 데이터 수신 중
-            int fft_led, wf_led; // 0=빨간, 1=초록
-            if(v.remote_mode && v.net_cli){
+            // fft_seq가 최근 3초 이내에 변한 경우 > 실제 데이터 수신 중
+            int fft_led = 0, wf_led = 0; // 0=빨간, 1=초록
+            if(v.net_cli){
                 static int   join_last_fft_seq = -1;
                 static float join_fft_stall    = 0.f;
                 int cur_seq = v.net_cli->fft_seq.load();
@@ -6523,11 +6356,6 @@ void run_streaming_viewer(){
                 else if(host_paused)  { fft_led = 2; wf_led = local_wf_hidden ? 0 : 2; } // 노란(HOST멈춤)
                 else if(fft_recv)     { fft_led = 1; wf_led = local_wf_hidden ? 0 : 1; } // 초록: 수신 중
                 else                  { fft_led = 0; wf_led = 0; } // 빨간: stall
-            } else {
-                bool fft_active = fft_panel_on && capturing && !spectrum_paused;
-                fft_led = fft_active ? 1 : 0;
-                // WF: FFT 활성 + 워터폴 영역이 실제 표시 중 (wf_area_visible: 수평바 포함)
-                wf_led  = (fft_active && v.wf_area_visible.load()) ? 1 : 0;
             }
 
             // SDR LED — HOST 의 상태를 HEARTBEAT 로 받아 그린다.
@@ -6553,7 +6381,7 @@ void run_streaming_viewer(){
                 sdr_led = (!connected || !hb_ok) ? 0 : (rst == 0 ? 1 : rst == 2 ? 2 : 0);
             }
 
-            // LINK: HOST=Central Server 연결 상태, JOIN=HOST 연결 상태, LOCAL=꺼짐
+            // LINK: HOST 연결 상태
             int link_state = 0; // 0=빨간, 1=초록, 2=노란
             if(v.net_cli){
                 bool connected = v.net_cli->is_connected();
@@ -6580,9 +6408,6 @@ void run_streaming_viewer(){
             // 노란 = 링크는 살아있는데 아직 못 쓴다 (캘리브레이션 중 / CAL 버스트),
             //        또는 측정이 진행 중
             // 빨강 = Kraken 백엔드가 아니거나 DAQ 가 없다
-            // JOIN 은 로컬 SDR 이 없으므로 항상 빨강 — DF 는 HOST 의 기능이다.
-            // JOIN 은 HOST 에 요청을 대신 보내므로 DF 를 쓸 수 있다. 다만 HOST 의
-            // 캘리브레이션 상태까지는 모르므로 초록 대신 노랑이다.
             // df_link_state() 가 HOST/JOIN 양쪽을 같은 규약(0=down 1=준비중 2=가능)
             // 으로 돌려주므로 분기하지 않는다. JOIN 은 HOST 가 하트비트로 보내준
             // df_state 를 그대로 옮겨 담는다 — 그래서 방탐이 되는 상태면 양쪽 다 초록.
@@ -6596,10 +6421,9 @@ void run_streaming_viewer(){
             }
 
             // ── AUD LED: 오디오 출력 상태 ────────────────────────────────
-            // LOCAL/HOST: 복조채널 없음=빨간, 채널있고 스컬치 미통과=노란, 스컬치 통과+출력=초록
-            // JOIN: 채널 없음=빨간, 채널있으나 수신 안됨=노란, 오디오 수신 중=초록
+            // 채널 없음=빨간, 채널있으나 수신 안됨=노란, 오디오 수신 중=초록
             int aud_led = 0; // 0=빨간, 1=초록, 2=노란
-            if(v.remote_mode && v.net_cli){
+            if(v.net_cli){
                 // JOIN: 채널 존재 여부 + 실제 오디오 수신
                 bool any_ch = false;
                 bool audio_active = false;
@@ -6617,28 +6441,10 @@ void run_streaming_viewer(){
                 if(!any_ch)           aud_led = 0; // 빨간: 채널 없음
                 else if(audio_active) aud_led = 1; // 초록: 오디오 수신 중
                 else                  aud_led = 2; // 노란: 채널 있으나 수신 없음(스컬치 등)
-            } else {
-                // LOCAL/HOST: dem_run 채널 존재 + sq_gate + 뮤트 아님
-                bool any_dem = false;
-                bool sq_pass = false;
-                bool muted_all = true;
-                for(int ci=0;ci<MAX_CHANNELS;ci++){
-                    if(!v.channels[ci].dem_run.load()) continue;
-                    any_dem = true;
-                    if(v.local_ch_out[ci] != 3) muted_all = false;
-                    if(v.channels[ci].sq_gate.load() && v.local_ch_out[ci] != 3)
-                        sq_pass = true;
-                }
-                if(!any_dem)        aud_led = 0; // 빨간: 복조채널 없음
-                else if(sq_pass)    aud_led = 1; // 초록: 스컬치 통과 + 출력 중
-                else                aud_led = 2; // 노란: 채널 있으나 스컬치 미통과 or 전체 뮤트
             }
 
-            // (로컬 SDR 오류/rx-stop 표시는 HOST 전용이었다. JOIN 은 HOST 의 SDR 상태를
-            //  위 SDR LED 로 받아 보고, 스트림이 끊기면 FFT/AUD 가 스스로 빨개진다.)
-
-            // ── JOIN: HOST 연결 끊김 시 AUD/IQ 빨간 ──
-            if(v.remote_mode && link_state == 0){
+            // ── HOST 연결 끊김 시 AUD/IQ 빨간 ──
+            if(link_state == 0){
                 aud_led = 0;
                 iq_on = false;
             }
@@ -6897,8 +6703,6 @@ void run_streaming_viewer(){
                 file_ctx.filename = "";
             }
 
-            // (Rename 메뉴 옵션 제거 — Info 모달 내 File Name 필드로 통일)
-
             // ── Info / Add Info ────────────────────────────────────────
             {
                 std::string ip = file_ctx.filepath + ".info";
@@ -7002,9 +6806,6 @@ void run_streaming_viewer(){
                         v2.erase(std::remove(v2.begin(),v2.end(),file_ctx.filename),v2.end());
                     };
                     rm_from(rec_iq_files); rm_from(rec_audio_files);
-                    rm_from(priv_iq_files); rm_from(priv_audio_files);
-                    rm_from(priv_files);
-                    priv_extra_paths.erase(file_ctx.filename);
                     {
                         std::lock_guard<std::mutex> lk(v.rec_entries_mtx);
                         v.rec_entries.erase(std::remove_if(v.rec_entries.begin(),v.rec_entries.end(),
@@ -7148,7 +6949,6 @@ void run_streaming_viewer(){
                 // 3) .info 저장 (위 rename 후 새 경로에 작성)
                 info_modal.save();
                 info_modal.open = false;
-                g_arch_cache_dirty = true;
                 g_arch_rescan.store(true);  // 파일 목록도 재스캔: 옛 이름이 사라진 듯 보이는 현상 방지
             }
             if(cancelled){
@@ -7157,8 +6957,6 @@ void run_streaming_viewer(){
             ImGui::End();
             ImGui::PopStyleColor();
         }
-
-        // (Rename 모달 제거 — 파일명 변경은 Info 모달의 File Name 필드로만)
 
         if(chat_open){
             const float CW=360.f, CH=320.f;
@@ -7319,8 +7117,7 @@ void run_streaming_viewer(){
                               || chat_str.rfind("/powercycle", 0) == 0
                               || chat_str == "/autoscale"){
                         // HOST 가 실행해야 하는 명령 — 채팅 그대로 넘긴다.
-                        // (/rx·/chassis 처럼 전용 패킷을 새로 만들지 않고 on_chat 경로 재사용.
-                        //  HOST/LOCAL 이면 자기 on_chat 이 바로 받으므로 broadcast 한 번이면 된다.)
+                        // (/rx·/chassis 처럼 전용 패킷을 새로 만들지 않고 on_chat 경로 재사용.)
                         bewe_log_push(0, "[CMD:%s] %s\n", login_get_id(), chat_str.c_str());
                         if(v.net_cli){
                             v.net_cli->send_chat(chat_str.c_str());
@@ -7334,12 +7131,7 @@ void run_streaming_viewer(){
                     }
                 } else {
                     // ── 일반 메시지 ──────────────────────────────────────
-                    if(v.net_cli){
-                        v.net_cli->send_chat(chat_input);
-                    } else {
-                        // LOCAL / HOST: 로컬 로그에 표시
-                        push_local(login_get_id(), chat_input);
-                    }
+                    if(v.net_cli) v.net_cli->send_chat(chat_input);
                 }
                 chat_input[0]='\0';
                 ImGui::SetWindowFocus(nullptr);
@@ -7356,7 +7148,7 @@ void run_streaming_viewer(){
         // ╚══════════════════════════════════════════════════════════════════╝
         if(v.eid_panel_open){
             // SA 텍스처 업로드 (right panel 없이 EID 오버레이만 열려있을 때도 동작)
-            if(v.sa_pixel_ready.load()){ v.sa_upload_texture(); v.sa_anim_timer=0.0f; }
+            if(v.sa_pixel_ready.load()) v.sa_upload_texture();
             // 미션 모달 위로 떠올라야 ESC가 이 창에 작용.
             static bool s_sa_prev_open = false;
             bool sa_first_open = !s_sa_prev_open;
@@ -7379,7 +7171,7 @@ void run_streaming_viewer(){
             const float SB_H = 22.f;  // 서브바 높이
             float ov_x0 = 0.f, ov_y0 = 0.f;
             float ov_x1 = disp_w, ov_y1 = disp_h - TOPBAR_H;
-            float ov_w = ov_x1 - ov_x0, ov_h = ov_y1 - ov_y0;
+            float ov_w = ov_x1 - ov_x0;
 
             // ── 서브바 ──────────────────────────────────────────────────
             float sb_y0 = ov_y0, sb_y1 = ov_y0 + SB_H;
@@ -7429,8 +7221,6 @@ void run_streaming_viewer(){
                 }
                 bx += tsz.x + 14.f;
             }
-
-            // (닫기 X 버튼 제거 — ESC / 하단바 SA 버튼으로 닫음)
 
             // FFT size + Window 콤보 (Spectrogram 모드일 때만)
             if(v.eid_view_mode == 0){
@@ -7677,7 +7467,6 @@ void run_streaming_viewer(){
                             ImVec2 tsz = ImGui::CalcTextSize(lbl);
                             fg->AddText(ImVec2(ea_x0 - tsz.x - 4, yy - tsz.y * 0.5f), IM_COL32(150,150,180,255), lbl);
                         }
-                        // (MHz/Hz 라벨 제거 - 파일명을 헤더에 표시)
                     }
 
                     // X축 라벨 (시간)
@@ -7845,7 +7634,6 @@ void run_streaming_viewer(){
                     // 우클릭: 드래그>임시 선택 영역, 클릭>컨텍스트 메뉴
                     static bool sa_tag_drag = false;
                     static float sa_tag_dx0 = 0, sa_tag_dx1 = 0;
-                    static float sa_prev_y0 = 0, sa_prev_y1 = 1;
                     if(in_sa && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !eid_tag_ctx.open){
                         sa_tag_drag=true; sa_tag_dx0=mp.x; sa_tag_dx1=mp.x;
                     }
@@ -8032,7 +7820,7 @@ void run_streaming_viewer(){
                     v.eid_const_pos=std::max((double)vw0,std::min(v.eid_const_pos,
                         (double)(vw1-win_eff)));
 
-                    // 시간/샘플/CF 정보 표시는 제거됨. 파일명만 우하단에 표시.
+                    // 파일명만 우하단에 표시.
                     if(!v.sa_temp_path.empty()){
                         const char* fn=v.sa_temp_path.c_str();
                         const char* sep=strrchr(fn,'/'); if(sep) fn=sep+1;
@@ -9223,8 +9011,6 @@ void run_streaming_viewer(){
                     v.eid_sel_active=false; // 더블클릭 시 줌 드래그 시작 방지
                 }
 
-                // (B키 매핑 제거됨 — 메인페이지에서 BAND 토글로 재할당)
-
                 // 비트 구분 모드: 좌클릭 인터랙션 (팝업 열린 동안 차단)
                 if(v.eid_baud_mode && mouse_in && !io.KeyCtrl
                    && !ImGui::IsPopupOpen("##baud_ctx")){
@@ -9445,10 +9231,7 @@ void run_streaming_viewer(){
                             if(!bits_ok || !v.eid_frm_valid){
                                 frame_analyze::Result fr = frame_analyze::analyze(bits);
                                 v.eid_frm_pre_len   = fr.preamble_len;
-                                v.eid_frm_pre_unit  = fr.preamble_unit;
-                                v.eid_frm_pre_pat   = fr.preamble_pat;
                                 v.eid_frm_period    = fr.period;
-                                v.eid_frm_sync_off  = fr.sync_off;
                                 v.eid_frm_sync_len  = fr.sync_len;
                                 v.eid_frm_sync_bits = fr.sync_bits;
                                 v.eid_frm_payload   = fr.payload_len;
@@ -9488,8 +9271,6 @@ void run_streaming_viewer(){
                             }
 
                             // ── 컨트롤 바 (TM 영역 활용) ──
-                            float ctrl_y = ca_y0 + 4.f;
-                            float ctrl_h = TM - 6.f;
                             float font_h = ImGui::GetFontSize();
                             // 컨트롤을 헤더 바 아래 공간에 배치 (ea_y0 바로 위)
                             float ctrl_bar_y = ea_y0 - 1.f;
@@ -9500,7 +9281,6 @@ void run_streaming_viewer(){
                             float cby = ctrl_bar_y + 3.f;
                             float cbx = ea_x0 + 8.f;
 
-                            // (View 토글 제거 - BIN/HEX/BITMAP 버튼으로 대체)
                             // [Bits/Row: N] - 클릭으로 순환
                             {
                                 char rlbl[32]; snprintf(rlbl,sizeof(rlbl),"Bits/Row: %d", BPR);
@@ -9793,7 +9573,6 @@ void run_streaming_viewer(){
                                     ImFont* bfnt = g_bits_font ? g_bits_font : ImGui::GetFont();
                                     float bfh2 = bfnt->LegacySize;
                                     float cy_hdr = data_y0 + 2.f;
-                                    float cx_hdr = ea_x0 + 8.f;
                                     // BIN/HEX/BITMAP (우측)
                                     const char* fmt_btns[] = {"BIN","HEX","BITMAP"};
                                     float rx2 = ea_x1 - 8.f;
@@ -9811,7 +9590,6 @@ void run_streaming_viewer(){
                                         }
                                         rx2 = bx2 - 20.f;
                                     }
-                                    (void)cx_hdr;
                                 }
 
                                 float avail_w = ea_w - 8.f;
@@ -9906,12 +9684,6 @@ void run_streaming_viewer(){
                     }
                 }
 
-                // 데이터 없음
-            } else {
-                const char* msg = "Load a WAV file from STAT (right-click > Signal Analysis)";
-                ImVec2 msz = ImGui::CalcTextSize(msg);
-                fg->AddText(ImVec2(ov_x0+(ov_w-msz.x)/2, ca_y0+(ca_h-msz.y)/2),
-                            IM_COL32(100,100,120,255), msg);
             }
             // ── 태그 컨텍스트 메뉴 ────────────────────────────────────
             bool ctx_valid = eid_tag_ctx.open &&
@@ -10125,7 +9897,6 @@ void run_streaming_viewer(){
             // 3칸 영역 계산
             float col_w = disp_w / 2.0f;
             float ca_y0 = lb_y1;
-            float ca_h = ov_h - lb_y1;
             static const char* col_names[] = {"HOST", "SERVER"};
             static const ImU32 col_colors[] = {
                 IM_COL32(80,255,160,255),  // HOST: 녹색
@@ -10249,7 +10020,7 @@ void run_streaming_viewer(){
         glfwSwapBuffers(win);
     }
 
-    } // end if(!do_logout && !join_failed) - globe 로그아웃/접속 실패 시 운용화면 스킵
+    } // end if(!join_failed) - 접속 실패 시 운용화면 스킵
 
     // 재연결 스레드 완료 대기 (central_cli 참조하는 detached 스레드 보호)
     for(int w=0; w<100 && reconn_busy.load(); w++)
@@ -10281,20 +10052,7 @@ void run_streaming_viewer(){
     v.sa_cleanup();
     v.eid_cleanup();      // eid_thread join 보장
 
-    // 종료 시 record/ 녹음을 보존 (이전엔 private/ 로 이동했으나 제거).
-    // 노미션 로컬 녹음은 다음 세션 LOCAL 탭에 그대로 표시됨.
-
     g_log_viewer = nullptr; // detached thread에서의 use-after-free 방지
-    } while(do_main_menu && !glfwWindowShouldClose(win)); // ── 모드선택 outer 루프 끝
-
-    if(do_logout){
-        // 로그인 화면으로 돌아가기 (프로세스 재시작, 세션 삭제)
-        bewe_log_push(2,"Logout: restarting to login screen...\n");
-        ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplGlfw_Shutdown();
-        ImGui::DestroyContext(); glfwDestroyWindow(win); glfwTerminate();
-        char* argv0[] = {(char*)"/proc/self/exe", nullptr};
-        execv("/proc/self/exe", argv0);
-        _exit(0);
     }
 
     ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplGlfw_Shutdown();

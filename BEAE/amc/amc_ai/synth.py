@@ -3,7 +3,7 @@
 Why synthesis instead of captures: an AMC label is a physical property of the
 waveform, so we can generate it exactly. Real captures are the opposite - the
 label has to be inferred, which is the thing we are trying to learn. Captures
-are kept for validation (see amc_ai.realcap), never as the primary train set.
+are kept for validation (see amc_ai.capview), never as the primary train set.
 
 Every generator returns complex64 baseband at `sps` samples per symbol, unit
 average power, before channel impairments. Impairments are applied separately

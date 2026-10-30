@@ -153,7 +153,7 @@ void Manifold::ensure(double freq_hz, const ArrayGeom& g, const Calib* cal){
     // 다르다). b0 를 한 바퀴 다 훑되 5도씩 건너뛴다 — 부엽 봉우리는 그보다
     // 훨씬 넓어서 최댓값을 놓치지 않으면서 비용은 1/5 이다.
     {
-        sidelobe_db_ = -99.0; sidelobe_deg_ = 0.0;
+        sidelobe_db_ = -99.0;
         const int b0_step = 5;
         for(int i = 0; i < kAngleBins; i += b0_step){
             const std::complex<double>* a0 = col(i);
@@ -175,7 +175,7 @@ void Manifold::ensure(double freq_hz, const ArrayGeom& g, const Calib* cal){
                 const double c = std::abs(acc) / m_;
                 // Bartlett 전력 = 상관의 제곱이므로 20log10.
                 const double db = 20.0 * std::log10(std::max(c, 1e-12));
-                if(db > sidelobe_db_){ sidelobe_db_ = db; sidelobe_deg_ = (double)d; }
+                if(db > sidelobe_db_) sidelobe_db_ = db;
             }
         }
     }

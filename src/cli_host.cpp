@@ -12,6 +12,7 @@ df::MrcStatus kraken_mrc_status();
 #include "sigmf.hpp"
 #include "iq_filename.hpp"
 #include "login.hpp"
+#include "session_args.hpp"
 #include "bewe_paths.hpp"
 #include "central_client.hpp"
 #include "mission_push.hpp"
@@ -37,7 +38,6 @@ df::MrcStatus kraken_mrc_status();
 #include <sys/statvfs.h>
 #include <string>
 #include <vector>
-#include <map>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -45,8 +45,6 @@ df::MrcStatus kraken_mrc_status();
 #include <poll.h>
 #include <unistd.h>
 #include <termios.h>
-#include <arpa/inet.h>
-#include <dirent.h>
 #include <sys/stat.h>
 
 // ── bewe_log (ui.cpp 대체) ───────────────────────────────────────────────
@@ -925,39 +923,43 @@ void run_cli_host(){
     std::string server_str = CENTRAL_DEFAULT_HOST;
 
     // ── Station selection ────────────────────────────────────────────────
+    // --station-name 이 있으면 임시 기지(DGS-T 등) — 메뉴 없이 인자 좌표로 연다.
     struct StationPreset { const char* name; float lat; float lon_e; };
     static const StationPreset presets[] = {
         { "DGS-1", 35.1786f, 128.5553f },
         { "DGS-2", 35.2054f, 128.7076f },
     };
     const int n_preset = (int)(sizeof(presets)/sizeof(presets[0]));
-    const int etc_choice = n_preset + 1;   // ETC 는 항상 프리셋 다음 번호
-    bewe_log_push(0,"\n=== SELECT HOSTING LOCATION ===\n");
-    for(int i=0;i<n_preset;i++)
-        bewe_log_push(0,"%d. %s\n", i+1, presets[i].name);
-    bewe_log_push(0,"%d. ETC\n\n", etc_choice);
-
-    int loc_choice = 0;
-    while(loc_choice < 1 || loc_choice > etc_choice){
-        std::string s = prompt_input("> ");
-        loc_choice = atoi(s.c_str());
-        if(loc_choice < 1 || loc_choice > etc_choice)
-            bewe_log_push(0,"Please enter 1-%d.\n", etc_choice);
-    }
 
     float lat, lon;
     std::string station_str;
-    if(loc_choice >= 1 && loc_choice <= n_preset){
+    if(!g_session_args.station_name.empty()){
+        if(!g_session_args.station_loc_set){
+            bewe_log_push(0,"--station-name needs --station-lat and --station-lon.\n");
+            return;
+        }
+        station_str = g_session_args.station_name;
+        lat = g_session_args.station_lat;
+        lon = -g_session_args.station_lon;  // 동경(E) → 내부 규약(서경=양수)
+        bewe_log_push(0,"Station: %s  (%.4f N, %.4f E)\n", station_str.c_str(), lat, g_session_args.station_lon);
+    } else {
+        bewe_log_push(0,"\n=== SELECT HOSTING LOCATION ===\n");
+        for(int i=0;i<n_preset;i++)
+            bewe_log_push(0,"%d. %s\n", i+1, presets[i].name);
+        bewe_log_push(0,"\n");
+
+        int loc_choice = 0;
+        while(loc_choice < 1 || loc_choice > n_preset){
+            std::string s = prompt_input("> ");
+            loc_choice = atoi(s.c_str());
+            if(loc_choice < 1 || loc_choice > n_preset)
+                bewe_log_push(0,"Please enter 1-%d.\n", n_preset);
+        }
         const StationPreset& p = presets[loc_choice - 1];
         station_str = p.name;
         lat = p.lat;
         lon = -p.lon_e;  // 동경(E) → 내부 규약(서경=양수이므로 부호 반전)
         bewe_log_push(0,"Station: %s  (%.4f N, %.4f E)\n", station_str.c_str(), lat, p.lon_e);
-    } else {
-        lat = atof(prompt_input("Lat ").c_str());
-        lon = -atof(prompt_input("Lon ").c_str());
-        station_str = prompt_input("Station ");
-        if(station_str.empty()){ bewe_log_push(0,"Aborted.\n"); return; }
     }
     float cf  = 100.0f;
 
@@ -1017,7 +1019,7 @@ void run_cli_host(){
     auto is_kraken_station = [&](){
         return v.hw.type == HWType::KRAKEN || g_sdr_force == "kraken";
     };
-    // 유닛명은 station 에서 만든다: "DGS-X" -> bewe-dgsx-daq (FIFO 명명과 동일
+    // 유닛명은 station 에서 만든다: "DGS-N" -> bewe-dgsn-daq (FIFO 명명과 동일
     // 규칙 — 하이픈/언더바 제거 + 소문자). 유닛이 없는 기지면 빈 문자열.
     auto kraken_daq_unit = [&]() -> std::string {
         if(!is_kraken_station()) return "";
@@ -1240,7 +1242,6 @@ void run_cli_host(){
     // ── SIGINT Mission: load history + start UTC0 rollover worker ───────
     v.mission_load_history();
     v.mission_save_meta_to_disk(); // persist any stale-entry closures
-    v.mission_migrate_old_layout();   // v3.20.0 — legacy paths → station-keyed
     Mission::start_utc0_worker(&v);
 
     // ── NetServer ────────────────────────────────────────────────────────
@@ -1248,7 +1249,6 @@ void run_cli_host(){
     int host_port = 0;
 
     // Static state shared with callbacks
-    std::vector<std::string> rec_iq_files;
     std::atomic<bool> pending_chassis1_reset{false};
     std::atomic<bool> pending_chassis2_reset{false};
     std::atomic<bool> pending_rx_stop{false};
@@ -1262,7 +1262,6 @@ void run_cli_host(){
     std::atomic<bool> pending_powercycle_partial{false};
     std::atomic<bool> pending_powercycle_full{false};
     bool usb_reset_pending = false;
-    std::atomic<bool> ch_sync_dirty_flag{false};
 
     // Central client
     CentralClient central_cli;
@@ -1276,7 +1275,7 @@ void run_cli_host(){
     }
     constexpr int central_port = CENTRAL_PORT;
 
-    // ── Server callbacks (from ui.cpp 2243-2822) ─────────────────────────
+    // ── Server callbacks ─────────────────────────────────────────────────
     srv->cb.on_auth = [&,srv](const char* id, const char* pw,
                                uint8_t tier, uint8_t& idx) -> bool {
         static uint8_t next=1;
@@ -1342,16 +1341,6 @@ void run_cli_host(){
             v.start_dem(idx,dm);
         srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
     };
-    srv->cb.on_set_ch_audio=[&](int idx, uint32_t mask){
-        if(idx<0||idx>=MAX_CHANNELS) return;
-        v.channels[idx].audio_mask.store(mask);
-        srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
-    };
-    srv->cb.on_set_ch_pan =[&](int idx, int pan){
-        if(idx<0||idx>=MAX_CHANNELS) return;
-        v.channels[idx].pan=pan;
-        srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
-    };
     srv->cb.on_set_sq_thresh = [&](int idx2, float thr){
         if(idx2<0||idx2>=MAX_CHANNELS) return;
         det_apply_sq_thresh(v.channels[idx2], thr);   // detect 채널이면 마진으로 클램프
@@ -1364,8 +1353,6 @@ void run_cli_host(){
     // JOIN 이 숫자키를 눌렀을 때. JOIN 에는 SDR 이 없으므로 HOST 가 대신 잰다.
     // 표시번호는 CHANNEL_SYNC 로 동기화된 채널 배열에서 나온 값이라 양쪽이 같다.
     // 결과·거절 사유는 df_pump 드레인이 broadcast_chat 으로 모두에게 돌려준다.
-    // SNR 임계는 HOST 소유다. JOIN 이 DF 탭에서 바꾸면 이 명령으로 들어오고,
-    // 적용 결과는 하트비트로 전원에게 되돌아간다.
     srv->cb.on_df_set_config = [&](const PktDfConfig& c){
         // 게인은 엔진 설정이 아니라 DAQ 명령이라 따로 처리한다 (255 = 요청 없음).
         // 현재값과 같으면 보내지 않는다 — 매번 보내면 그때마다 재캘리브레이션이
@@ -1382,11 +1369,6 @@ void run_cli_host(){
     };
     srv->cb.on_df_calib_cmd = [&](const PktDfCalib& c){
         v.df_cal_cmd(c);          // 실행 + 요약 재방송 (실패 사유 포함)
-    };
-    srv->cb.on_df_set_snr = [&](int snr_db){
-        PktDfConfig c{}; v.df_get_cfg(c);
-        c.snr_thr_db = (float)snr_db;
-        v.df_set_cfg(c);
     };
     srv->cb.on_df_measure = [&](int dnum, bool from_auto){
         v.df_request_by_display_num(dnum, from_auto);
@@ -1408,78 +1390,6 @@ void run_cli_host(){
             }
         }
     };
-    srv->cb.on_set_capture_pause = [&](bool pause){
-        v.capture_pause.store(pause);
-        srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
-    };
-    srv->cb.on_set_spectrum_pause = [&](bool pause){
-        v.spectrum_pause.store(pause);
-    };
-
-    // JOIN per-channel IQ recording (HOST에서 대행)
-    srv->cb.on_start_iq_rec = [&](uint8_t op_idx, const char* who, uint8_t ch_idx){
-        if(ch_idx >= MAX_CHANNELS) return;
-        if(!v.channels[ch_idx].filter_active || !v.channels[ch_idx].dem_run.load()) return;
-        float bw = fabsf(v.channels[ch_idx].e - v.channels[ch_idx].s) * 1e3f; // kHz
-        if(bw > 100.f){ bewe_log_push(0,"[CMD:%s] IQ REC ch%d denied: BW=%.0fkHz>100kHz\n", who, ch_idx, bw); return; }
-        if(v.channels[ch_idx].iq_rec_on.load()){ bewe_log_push(0,"[CMD:%s] IQ REC ch%d already on\n", who, ch_idx); return; }
-        v.start_iq_rec(ch_idx);
-        bewe_log_push(0,"[CMD:%s] IQ REC start ch%d (%.0fkHz)\n", who, ch_idx, bw);
-    };
-    srv->cb.on_stop_iq_rec = [&](uint8_t op_idx, const char* who, uint8_t ch_idx){
-        if(ch_idx >= MAX_CHANNELS) return;
-        if(!v.channels[ch_idx].iq_rec_on.load()) return;
-        v.stop_iq_rec(ch_idx);
-        bewe_log_push(0,"[CMD:%s] IQ REC stop ch%d\n", who, ch_idx);
-        // 녹음 파일을 요청한 JOIN에게 전송
-        std::string path = v.channels[ch_idx].iq_rec_path;
-        if(!path.empty()){
-            static std::atomic<uint32_t> g_iq_req{2000};
-            uint32_t req_id = g_iq_req.fetch_add(1);
-            auto* central_ptr = &central_cli;
-            std::thread([path, srv, req_id, op_idx, central_ptr](){
-                FILE* fp = fopen(path.c_str(), "rb");
-                if(!fp) return;
-                fseek(fp, 0, SEEK_END); uint64_t fsz = (uint64_t)ftell(fp); fseek(fp, 0, SEEK_SET);
-                const char* fn = strrchr(path.c_str(), '/');
-                fn = fn ? fn+1 : path.c_str();
-                uint32_t sr=0; { SigMF::Meta m; if(SigMF::read_meta(path,m)) sr=m.sample_rate; }
-                // START
-                { PktIqChunkHdr ch{}; ch.req_id=req_id; ch.seq=0;
-                  strncpy(ch.filename, fn, 127); ch.filesize=fsz; ch.data_len=0; ch.sample_rate=sr;
-                  auto bewe=make_packet(PacketType::IQ_CHUNK, &ch, sizeof(ch));
-                  if(srv->cb.on_relay_broadcast) srv->cb.on_relay_broadcast(bewe.data(), bewe.size(), true); }
-                // DATA
-                const size_t CHUNK=64*1024;
-                std::vector<uint8_t> buf(sizeof(PktIqChunkHdr)+CHUNK);
-                uint64_t sent=0; uint32_t seq=1;
-                while(true){
-                    size_t n=fread(buf.data()+sizeof(PktIqChunkHdr),1,CHUNK,fp);
-                    if(n==0) break;
-                    auto* ch=reinterpret_cast<PktIqChunkHdr*>(buf.data());
-                    ch->req_id=req_id; ch->seq=seq++; strncpy(ch->filename,fn,127);
-                    ch->filesize=fsz; ch->data_len=(uint32_t)n;
-                    auto bewe=make_packet(PacketType::IQ_CHUNK,buf.data(),(uint32_t)(sizeof(PktIqChunkHdr)+n));
-                    if(srv->cb.on_relay_broadcast) srv->cb.on_relay_broadcast(bewe.data(),bewe.size(),true);
-                    sent+=n;
-                    while(central_ptr->queue_bytes()>2*1024*1024)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
-                fclose(fp);
-                // END
-                { PktIqChunkHdr ch{}; ch.req_id=req_id; ch.seq=0xFFFFFFFF;
-                  strncpy(ch.filename,fn,127); ch.filesize=fsz; ch.data_len=0;
-                  auto bewe=make_packet(PacketType::IQ_CHUNK,&ch,sizeof(ch));
-                  if(srv->cb.on_relay_broadcast) srv->cb.on_relay_broadcast(bewe.data(),bewe.size(),true); }
-                // 전송 완료 후 HOST에서 삭제 (data + .sigmf-meta sidecar)
-                remove(path.c_str());
-                remove(SigMF::sidecar_path(path).c_str());
-                bewe_log_push(0,"[CLI] IQ REC transferred and deleted: %s\n", path.c_str());
-            }).detach();
-        }
-    };
-
-
     // Region IQ request from JOIN
     srv->cb.on_request_region = [&](uint8_t op_idx, const char* op_name,
                                      int32_t fft_top, int32_t fft_bot,
@@ -1497,9 +1407,6 @@ void run_cli_host(){
             e.filename = fn;
             e.is_region = true;
             e.req_state = FFTViewer::RecEntry::REQ_CONFIRMED;
-            e.req_op_idx = op_idx;
-            strncpy(e.req_op_name, op_name?op_name:"?", 31);
-            e.req_fft_top=fft_top; e.req_fft_bot=fft_bot;
             e.req_freq_lo=freq_lo; e.req_freq_hi=freq_hi;
             e.req_time_start=time_start_ms/1000; e.req_time_end=time_end_ms/1000;
             e.t_start=std::chrono::steady_clock::now();
@@ -1526,8 +1433,6 @@ void run_cli_host(){
             v.region.samp_end=samp_end;
             v.region.active=true;
             v.rec_busy_flag.store(true);
-            v.rec_state = FFTViewer::REC_BUSY;
-            v.rec_anim_timer = 0.0f;
             v.region.active = false;
             if(srv){
                 PktIqProgress prog{};
@@ -1540,8 +1445,6 @@ void run_cli_host(){
                 (int)v.tm_iq_on.load(), (long long)v.tm_iq_write_sample,
                 (long long)time_start_ms, (long long)time_end_ms);
             std::string path = v.do_region_save_work();
-            v.rec_state = FFTViewer::REC_SUCCESS;
-            v.rec_success_timer = 3.0f;
             v.rec_busy_flag.store(false);
             bewe_log_push(0,"[CLI] region_save done: path='%s'\n", path.c_str());
             if(path.empty()){
@@ -1682,8 +1585,6 @@ void run_cli_host(){
         v.update_dem_by_freq(v.header.center_frequency/1e6f);
         srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
     };
-    srv->cb.on_start_rec  = [&](int){ v.start_rec(); };
-    srv->cb.on_stop_rec   = [&](){ v.stop_rec(); };
     // 채팅 수신 처리 — 두 경로에서 같이 쓴다.
     //  ① srv->cb.on_chat        : HOST 에 직접 붙은 JOIN
     //  ② set_on_central_chat    : Central 릴레이를 거쳐 온 JOIN (평소 운용은 전부 이쪽)
@@ -1792,79 +1693,6 @@ void run_cli_host(){
         if(nm != "bladerf" && nm != "pluto" && nm != "rtlsdr") return;
         { std::lock_guard<std::mutex> lk(v.pending_sdr_mtx); v.pending_sdr_name = nm; }
         v.pending_sdr_switch.store(true);
-    };
-
-    // ── 예약 녹음 (JOIN → HOST) ───────────────────────────────────────────
-    srv->cb.on_add_sched = [&](uint8_t op_idx, const char* op_name,
-                                int64_t start_time, float duration_sec,
-                                float freq_mhz, float bw_khz,
-                                const char* target){
-        if(duration_sec <= 0 || freq_mhz <= 0 || bw_khz <= 0){
-            bewe_log_push(0,"[CMD:%s] SCHED add denied: invalid params\n", op_name);
-            return;
-        }
-        time_t now = time(nullptr);
-        if((time_t)start_time + (time_t)duration_sec < now){
-            bewe_log_push(0,"[CMD:%s] SCHED add denied: past time\n", op_name);
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lk(v.sched_mtx);
-            if(v.sched_has_overlap((time_t)start_time, duration_sec)){
-                bewe_log_push(0,"[CMD:%s] SCHED add denied: overlap\n", op_name);
-                return;
-            }
-            if((int)v.sched_entries.size() >= MAX_SCHED_ENTRIES){
-                bewe_log_push(0,"[CMD:%s] SCHED add denied: list full\n", op_name);
-                return;
-            }
-            FFTViewer::SchedEntry e;
-            e.start_time   = (time_t)start_time;
-            e.duration_sec = duration_sec;
-            e.freq_mhz     = freq_mhz;
-            e.bw_khz       = bw_khz;
-            e.status       = FFTViewer::SchedEntry::WAITING;
-            e.op_index     = op_idx;
-            strncpy(e.operator_name, op_name?op_name:"", sizeof(e.operator_name)-1);
-            strncpy(e.target,        target ?target :"", sizeof(e.target)-1);
-            // Stamp with HOST's current active mission (empty if no active mission).
-            {
-                std::lock_guard<std::mutex> mlk(v.mission_mtx);
-                if(v.mission_state == Mission::State::ACTIVE && v.mission_code[0]){
-                    e.mission_year = v.mission_year;
-                    memcpy(e.mission_code, v.mission_code, sizeof(e.mission_code));
-                }
-            }
-            v.sched_entries.push_back(e);
-            bewe_log_push(0,"[CMD:%s] SCHED added: %.3fMHz %.0fkHz dur=%.0fs target='%s' at %lld\n",
-                          op_name, freq_mhz, bw_khz, duration_sec, e.target, (long long)start_time);
-        }
-        v.broadcast_sched_list();
-    };
-    srv->cb.on_remove_sched = [&](uint8_t op_idx, const char* op_name,
-                                   int64_t start_time, float freq_mhz){
-        bool removed = false;
-        {
-            std::lock_guard<std::mutex> lk(v.sched_mtx);
-            for(auto it = v.sched_entries.begin(); it != v.sched_entries.end(); ++it){
-                if((time_t)start_time != it->start_time) continue;
-                if(fabsf(freq_mhz - it->freq_mhz) > 0.0001f) continue;
-                // RECORDING/ARMED는 불가 (권한 검사는 누구나 가능하도록 제거)
-                if(it->status == FFTViewer::SchedEntry::RECORDING ||
-                   it->status == FFTViewer::SchedEntry::ARMED){
-                    bewe_log_push(0,"[CMD:%s] SCHED remove denied: in progress\n", op_name);
-                    return;
-                }
-                (void)op_idx;
-                v.sched_entries.erase(it);
-                removed = true;
-                break;
-            }
-        }
-        if(removed){
-            bewe_log_push(0,"[CMD:%s] SCHED removed\n", op_name);
-            v.broadcast_sched_list();
-        }
     };
 
     // 예약 녹음 완료 시 자동 DB 업로드: HOST가 로컬 파일을 central DB로 전송
@@ -2084,8 +1912,6 @@ void run_cli_host(){
                 extern std::vector<DbFileEntry> g_db_list;
                 extern std::mutex g_db_list_mtx;
                 central_cli.set_on_central_db_list([&](const uint8_t* pkt, size_t len){
-                    extern std::vector<DbFileEntry> g_db_list;
-                    extern std::mutex g_db_list_mtx;
                     if(len < 9 + sizeof(PktDbList)) return;
                     const uint8_t* payload = pkt + 9;
                     auto* hdr2 = reinterpret_cast<const PktDbList*>(payload);
@@ -2096,8 +1922,6 @@ void run_cli_host(){
                     std::vector<DbFileEntry> entries(ent, ent + cnt2);
                     { std::lock_guard<std::mutex> lk(g_db_list_mtx);
                       g_db_list = entries; }
-                    // 직접 접속 JOIN에도 DB_LIST 전달
-                    if(srv) srv->broadcast_db_list(entries);
                     bewe_log_push(0,"[Central] DB_LIST: %u files\n", cnt2);
                 });
 
@@ -2257,51 +2081,6 @@ void run_cli_host(){
                     if(HostBandCategories::apply_delete(id)) rebroadcast_band_cat();
                 };
 
-                // ── Long Waterfall: serve list + file download to JOINs ─
-                srv->cb.on_lwf_list_req = [&v](int op_index, const char* who){
-                    PktLwfList list{};
-                    LongWaterfall::scan_dir_into_list(list);
-                    if(v.net_srv) v.net_srv->send_lwf_list_to_op(op_index, list);
-                    bewe_log_push(0, "[LWF] LIST_REQ from op=%d '%s' → %u files\n",
-                                  op_index, who?who:"?", (unsigned)list.count);
-                };
-                srv->cb.on_lwf_dl_req = [&v](int op_index, const char* who, const char* fn){
-                    if(!fn || !fn[0]) return;
-                    if(strchr(fn, '/')) return;
-                    std::string full = BEWEPaths::hist_host_dir() + "/" + fn;
-                    std::string who_s = who ? who : "?";
-                    static std::atomic<uint8_t> tid_ctr{1};
-                    uint8_t tid = tid_ctr.fetch_add(1);
-                    if(tid == 0) tid = tid_ctr.fetch_add(1);  // 0 reserved for non-HIST
-                    bewe_log_push(0, "[LWF] DL_REQ from op=%d '%s' file=%s tid=%u\n",
-                                  op_index, who_s.c_str(), fn, (unsigned)tid);
-                    std::thread([&v, op_index, full, tid](){
-                        if(v.net_srv) v.net_srv->send_file_to(op_index, full.c_str(), tid);
-                    }).detach();
-                };
-                // STREAM opt-in (v4.6.0 제거): LWF_LIVE_REQ 폐기. JOIN은 미션창 archive 다운로드만.
-                // Remote delete: JOIN이 host의 HIST 파일 삭제 요청. 현재 LIVE 파일은 보호.
-                srv->cb.on_lwf_delete_req = [&v](int op_index, const char* who, const char* fn){
-                    if(!fn || !fn[0] || strchr(fn, '/')) return;
-                    PktLwfLiveStart ls{};
-                    if(LongWaterfall::snapshot_live_start(ls) && std::string(ls.filename) == fn){
-                        bewe_log_push(1, "[LWF] DEL_REQ refused (active LIVE): '%s' from op=%d\n",
-                                      fn, op_index);
-                        return;
-                    }
-                    std::string full = BEWEPaths::hist_host_dir() + "/" + fn;
-                    if(unlink(full.c_str()) != 0){
-                        bewe_log_push(1, "[LWF] DEL_REQ unlink failed: '%s' errno=%d from op=%d\n",
-                                      fn, errno, op_index);
-                        return;
-                    }
-                    bewe_log_push(0, "[LWF] DEL_REQ '%s' deleted by op=%d '%s'\n",
-                                  fn, op_index, who?who:"?");
-                    PktLwfList list{};
-                    LongWaterfall::scan_dir_into_list(list);
-                    if(v.net_srv) v.net_srv->send_lwf_list_to_op(op_index, list);
-                };
-
                 // ── SIGINT Mission System ──────────────────────────────
                 // JOIN이 보낸 미션 명령을 HOST가 실행 (op_name으로 started_by 채움).
                 srv->cb.on_mission_start = [&v](int op_index, const char* who){
@@ -2327,7 +2106,6 @@ void run_cli_host(){
                     char code[9] = {}; memcpy(code, d.code, 8);
                     v.mission_delete((int)d.year, code);
                 };
-                // MISSION_UPDATE는 자동 캡처 모델에서 의미 없음 — 콜백 등록 안 함.
 
                 // 새 JOIN이 Central을 통해 들어오면 cached band plan + category 즉시 푸시
                 central_cli.set_on_central_conn_open([&v, &central_cli](uint16_t cid){
@@ -2350,7 +2128,7 @@ void run_cli_host(){
                     // 설치된 모듈 상태 push (예: ACARS 채널 디코드 on/off)
                     bewe_mod_host_announce(v);
                     // 채널 sync 재push — Central cached_ch_sync 를 채워 타 기지 demod 통합목록(CH_LIST)에
-                    // 이 기지 채널이 뜨게 함. boot 시 broadcast_channel_sync(line ~1489)는 relay 연결 전이라
+                    // 이 기지 채널이 뜨게 함. boot 시 broadcast_channel_sync 는 relay 연결 전이라
                     // Central 캐시에 안 들어갈 수 있음. conn_open 시점(연결 확립)에 다시 보내야 빈 기지가 안 생김.
                     if(v.net_srv) v.net_srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
                     // DF 설정 정본 push. 이게 없으면 JOIN 은 df_cfg_valid=false 로 하드코딩
@@ -2358,7 +2136,6 @@ void run_cli_host(){
                     // (host_state 에 영속화까지 되어 재시작해도 살아남는다).
                     v.df_broadcast_cfg();
                     v.df_broadcast_cal();
-                    // LIVE_START는 JOIN이 STREAM 버튼으로 명시 요청(LWF_LIVE_REQ)할 때만 unicast.
                     // mission_sync는 on_auth 200ms 스레드에서 AUTH_ACK 이후에 전송 (pre-auth 전송 시 JOIN이 skip함)
                 });
 
@@ -2367,14 +2144,10 @@ void run_cli_host(){
                 LongWaterfall::set_drop_counter(
                     [&central_cli](){ return central_cli.drop_count(); });
 
-                // Worker → NetServer LIVE broadcast 연결.
+                // Worker → Central LIVE 시작/종료 연결.
                 LongWaterfall::LiveCallbacks lcb;
                 lcb.on_start = [&v](const PktLwfLiveStart& s){
                     if(v.net_srv) v.net_srv->broadcast_lwf_live_start(s);
-                };
-                lcb.on_row   = [&v](const PktLwfLiveRowHdr& hdr,
-                                    const uint8_t* row, uint32_t row_bytes){
-                    if(v.net_srv) v.net_srv->broadcast_lwf_live_row(hdr, row, row_bytes);
                 };
                 lcb.on_stop  = [&v](const PktLwfLiveStop& s){
                     if(v.net_srv) v.net_srv->broadcast_lwf_live_stop(s);
@@ -2384,13 +2157,6 @@ void run_cli_host(){
                 srv->cb.on_relay_broadcast = [&central_cli](const uint8_t* pkt, size_t len, bool no_drop){
                     central_cli.enqueue_relay_broadcast(pkt, len, no_drop);
                 };
-                // 부팅 시 mission_load_history → broadcast_sync는 net_srv/on_relay_broadcast가
-                // 없을 때 호출돼서 Central 캐시가 비어있다. 여기서 한 번 더 broadcast해서
-                // 신규 JOIN이 ACTIVE 상태를 받게 함.
-                // 단 Central 로 나가는 몫은 여기서 보내면 버려진다 — enqueue_central 이
-                // central_sender_running_ 를 보고 조용히 drop 하는데, 그 플래그는 아래
-                // start_mux_adapter() 안에서야 true 가 된다. 그래서 실제 Central 전파는
-                // start_mux_adapter() 직후에 다시 한다 (아래 참조).
                 // Auto-reconnect function
                 auto reconnect_fn = std::make_shared<std::function<void()>>();
                 *reconnect_fn = [&v, &central_cli,
@@ -2658,7 +2424,7 @@ void run_cli_host(){
                 v.sysmon_ghz=read_ghz();
                 v.sysmon_ram=read_ram();
                 v.sysmon_cpu_temp_c.store(read_cpu_temp_c());
-                { uint8_t bac=2; v.sysmon_bat.store(read_bat_pct(&bac)); v.sysmon_bat_ac.store(bac); }
+                { uint8_t bac=2; v.sysmon_bat.store(read_bat_pct(&bac)); }
                 { uint8_t uk=0; uint8_t ub=read_uplink(&uk);
                   v.sysmon_uplink_kind.store(uk); v.sysmon_uplink_bars.store(ub); }
                 long long io_now=read_io_ms();
@@ -2810,7 +2576,6 @@ void run_cli_host(){
             }
         }
 
-        // ── Heartbeat (1s) ───────────────────────────────────────────────
         // ── /rx stop 대기 중 저빈도 presence-only 스캔 (3초 간격) ────────────
         // 자동 재시작은 안 함 — 표시(빨강/노랑)용. /rx start 는 사용자가 직접.
         if(v.rx_stopped.load()){
@@ -2821,6 +2586,7 @@ void run_cli_host(){
             }
         }
 
+        // ── Heartbeat (1s) ───────────────────────────────────────────────
         if(v.net_srv){
             float el = std::chrono::duration<float>(clk::now()-heartbeat_last).count();
             bool cur_sdr_err = v.sdr_stream_error.load();
@@ -2835,13 +2601,12 @@ void run_cli_host(){
                 uint8_t sdr_t_hb = v.sdr_temp_c.load(std::memory_order_relaxed);
                 uint8_t hst = v.spectrum_pause.load() ? 2 : 0;
                 // sdr_st: 0=OK(스트리밍 정상) 1=중단·SDR 없음(빨강) 2=중단·SDR 감지됨(노랑, /rx start 대기)
-                //         3=스트림 에러(빨강, 뽑힘/초기화실패 아닌 런타임 오류) — 구 JOIN 은 !=0 이면 전부 빨강 취급
+                //         3=스트림 에러(빨강, 뽑힘/초기화실패 아닌 런타임 오류)
                 uint8_t sdr_st = cur_sdr_err ? 3
                                : v.rx_stopped.load() ? (v.sdr_hw_present.load() ? 2 : 1)
                                : 0;
                 uint8_t iq_st = v.tm_iq_on.load() ? 1 : 0;
                 uint8_t cpu_pct  = (uint8_t)std::min(255.f, std::max(0.f, v.sysmon_cpu));
-                uint8_t ram_pct  = (uint8_t)std::min(255.f, std::max(0.f, v.sysmon_ram));
                 uint8_t cpu_temp = (uint8_t)std::min(255, std::max(0, v.sysmon_cpu_temp_c.load()));
                 const char* sk = v.dev_blade ? "BladeRF" : v.pluto_ctx ? "Pluto" : v.dev_rtl ? "RTL-SDR" : "Unknown";
                 uint32_t up_x100 = kbps_to_x100(v.net_up_kbps.load());
@@ -2853,9 +2618,9 @@ void run_cli_host(){
                                     : (dls == 2)                    ? 1
                                     : (dls == 1)                    ? 2 : 0;
                 v.net_srv->broadcast_heartbeat(hst, sdr_t_hb, sdr_st, iq_st,
-                                               cpu_pct, ram_pct, cpu_temp, v.host_antenna, sk,
-                                               v.sysmon_bat.load(), up_x100, v.sysmon_bat_ac.load(),
-                                               df_st, (int8_t)lrint(v.df_snr_threshold()),
+                                               cpu_pct, cpu_temp, v.host_antenna, sk,
+                                               v.sysmon_bat.load(), up_x100,
+                                               df_st,
                                                v.sysmon_uplink_kind.load(), v.sysmon_uplink_bars.load(),
                                                v.fpga_state.load());
             }
@@ -3079,8 +2844,8 @@ void run_cli_host(){
         // 어느 쪽이든 먼저 USB 재열거를 돌린다. 안 그러면 새로 뜬 프로세스가 굳은
         // 장치를 그대로 다시 만난다 — 상위가 하위를 포함해야 한다는 요구가 깨진다.
         //
-        // 재기동은 systemd 가 한다 (Restart=always). BEWE 는 그냥 종료하면 되고,
-        // full 은 종료 전에 재부팅을 예약한다. host_state_<STATION>.json 이
+        // 재기동은 systemd 가 한다 (Restart=on-failure — 그래서 partial 은 종료 코드 42 로
+        // 죽는다, run_cli_host 말미 참조). full 은 종료 전에 재부팅을 예약한다. host_state_<STATION>.json 이
         // cf/sr/gain/채널필터/디코드모듈을 이미 들고 있어 복귀 시 직전 상태로 돌아온다.
         if(v.net_srv && (pending_powercycle_partial.load() || pending_powercycle_full.load())){
             const bool full = pending_powercycle_full.load();
@@ -3279,8 +3044,7 @@ void run_cli_host(){
                 int cur = v.total_ffts;
                 // FFT 를 뺀 나머지 송신량. FFT 를 넣으면 스스로를 상쇄해 무의미하다.
                 uint64_t net = central_cli.stat_tx_file_bytes.load(std::memory_order_relaxed)
-                             + central_cli.stat_tx_audio_bytes.load(std::memory_order_relaxed)
-                             + central_cli.stat_tx_hist_bytes.load(std::memory_order_relaxed);
+                             + central_cli.stat_tx_audio_bytes.load(std::memory_order_relaxed);
                 if(cur != wd_last_ffts || net != wd_last_net){
                     wd_last_ffts = cur;
                     wd_last_net  = net;
@@ -3333,11 +3097,9 @@ void run_cli_host(){
                 cap_joined.store(true);
             }
 
-            // SDR 종류와 무관하게 USB 리셋을 건다. 예전엔 BladeRF 만 리셋하고
-            // "Pluto/RTL-SDR: USB reset 불필요" 로 넘겼는데, 그러면 /chassis 1 reset
-            // 이 하는 일이 재초기화뿐이라 stall watchdog 이 이미 10초마다 하던 것과
-            // 같아진다 — USB 가 wedge 된 상태에선 몇 번을 쳐도 안 살아난다.
-            // (2026-07-29 DGS-2 Pluto: STALL/reconnect 33회 무한루프)
+            // reconnect 경로의 USB 리셋. usb_reset_pending 은 위에서 BladeRF 일 때만
+            // 선다 — Pluto/RTL 의 USB wedge 는 stall watchdog 의 즉시 리셋과
+            // /chassis 1 reset (stop_sdr_and_reenumerate) 이 맡는다.
             if(cap_joined.load() && usb_reset_pending && !usb_reset_done){
                 usb_reset_done = true;
                 usb_reset_pending = false;
@@ -3613,7 +3375,7 @@ void run_cli_host(){
                     bewe_log_push(0,"    frames %llu   warm %d%s\n",
                                   (unsigned long long)m.frames, m.warm,
                                   m.ch0_weak ? "   ch0 WEAK - check the antenna/cable" : "");
-                    // 채널별 신호/임계 — Test B 의 측정 지점이다.
+                    // 채널별 신호/임계.
                     for(int i = 0; i < MAX_CHANNELS; i++){
                         const Channel& ch = v.channels[i];
                         if(!ch.filter_active) continue;
@@ -4021,7 +3783,10 @@ void run_cli_host(){
                 bewe_log_push(0,"  /rx stop         - Release the SDR (safe to unplug; station stays online)\n");
                 bewe_log_push(0,"  /rx start        - Re-detect the SDR and resume streaming\n");
                 bewe_log_push(0,"  /autoscale       - Re-fit the waterfall dB window to the noise floor\n");
+                bewe_log_push(0,"  /df <n>          - Direction-find channel filter n (KrakenSDR)\n");
+                bewe_log_push(0,"  /gain [dB]       - Show/set Kraken tuner gain\n");
                 bewe_log_push(0,"  /mrc [on|off]    - Combine the 5 Kraken channels into the IQ path (+7 dB)\n");
+                bewe_log_push(0,"  /fpga on|off     - BladeRF FPGA spectrum mode\n");
                 bewe_log_push(0,"  /shutdown        - Clean exit\n");
                 bewe_log_push(0,"  /help            - Show this help\n");
                 bewe_log_push(0,"  <text>           - Broadcast as chat message\n");
@@ -4089,8 +3854,6 @@ void run_cli_host(){
     if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
     v.sa_cleanup();
     v.eid_cleanup();
-
-    // 종료 시 record/ 녹음을 보존 (이전엔 private/ 로 이동했으나 제거).
 
     bewe_log_push(0,"[BEWE CLI] Stopped.\n");
 

@@ -85,10 +85,10 @@ static void draw_targets(FFTViewer& v){
     auto& mods = bewe_modules();
     // 복조 가능한(설치+채널타깃형) 모듈 인덱스
     std::vector<int> dm;
-    for(size_t i=0;i<mods.size();i++) if(!mods[i].planned && mods[i].target_modes) dm.push_back((int)i);
+    for(size_t i=0;i<mods.size();i++) if(mods[i].target_modes) dm.push_back((int)i);
 
-    // 원격: 모든 복조 모듈의 CH_LIST 주기 폴링 (통합 목록이라 전부 필요)
-    if(v.remote_mode){
+    // 모든 복조 모듈의 CH_LIST 주기 폴링 (통합 목록이라 전부 필요)
+    {
         static double s_last=0; double now=ImGui::GetTime();
         if(now-s_last>2.0){ for(int mi:dm) bewe_mod_req_ch_list(mods[mi].id); s_last=now; }
     }
@@ -359,28 +359,6 @@ static void draw_targets(FFTViewer& v){
     ImGui::PopStyleVar();
 }
 
-// ── 예정 모듈 데이터 뷰 (복조기 미설치 — 모듈-무관 제네릭 프리뷰) ──
-static void draw_preview_content(FFTViewer& v, const char* label){
-    (void)v;
-    float W = ImGui::GetContentRegionAvail().x;
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f,0.12f,0.16f,1.f));
-    ImGui::BeginChild("##pv_hdr", ImVec2(W, 30), false);
-    float th=ImGui::GetTextLineHeight();
-    ImGui::SetCursorPos(ImVec2(12, 15.f-th*0.5f));
-    ImGui::TextColored(ImVec4(0.5f,0.8f,1.f,1.f), "%s", label);
-    ImGui::SameLine(0,16); ImGui::SetCursorPosY(15.f-th*0.5f); ImGui::TextDisabled("0 msg");
-    ImGui::EndChild();
-    ImGui::PopStyleColor();
-
-    ImVec2 rem = ImGui::GetContentRegionAvail();
-    const char* l1 = "Decoder module not installed.";
-    const char* l2 = "UI preview - no live data.";
-    float lh = ImGui::GetTextLineHeightWithSpacing();
-    if(rem.y > lh*3) ImGui::Dummy(ImVec2(0, rem.y*0.5f - lh));
-    float w1=ImGui::CalcTextSize(l1).x; ImGui::SetCursorPosX((W-w1)*0.5f); ImGui::TextDisabled("%s", l1);
-    float w2=ImGui::CalcTextSize(l2).x; ImGui::SetCursorPosX((W-w2)*0.5f); ImGui::TextDisabled("%s", l2);
-}
-
 void demod_draw_panel(FFTViewer& v, bool just_opened){
     ImGuiIO& io = ImGui::GetIO();
     // 평소엔 하단 상태바(TOPBAR_H) 위까지. AIS 크게보기면 상태바까지 덮어 화면 전체.
@@ -432,7 +410,7 @@ void demod_draw_panel(FFTViewer& v, bool just_opened){
         if(ImGui::BeginTabItem("MAIN", nullptr, sel_flag("MAIN"))){
             for(size_t i=0;i<mods.size();i++) was_active[i]=false;
             auto shown=[&](int i){ return i>=0 && i<(int)mods.size() &&
-                (mods[i].planned || mods[i].target_modes || mods[i].draw_content); };
+                (mods[i].target_modes || mods[i].draw_content); };
             ImGui::Dummy(ImVec2(0,6));
             ImGui::BeginChild("##mod_list", ImVec2(180, 0), true);
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 7));
@@ -446,14 +424,13 @@ void demod_draw_panel(FFTViewer& v, bool just_opened){
                 run_last = nowt;
                 run_cache.assign(mods.size(), 0);
                 for(size_t i=0;i<mods.size();i++){
-                    if(mods[i].planned || (!mods[i].target_modes && !mods[i].draw_content)) continue;
+                    if(!mods[i].target_modes && !mods[i].draw_content) continue;
                     auto tg = bewe_mod_targets(v, mods[i].id);
                     for(auto& t : tg) if(t.decode_on){ run_cache[i] = 1; break; }
                 }
             }
             // 동작 모듈: 클릭=선택, 더블클릭=데이터 뷰 탭 열기
             for(size_t i=0;i<mods.size();i++){
-                if(mods[i].planned) continue;
                 if(!mods[i].target_modes && !mods[i].draw_content) continue;
                 ImGui::PushID((int)i);
                 bool running_any = run_cache[i] != 0;
@@ -469,21 +446,6 @@ void demod_draw_panel(FFTViewer& v, bool just_opened){
                 }
                 ImGui::PopID();
             }
-            // 예정 모듈: 동일하게 선택/더블클릭 가능 (복조기 미설치 → 데이터 없음)
-            bool any_planned=false;
-            for(size_t i=0;i<mods.size();i++) if(mods[i].planned){ any_planned=true; break; }
-            if(any_planned){
-                ImGui::Dummy(ImVec2(0,3)); ImGui::Separator(); ImGui::Dummy(ImVec2(0,3));
-                for(size_t i=0;i<mods.size();i++){
-                    if(!mods[i].planned) continue;
-                    ImGui::PushID((int)i);
-                    if(ImGui::Selectable(mods[i].label, sel_mod==(int)i, ImGuiSelectableFlags_AllowDoubleClick)){
-                        sel_mod=(int)i;
-                        if(ImGui::IsMouseDoubleClicked(0)) open_tab((int)i);
-                    }
-                    ImGui::PopID();
-                }
-            }
             ImGui::Dummy(ImVec2(0,2));
             ImGui::Unindent(8.0f);
             ImGui::PopStyleVar();
@@ -497,17 +459,16 @@ void demod_draw_panel(FFTViewer& v, bool just_opened){
             ImGui::EndTabItem();
         }
 
-        // ── 열린 모듈 데이터 뷰 탭들: 켠 순서(open_seq)대로 제출. 예정 모듈은 제네릭 프리뷰 ──
+        // ── 열린 모듈 데이터 뷰 탭들: 켠 순서(open_seq)대로 제출 ──
         for(size_t s=0; s<open_seq.size(); s++){
             int i = open_seq[s];
-            if(i<0 || i>=(int)mods.size() || !open[i] || !(mods[i].draw_content || mods[i].planned)) continue;
+            if(i<0 || i>=(int)mods.size() || !open[i] || !mods[i].draw_content) continue;
             bool keep = true;
             ImGuiTabItemFlags jf = sel_flag(mods[i].label);
             if(ImGui::BeginTabItem(mods[i].label, &keep, jf)){
                 bool ja = !was_active[i];
                 was_active[i] = true;
-                if(mods[i].draw_content) mods[i].draw_content(v, ja);
-                else                     draw_preview_content(v, mods[i].label);
+                mods[i].draw_content(v, ja);
                 ImGui::EndTabItem();
             } else was_active[i] = false;
             if(!keep){ open[i]=false; was_active[i]=false; }

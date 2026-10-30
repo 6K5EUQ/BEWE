@@ -107,7 +107,6 @@ void write_default_info_file(const std::string& wav_path,
                              const char* operator_name,
                              const char* station_name,
                              time_t start_wall_time,
-                             int utc_offset_hours = INT_MIN,
                              uint32_t sample_rate = 0);  // SigMF meta용 (IQ .sigmf-data); .wav는 무시
 
 // ── FFTViewer ─────────────────────────────────────────────────────────────
@@ -184,16 +183,12 @@ public:
         // 경계 anchor EMA (edge 인접 픽셀의 median을 EMA 블렌딩) > 1프레임 transient 방지
         float edge_lvl_L    = -80.0f;
         float edge_lvl_R    = -80.0f;
-        float mh_edge_lvl_L = -200.0f;
-        float mh_edge_lvl_R = -200.0f;
         bool  inited    = false;
         bool  mh_inited = false;
         bool  edge_inited    = false;
-        bool  mh_edge_inited = false;
     };
     std::vector<NotchFilter> notches;
     std::mutex               notches_mtx;
-    static constexpr int     NOTCH_NF_NEIGHBOR_BINS = 32;
     struct NotchDrag {
         bool  selecting = false;
         float drag_x0 = 0, drag_x1 = 0;
@@ -217,7 +212,6 @@ public:
     float sysmon_cpu=0, sysmon_ghz=0, sysmon_ram=0, sysmon_io=0;
     std::atomic<int>     sysmon_cpu_temp_c{0};   // CPU 온도 (정수 °C, heartbeat 전송용)
     std::atomic<uint8_t> sysmon_bat{255};         // 배터리 % (255=읽을 값 없음)
-    std::atomic<uint8_t> sysmon_bat_ac{2};        // 0=방전 중, 1=AC 연결, 2=알 수 없음
     std::atomic<uint8_t> sysmon_uplink_kind{0};   // 상행 회선 0=미상 1=LTE 2=WiFi 3=유선
     std::atomic<uint8_t> sysmon_uplink_bars{255}; // 상행 신호 0~5, 255=세기 없음
     // 네트워크 레이트 (STATUS 패널 / heartbeat 송신용, 1초 창)
@@ -226,7 +220,6 @@ public:
     std::atomic<float> net_down_kbps{0.f};        // JOIN 모드에서만 유효
     // 자기 머신의 recordings 디스크 여유 (JOIN 의 "Local" 표시용 / HOST 자기 disk_stat 송신 시 참조 가능)
     std::atomic<uint64_t> local_disk_free{0};
-    std::atomic<uint64_t> local_disk_total{0};
 
     // ── Timemachine ───────────────────────────────────────────────────────
     // 워터폴/스펙트럼: 항상 2500행 메모리 유지 (위 MAX_FFTS_MEMORY)
@@ -243,9 +236,6 @@ public:
     std::string                     sig_lib_selected_uid;         // 좌측 테이블 선택 emitter
     std::string                     sig_lib_sightings_filter_uid; // sightings 캐시의 현재 필터
     char                            sig_lib_search[128] = {};
-    bool                            sig_lib_show_pending = true;
-    bool                            sig_lib_show_auto = true;
-    bool                            sig_lib_show_confirmed = true;
     // ── SIGINT Mission System ─────────────────────────────────────────
     // 'A03' (월+일) 코드, UTC 0시 자동 rollover, 신규 녹음은 미션 dir로 라우팅
     struct MissionEntry {
@@ -299,9 +289,6 @@ public:
     void mission_load_history();
     void mission_save_meta_to_disk();
     void mission_broadcast_sync();
-    // v3.20.0 migration: 기존 recordings/missions/<YYYY>/<code>/ 구조를
-    // station-keyed recordings/missions/<station>/<YYYY>/<code>/ 로 한 번만 이동.
-    void mission_migrate_old_layout();
     // 특정 미션의 디렉토리(파일 전체) + history 엔트리 영구 삭제.
     // 활성 미션이면 먼저 mission_end() 후 삭제.
     bool mission_delete(int year, const char* code);
@@ -309,13 +296,9 @@ public:
     std::string active_iq_dir() const;
     std::string active_audio_dir() const;
     std::string active_hist_dir() const;
-    // 현재 활성 미션 station_name (MissionPush key 채우기용). IDLE이면 빈.
-    std::string mission_active_station_name() const;
-    // 현재 활성 미션 year/code (MissionPush + file LIST_REQ 용).
 
     // ── Long Waterfall (24h+ FFT magnitude image) ─────────────────────
     bool              lwf_modal_open = false;     // IMG 버튼 토글 → viewer 모달
-    std::atomic<int>  lwf_rotate_seq{0};          // SR/CF/fft_size/IQ on-off 변경 시 ++ → worker가 새 파일
     std::atomic<bool> tm_active{false};    // 스페이스바: 타임머신 뷰 모드
     std::atomic<bool> capture_pause{false};// 캡처 스레드 pause (타임머신과 무관)
     std::atomic<bool> net_bcast_pause{false}; // /chassis 2 reset: 방송 일시 중단
@@ -355,8 +338,6 @@ public:
     mutable std::mutex   wf_events_mtx;
     int                  last_tagged_sec=-1; // 마지막으로 5초태그 붙인 초
 
-    // fft_idx → wall_time 변환 (wf_events 보간, 없으면 rps 기반 추정)
-    // 반환값: Unix timestamp (time_t), 0이면 변환 불가
     // fft_idx → wall_time_ms 변환 (row_wall_ms 직접 참조, 밀리초 정밀도)
     // 반환값: Unix timestamp * 1000 (int64_t), 0이면 변환 불가
     int64_t fft_idx_to_wall_time_ms(int fft_idx) const;
@@ -385,16 +366,9 @@ public:
     // enqueue 카운터가 아니라 이 워터마크까지만 신뢰해야 함 (큐 적체분은 아직 파일에 없음)
     std::atomic<int64_t> tm_iq_flushed_sample{0};
     int64_t  tm_iq_total_samples=0;        // 파일 전체 샘플 수 (미리 할당)
-    // 초 단위 타임스탬프 배열 [0..TM_IQ_SECS-1]: 각 초 청크의 시작 시각
-    time_t   tm_iq_chunk_time[TM_IQ_SECS]={};
-    int      tm_iq_chunk_write=0;          // 현재 쓰고 있는 청크 인덱스
-    int64_t  tm_iq_chunk_sample_start=0;   // 현재 청크 샘플 시작
     bool     tm_iq_file_ready=false;
 
     // 영역 녹음 진행 상태
-    enum RecState { REC_IDLE, REC_BUSY, REC_SUCCESS } rec_state=REC_IDLE;
-    float    rec_anim_timer=0.0f;   // 점 애니메이션용
-    float    rec_success_timer=0.0f;// 성공 메시지 표시 시간
     std::atomic<bool> rec_busy_flag{false};
 
     // 디스플레이용 타임머신 오프셋 FFT 인덱스
@@ -437,7 +411,6 @@ public:
     std::string do_region_save_work();
 
     // ── SA (Signal Analyzer) 패널 ─────────────────────────────────────────
-    bool              sa_panel_open  = false;
     int               sa_fft_size    = 1024;
     int               sa_window_type = 0;   // 0=Blackman-Harris 1=Hann 2=Nuttall
     GLuint            sa_texture     = 0;
@@ -447,8 +420,6 @@ public:
     std::thread       sa_thread;
     std::string       sa_temp_path;
     bool              sa_mode        = false;
-    float             sa_anim_timer  = 0.0f;  // 로딩 점 애니메이션
-    float right_panel_x   = 0.0f;
 
     // SA 픽셀 버퍼 (스레드 → 메인 스레드 전달)
     std::vector<uint32_t> sa_pixel_buf;
@@ -471,15 +442,6 @@ public:
     float    sa_view_x1 = 1.0f;   // 텍스처 UV: 주파수축 끝
     float    sa_view_y0 = 0.0f;   // 텍스처 UV: 시간축 시작
     float    sa_view_y1 = 1.0f;   // 텍스처 UV: 시간축 끝
-
-    // SA 범위 선택 (Ctrl+우클릭 드래그)
-    bool     sa_sel_active = false;
-    float    sa_sel_x0 = 0.f, sa_sel_x1 = 0.f; // 텍스처 UV 좌표
-    float    sa_sel_y0 = 0.f, sa_sel_y1 = 0.f;
-    bool     sa_sel_dragging = false;
-    float    sa_sel_drag_ox = 0.f, sa_sel_drag_oy = 0.f; // 드래그 시작 UV
-
-    // SA 복조 재생
 
     // ── Scheduled IQ Recording ──────────────────────────────────────────
     struct SchedEntry {
@@ -664,9 +626,8 @@ public:
     // 라이브러리에도 안 남는다. SA 자동측정치를 .info/Library 에서 의도적으로
     // 제외하는 기존 방침(net_protocol.hpp 의 sighting 주석)과 같은 취급이다.
     bool   eid_frm_valid = false;
-    int    eid_frm_pre_len = 0, eid_frm_pre_unit = 0;
-    uint32_t eid_frm_pre_pat = 0;
-    int    eid_frm_period = 0, eid_frm_sync_off = 0, eid_frm_sync_len = 0;
+    int    eid_frm_pre_len = 0;
+    int    eid_frm_period = 0, eid_frm_sync_len = 0;
     uint64_t eid_frm_sync_bits = 0;
     int    eid_frm_payload = 0, eid_frm_frames = 0;
 
@@ -720,9 +681,6 @@ public:
     void eid_undo_bpf();
     void eid_recompute_derived();
     void sa_recompute_from_iq(bool reset_view = false);
-    // Save File: 현재 eid_ch_i/q 상태(필터·샘플 수정 반영)를 원본 폴더에 새 WAV로 저장.
-    // 파일명: IQ_Filtered_... / Audio_Filtered_... 형식, 중복 시 _2, _3 접미.
-    // 원본 .info가 있으면 같은 규칙으로 복사. 반환: 생성 경로(실패 시 "").
     // 기본 저장 경로 계산만 수행 (파일명 결정, 중복 _N 처리)
     std::string eid_default_filtered_path();
     // 지정 경로에 WAV만 저장 (헤더/bewe 청크/stereo int16). .info는 호출자 책임.
@@ -743,9 +701,6 @@ public:
     // 시간 기준: 항상 KST (UTC+9). 시스템 TZ나 station 위치와 무관.
     int utc_offset_hours() const { return 9; }
 
-    // tm_rec 내부 상태
-    bool    tm_rec_active=false;
-    int64_t tm_rec_read_pos=0; // R키 실행 시 파일 추출
     std::vector<float> current_spectrum;
     int   cached_sp_idx=-1; float cached_pan=-999, cached_zoom=-999;
     int   cached_px=-1;     float cached_pmin=-999, cached_pmax=-999;
@@ -793,8 +748,6 @@ public:
         std::string station_id;    // relay 모드: 룸 ID; LAN 모드: ""
         float       lat        = 0.f;
         float       lon        = 0.f;
-        uint16_t    tcp_port   = 0;
-        std::string ip;
         uint8_t     user_count = 0;
         uint8_t     host_tier  = 1;
         double      last_seen  = 0.0; // 만료 시각 = 마지막 응답 + STATION_GRACE_SEC
@@ -819,12 +772,9 @@ public:
     bool ch_pending_create[MAX_CHANNELS] = {}; // JOIN: CMD_CREATE_CH 송신 후 HOST 확인 전 (stale sync 무시용)
     // JOIN: 서버에서 수신한 전체 audio_mask (리스너 표시용)
     uint32_t srv_audio_mask[MAX_CHANNELS] = {};
-    // JOIN: 오디오 녹음 시작 전 뮤트 상태 저장 (녹음 후 복원용)
-    bool join_rec_was_muted[MAX_CHANNELS] = {};
     // AUTO DF (각 창 로컬 — L/L+R/R/M 과 같은 성격, wire 로 동기화하지 않는다):
-    // 켠 채널은 스컬치 게이트가 닫힘→열림으로 바뀔 때 DF 를 1회 자동 요청한다.
+    // 켠 채널은 스컬치 게이트가 열려 있는 동안 AUTO_DF_COOLDOWN_S 마다 DF 를 자동 요청한다.
     bool  auto_df_on[MAX_CHANNELS] = {};
-    bool  auto_df_gate_prev[MAX_CHANNELS] = {};   // edge 검출용 직전 게이트 상태
     float auto_df_last_t[MAX_CHANNELS] = {};      // 마지막 요청 시각 (ImGui::GetTime)
     static constexpr float AUTO_DF_COOLDOWN_S = 5.0f;   // 열린 채널 재측정 주기
 
@@ -834,7 +784,6 @@ public:
         uint64_t    total_bytes = 0;
         uint64_t    done_bytes  = 0;
         bool        finished    = false;
-        bool        is_sa       = false;   // SA로 열 수 있는 파일
         std::string local_path;
         enum Dir : uint8_t { DIR_UNKNOWN=0, DIR_DOWNLOAD=1, DIR_UPLOAD=2 } dir = DIR_UNKNOWN;
         // 속도 측정 (EWMA bytes/sec) — render에서 갱신
@@ -844,88 +793,6 @@ public:
     };
     std::vector<FileXfer> file_xfers;
     std::mutex            file_xfer_mtx;
-
-    // 파일 리스트 한 줄 정보 포맷 — "HH:MM:SS ###.#M" / "HH:MM:SS ###.#G".
-    // M/G 모두 5글자 폭으로 통일되어 컬럼 정렬됨.
-    // Archive / HIST / DB Archive 공통 사용.
-    static inline std::string format_file_info(double sec, uint64_t bytes){
-        char tbuf[16] = "";
-        if(sec > 0){
-            uint64_t s = (uint64_t)sec;
-            snprintf(tbuf, sizeof(tbuf), "%02llu:%02llu:%02llu",
-                (unsigned long long)(s/3600),
-                (unsigned long long)((s/60)%60),
-                (unsigned long long)(s%60));
-        }
-        char sbuf[16];
-        // 통일 형식: "%.1f MB" (IQ/DEMOD 동일).
-        if(bytes >= (1ULL<<30))      snprintf(sbuf, sizeof(sbuf), "%.1f GB", bytes/(1024.0*1024.0*1024.0));
-        else if(bytes >= (1ULL<<20)) snprintf(sbuf, sizeof(sbuf), "%.1f MB", bytes/(1024.0*1024.0));
-        else if(bytes >= (1ULL<<10)) snprintf(sbuf, sizeof(sbuf), "%.1f KB", bytes/1024.0);
-        else                          snprintf(sbuf, sizeof(sbuf), "%llu B", (unsigned long long)bytes);
-        char buf[40];
-        if(tbuf[0]) snprintf(buf, sizeof(buf), "%s %s", tbuf, sbuf);
-        else        snprintf(buf, sizeof(buf), "%s", sbuf);
-        return buf;
-    }
-
-    // 단일 전송 항목 렌더링 (Archive / HIST 공통 사용).
-    // x의 EWMA 속도 필드(last_*, bps_ewma)는 호출마다 갱신됨.
-    static inline void render_file_xfer_row(FileXfer& x){
-    #ifndef BEWE_HEADLESS
-        const char* dir_label =
-            (x.dir == FileXfer::DIR_UPLOAD)   ? "Upload" :
-            (x.dir == FileXfer::DIR_DOWNLOAD) ? "Download" :
-                                                "Transfer";
-        ImVec4 col = (x.dir == FileXfer::DIR_UPLOAD)
-            ? ImVec4(1.0f, 0.85f, 0.4f, 1.f)
-            : ImVec4(0.5f, 0.95f, 1.0f, 1.f);
-        ImGui::PushStyleColor(ImGuiCol_Text, col);
-        ImGui::Text("%s", dir_label);
-        ImGui::PopStyleColor();
-        float frac = (x.total_bytes > 0)
-            ? (float)((double)x.done_bytes / (double)x.total_bytes) : 0.f;
-        if(frac < 0.f) frac = 0.f;
-        if(frac > 1.f) frac = 1.f;
-        auto fmt_sz = [](uint64_t b, char* o, size_t sz){
-            if(b < 1024)                    snprintf(o,sz,"%llu B",(unsigned long long)b);
-            else if(b < 1024*1024)          snprintf(o,sz,"%.1f KB",(double)b/1024);
-            else if(b < 1024ULL*1024*1024)  snprintf(o,sz,"%.1f MB",(double)b/(1024*1024));
-            else                            snprintf(o,sz,"%.2f GB",(double)b/(1024ULL*1024*1024));
-        };
-        char dn[32], tn[32];
-        fmt_sz(x.done_bytes, dn, sizeof(dn));
-        fmt_sz(x.total_bytes, tn, sizeof(tn));
-        int64_t now_us = (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-        if(x.last_steady_us == 0){
-            x.last_steady_us = now_us; x.last_done_bytes = (int64_t)x.done_bytes;
-        } else if(now_us - x.last_steady_us >= 200000){
-            int64_t db = (int64_t)x.done_bytes - x.last_done_bytes;
-            double  dt = (now_us - x.last_steady_us) / 1e6;
-            if(dt > 0){
-                double inst_bps = (db > 0) ? (double)db / dt : 0.0;
-                x.bps_ewma = (x.bps_ewma == 0.0) ? inst_bps
-                                                 : x.bps_ewma * 0.7 + inst_bps * 0.3;
-            }
-            x.last_steady_us  = now_us;
-            x.last_done_bytes = (int64_t)x.done_bytes;
-        }
-        char sn[24] = "";
-        if(x.bps_ewma > 0.0){
-            if(x.bps_ewma < 1024)                  snprintf(sn,sizeof(sn)," (%.0f B/s)",  x.bps_ewma);
-            else if(x.bps_ewma < 1024*1024)        snprintf(sn,sizeof(sn)," (%.1f KB/s)", x.bps_ewma/1024);
-            else if(x.bps_ewma < 1024.0*1024*1024) snprintf(sn,sizeof(sn)," (%.2f MB/s)", x.bps_ewma/(1024*1024));
-            else                                   snprintf(sn,sizeof(sn)," (%.2f GB/s)", x.bps_ewma/(1024.0*1024*1024));
-        }
-        char buf[128];
-        snprintf(buf,sizeof(buf),"%s / %s%s  %.0f%%", dn, tn, sn, frac*100.f);
-        ImGui::ProgressBar(frac, ImVec2(-1, 0), buf);
-        ImGui::TextDisabled("  %s", x.filename.c_str());
-    #else
-        (void)x;
-    #endif
-    }
 
     // ── 브로드캐스트 전용 스레드 (캡처 스레드와 분리) ──────────────────
     std::atomic<int>        net_bcast_seq{0};   // 캡처 스레드가 올림
@@ -959,7 +826,6 @@ public:
     std::atomic<bool> rx_stopped{false};  // /rx stop: SDR 의도적 중단 (자동 재연결 방지)
     std::atomic<bool> sdr_hw_present{false};  // rx_stopped 중 저빈도 presence-only 스캔 결과 (자동 시작 안 함, 표시용)
     int   total_ffts=0;
-    std::string window_title;
     std::mutex  data_mtx;
     // 주파수 변경 요청 — 비-캡처 스레드(UI/네트워크/스케줄)가 세우고 캡처 스레드가 처리한다.
     // plain bool/float 이면 캡처 hot loop 가 레지스터에 들고 있어 요청을 영영 못 볼 수 있다.
@@ -997,9 +863,6 @@ public:
         enum ReqState { REQ_NONE=0, REQ_PENDING, REQ_CONFIRMED, REQ_DENIED, REQ_TRANSFERRING } req_state = REQ_NONE;
         float       req_deny_timer = 5.f; // DENY 후 자동 제거 카운트다운
         uint64_t    xfer_done = 0, xfer_total = 0; // 전송 진행
-        uint8_t     req_op_idx = 0;  // HOST: 요청한 op_idx
-        char        req_op_name[32] = {}; // HOST: 요청한 op 이름
-        int32_t     req_fft_top = 0, req_fft_bot = 0;
         float       req_freq_lo = 0, req_freq_hi = 0;
         int32_t     req_time_start = 0, req_time_end = 0; // Unix timestamps from JOIN
         uint32_t    req_sr = 0;       // JOIN: region IQ SR (IQ_CHUNK START 동봉, .sigmf-meta용)
@@ -1025,7 +888,6 @@ public:
     int                   rec_ch=-1;
     std::string           rec_filename;
     std::atomic<uint64_t> rec_frames{0};
-    std::chrono::steady_clock::time_point rec_t0;
 
     // ── Audio mix ─────────────────────────────────────────────────────────
     std::atomic<bool> mix_stop{false};
@@ -1218,13 +1080,8 @@ public:
     // 선택이 seq 문자열 키라서다 (인덱스는 새 결과가 들어오면 밀린다).
     int  df_hist_erase(const std::set<uint32_t>& seqs);
 
-    // 설정 패널이 그리는 "마지막 결과". UI 스레드만 읽고 쓴다.
-    bool  df_last_valid = false;
+    // 마지막 성공 측정의 채널 번호 (DF 상태 패킷 meas_dnum).
     int   df_last_dnum = 0;
-    float df_last_cf_mhz = 0, df_last_bw_khz = 0;
-    float df_last_bearing = 0, df_last_bearing_rel = 0;
-    float df_last_conf = 0, df_last_snr = 0, df_last_pwr = 0;
-    float df_last_spectrum[360] = {};
     // 진행 중인(또는 방금 끝난) 측정이 AUTO DF 발사분인지. 엔진은 한 번에 하나만
     // 재고 그동안 다른 요청은 "already running" 으로 거절되므로 한 칸이면 충분하다.
     // 요청 스레드와 드레인 스레드가 같다 (UI/메인).

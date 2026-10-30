@@ -1,5 +1,5 @@
 #pragma once
-// Mission File Push worker (Phase 2, v3.8.0)
+// Mission File Push worker
 //
 // HOST 측 background worker: 미션 dir 안의 IQ/audio/hist 완료 파일을
 // Central로 push (MISSION_FILE_PUSH_META + DATA), ACK 받으면 로컬 unlink.

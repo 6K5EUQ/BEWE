@@ -77,7 +77,6 @@ public:
     // 아니라 기하다. ensure() 에서 1회 계산한다 (M중 회전대칭이라 beta0 는
     // [0,360/M) 만 쓸면 되고, m=5 에서 ~0.3 ms).
     double sidelobe_db()  const { return sidelobe_db_; }
-    double sidelobe_deg() const { return sidelobe_deg_; }
 
 private:
     std::vector<std::complex<double>> sv_;   // 360 * M, bin-major
@@ -85,7 +84,7 @@ private:
     double gx_[kMaxElements] = {}, gy_[kMaxElements] = {};   // 소자 좌표 (m)
     int    m_ = 0;
     uint32_t cal_stamp_ = 0;   // 반영된 Calib::stamp() (0=무보정). 캐시 비교용
-    double sidelobe_db_ = 0.0, sidelobe_deg_ = 0.0;
+    double sidelobe_db_ = 0.0;
 };
 
 } // namespace df

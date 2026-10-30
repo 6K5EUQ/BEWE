@@ -139,7 +139,7 @@ private:
 
         // ── CRC-24 ──
         uint32_t rem = crc(msg, nbytes);
-        bool ok=false; uint32_t icao=0; bool corrected=false;
+        bool ok=false; uint32_t icao=0;
 
         if(df==17 || df==18 || df==19){
             if(rem==0) ok=true;
@@ -147,7 +147,7 @@ private:
                 auto& tab = synd112;
                 auto it = tab.find(rem);
                 if(it!=tab.end()){ int p=it->second; msg[p>>3]^=(uint8_t)(0x80>>(p&7));
-                                   if(crc(msg,nbytes)==0){ ok=true; corrected=true; } }
+                                   if(crc(msg,nbytes)==0) ok=true; }
             }
             if(ok) icao = getbits(msg,8,24);
         } else if(df==11){
@@ -156,7 +156,7 @@ private:
             else{
                 auto it = synd56.find(rem);
                 if(it!=synd56.end()){ int p=it->second; msg[p>>3]^=(uint8_t)(0x80>>(p&7));
-                    if(crc(msg,nbytes)==0){ ok=true; corrected=true; icao=getbits(msg,8,24); } }
+                    if(crc(msg,nbytes)==0){ ok=true; icao=getbits(msg,8,24); } }
             }
         } else if(df==0||df==4||df==5||df==16||df==20||df==21){
             // 감시응답: AP = address ⊕ parity → 잔차 == 송신 항공기 주소.
@@ -164,7 +164,6 @@ private:
             if(roster.count(rem)){ ok=true; icao=rem; }
         }
         if(!ok) return 0;
-        (void)corrected;
 
         if(df==17||df==18||df==11) roster[icao]=1;
 
@@ -184,8 +183,6 @@ private:
             // 그 외 TC(표면위치/상태 등)는 ICAO 존재만 기록
         } else if(df==4 || df==20){
             parse_surv_alt(msg, m);          // 13-bit AC 고도
-        } else if(df==5 || df==21){
-            // identity(squawk) — 위치/고도 없음, ICAO 존재만
         }
 
         dg_ok++;

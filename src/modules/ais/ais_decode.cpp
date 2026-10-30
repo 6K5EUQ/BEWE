@@ -69,7 +69,7 @@ void worker(FFTViewer& v, int ch_idx){
         host_emit(v, m);
     };
 
-    bewe_log_push(0,"AIS[%d] start: %.4f MHz  BW=%.1f kHz  station=%u  decim=%u out=%u Hz (%.2f sps)\n",
+    bewe_log_push(0,"AIS[%d] start: %.4f MHz  BW=%.1f kHz  sr=%u  decim=%u out=%u Hz (%.2f sps)\n",
         ch_idx,(ch.s+ch.e)/2.0f, bw_hz/1000.f, msr, decim, out_sr, (double)out_sr/9600.0);
 
     const size_t MAX_LAG = ring_max_lag(msr, v.hw.burst_samples);

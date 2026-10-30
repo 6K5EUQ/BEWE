@@ -83,71 +83,14 @@ static std::string fmt_hms(int sec){
     return b;
 }
 
-// disk 스캔: missions/<station>/<year>/<code>/
-// (v3.20.0 station-keyed layout — 모든 station 폴더 순회)
 struct DiskMission { int year; std::string code; std::string station; };
-static std::vector<DiskMission> scan_disk_missions(){
-    std::vector<DiskMission> out;
-    DIR* dr = opendir(BEWEPaths::missions_root().c_str());
-    if(!dr) return out;
-    struct dirent* de;
-    while((de = readdir(dr)) != nullptr){
-        const char* n = de->d_name;
-        if(!n || n[0]=='.') continue;
-        // 4자리 숫자(YYYY) 폴더는 legacy — migration 안 됐을 수도 있으니 무시.
-        if(strlen(n) == 4){
-            bool all_digit = true;
-            for(int i=0;i<4;i++) if(n[i]<'0'||n[i]>'9'){ all_digit=false; break; }
-            if(all_digit) continue;
-        }
-        std::string sdir = BEWEPaths::missions_root() + "/" + n;
-        // station 폴더 안에 year 폴더들이 있음
-        DIR* ds = opendir(sdir.c_str());
-        if(!ds) continue;
-        struct dirent* de_y;
-        while((de_y = readdir(ds)) != nullptr){
-            const char* yn = de_y->d_name;
-            if(!yn || yn[0]=='.') continue;
-            if(strlen(yn) != 4) continue;
-            bool num = true;
-            for(int i=0;i<4;i++) if(yn[i]<'0'||yn[i]>'9'){ num=false; break; }
-            if(!num) continue;
-            int y = atoi(yn);
-            std::string ydir = sdir + "/" + yn;
-            DIR* dy = opendir(ydir.c_str());
-            if(!dy) continue;
-            struct dirent* de2;
-            while((de2 = readdir(dy)) != nullptr){
-                const char* m = de2->d_name;
-                if(!m || m[0]=='.') continue;
-                int mon0, mday;
-                if(!Mission::parse_code(m, mon0, mday)) continue;
-                out.push_back({y, m, n});
-            }
-            closedir(dy);
-        }
-        closedir(ds);
-    }
-    closedir(dr);
-    std::sort(out.begin(), out.end(), [](const DiskMission& a, const DiskMission& b){
-        if(a.year != b.year) return a.year > b.year;
-        return a.code > b.code;
-    });
-    return out;
-}
-
-// scan_disk_missions() 결과 캐시 — 좌측 트리가 매 프레임 3단계 opendir 워크를 돌지
-// 않도록 ~2초 TTL. 렌더 스레드 전용 (mutex 불필요). 미션 삭제 / 미션창 재오픈 시
-// g_disk_scan_time 리셋으로 즉시 재스캔.
-static std::vector<DiskMission> g_disk_scan_cache;
-static double                   g_disk_scan_time = -1.0;
 
 // Central archive 기반 미션 목록 캐시 (좌측 트리 source).
 // 광역 LIST_REQ(station, year=0, code="") 응답에서 unique (year, code, station)
-// 누적. mission_history 와 union 되어 disk/history 비어있어도 좌측 트리에 표시.
+// 누적.
 struct KnownMission { int year; std::string code; std::string station; };
 
-// ── station 열람 override (v13.4.0) ──────────────────────────────────────
+// ── station 열람 override ───────────────────────────────────────────────
 // Central 아카이브는 station 별로 나뉘어 있고 LIST/DL 프로토콜 모두 station 을 인자로
 // 받으므로, 접속 station 이 아닌 다른 기지의 미션도 그대로 조회·다운로드된다.
 // 비어 있으면 접속 station (v.station_name) 을 그대로 쓴다.
@@ -182,7 +125,7 @@ static bool viewing_remote_station(const FFTViewer& v){
 // 남의 기지 파일은 열람·다운로드만 — 실수로 지우는 사고 방지.
 static bool station_writable(const char* station){
     if(!station || !station[0]) return true;              // station 불명 → 기존 동작 유지
-    if(g_local_station.empty())  return true;             // LOCAL/HOST 모드
+    if(g_local_station.empty())  return true;             // 접속 station 불명
     return g_local_station == station;
 }
 static std::mutex                     g_cf_km_mtx;
@@ -190,40 +133,10 @@ static std::vector<KnownMission>      g_cf_known_missions;
 static double                         g_cf_km_last_req_time = 0.0;
 static std::string                    g_cf_km_last_req_station;
 
-// 미션 목록 통합: disk 폴더 스캔 + mission_history + Central archive(g_cf_known_missions)
-// 3개 source union. Central 가 source-of-truth (영구 보관) — HOST 재부팅으로 메모리
-// history 손상돼도 Central 응답이 좌측 트리 채움. 결과 year DESC, code DESC.
-static std::vector<DiskMission> collect_visible_missions(FFTViewer& v,
-                                                         const std::string& cur_station){
-    // JOIN 모드: Central archive (g_cf_known_missions) 가 유일한 source-of-truth.
-    // 디스크 스캔/mission_history 는 이 머신이 과거 HOST/LOCAL 로 돌렸을 때 남은 잔존 데이터로
-    // 트리에 stale 항목을 만들기만 함 (downloads/ 도 별도 폴더라 scan_disk_missions 안 잡힘).
+// 미션 목록: Central archive(g_cf_known_missions) 가 유일한 source-of-truth (영구 보관).
+// 결과 year DESC, code DESC.
+static std::vector<DiskMission> collect_visible_missions(const std::string& cur_station){
     std::vector<DiskMission> out;
-    bool join_mode = v.remote_mode;
-    if(!join_mode){
-        double now = ImGui::GetTime();
-        if(g_disk_scan_time < 0.0 || (now - g_disk_scan_time) > 2.0){
-            g_disk_scan_cache = scan_disk_missions();
-            g_disk_scan_time = now;
-        }
-        out = g_disk_scan_cache;
-        std::lock_guard<std::mutex> lk(v.mission_mtx);
-        for(const auto& e : v.mission_history){
-            if(e.year == 0 || e.code[0] == 0) continue;
-            std::string ecode(e.code, strnlen(e.code, sizeof(e.code)));
-            std::string estation(e.station_name, strnlen(e.station_name, sizeof(e.station_name)));
-            // dedup 키에 station 포함 — 다른 station 의 같은 (year,code) 와 충돌 방지.
-            bool dup = false;
-            for(const auto& d : out)
-                if(d.year == e.year && d.code == ecode && d.station == estation){ dup = true; break; }
-            if(dup) continue;
-            DiskMission dm;
-            dm.year = e.year;
-            dm.code = ecode;
-            dm.station = estation;
-            out.push_back(std::move(dm));
-        }
-    }
     {
         std::lock_guard<std::mutex> lk(g_cf_km_mtx);
         for(const auto& km : g_cf_known_missions){
@@ -350,7 +263,7 @@ static double                         g_cf_last_req_time = 0.0;
 // 안전 타임아웃 12초 — 응답이 영영 안 와도 갱신 복귀.
 static bool                           g_cf_req_pending = false;
 static double                         g_cf_req_sent_at = 0.0;
-// v13.3.2 — 이미 목록을 받아온 (station,year,code) 집합. 종료된 미션은 파일이 더
+// 이미 목록을 받아온 (station,year,code) 집합. 종료된 미션은 파일이 더
 // 늘지 않으므로 프로그램 종료까지 재요청하지 않는다 (다운로드 중 Central 응답이
 // 늦어져 목록이 오래 비어 보이던 문제 해소). ACTIVE 미션은 계속 갱신.
 struct CentralListKey { std::string station; int year; std::string code; };
@@ -523,32 +436,29 @@ static void draw_start_submodal(FFTViewer& v, NetClient* cli){
     if(popup_shown){
         time_t now = time(nullptr);
         struct tm tu; KST::to_tm(now, tu);
-        auto code = Mission::make_code(1900+tu.tm_year, tu.tm_mon, tu.tm_mday);
+        auto code = Mission::make_code(tu.tm_mon, tu.tm_mday);
         ImGui::TextDisabled("Mission Code:");
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(0.5f,0.9f,0.6f,1.f),
             "%s  (%04d-%02d-%02d)",
             code.c_str(), 1900+tu.tm_year, 1+tu.tm_mon, tu.tm_mday);
         ImGui::Separator();
-        // JOIN 모드: HOST 정보는 net_cli에서 가져옴 (lat/lon은 v.station_lat에 동기화됨)
+        // HOST 정보는 net_cli에서 가져옴 (lat/lon은 v.station_lat에 동기화됨)
         char antenna_buf[32] = {};
-        if(v.remote_mode && cli){
+        if(cli){
             std::lock_guard<std::mutex> lk(cli->remote_antenna_mtx);
             memcpy(antenna_buf, cli->remote_antenna, sizeof(antenna_buf));
-            antenna_buf[sizeof(antenna_buf)-1] = '\0';
-        } else {
-            memcpy(antenna_buf, v.host_antenna, sizeof(antenna_buf));
             antenna_buf[sizeof(antenna_buf)-1] = '\0';
         }
         ImGui::BulletText("Station: %s", v.station_name.empty() ? "(unset)" : v.station_name.c_str());
         ImGui::BulletText("Lat/Lon: %s", LongWaterfall::fmt_lat_lon(v.station_lat, v.station_lon).c_str());
         char sdr_buf[16] = {};
-        if(v.remote_mode && cli){
+        if(cli){
             std::lock_guard<std::mutex> lk(cli->remote_antenna_mtx);
             memcpy(sdr_buf, cli->remote_sdr_kind, sizeof(sdr_buf));
             sdr_buf[sizeof(sdr_buf)-1] = '\0';
         }
-        // JOIN 전용 빌드 — SDR 종류는 HOST 가 보낸 값(remote_sdr_kind)이 정본이다.
+        // SDR 종류는 HOST 가 보낸 값(remote_sdr_kind)이 정본이다.
         const char* sdr = sdr_buf[0] ? sdr_buf :
                           v.mission_sdr_kind[0] ? v.mission_sdr_kind : "(remote)";
         ImGui::BulletText("SDR: %s", sdr);
@@ -571,8 +481,8 @@ static void draw_start_submodal(FFTViewer& v, NetClient* cli){
         ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.55f, 0.25f, 1.f));
         if(ImGui::Button("Start", ImVec2(120, 0))){
-            bewe_log_push(0, "[MISSION] Start button clicked: remote_mode=%d cli=%p net_cli=%p\n",
-                          (int)v.remote_mode, (void*)cli, (void*)v.net_cli);
+            bewe_log_push(0, "[MISSION] Start button clicked: cli=%p net_cli=%p\n",
+                          (void*)cli, (void*)v.net_cli);
             bool ok = false;
             // cli 파라미터가 null이어도 v.net_cli 로 폴백. 미션 시작은 HOST 가 한다.
             NetClient* use_cli = cli ? cli : v.net_cli;
@@ -788,7 +698,7 @@ static void maybe_request_central_list(FFTViewer& v, NetClient* cli){
                        (g_cf_req_code != g_sel_code) ||
                        (strncmp(g_cf_req_station, station, 64) != 0);
     double now = ImGui::GetTime();
-    // v13.3.2 — 선택 미션이 ACTIVE(녹화중) 인가? ACTIVE 면 파일이 계속 늘어나므로
+    // 선택 미션이 ACTIVE(녹화중) 인가? ACTIVE 면 파일이 계속 늘어나므로
     // 종전대로 5초 refresh. 종료 미션이면 한 번 받은 뒤 캐시로만 본다.
     bool sel_is_active;
     {
@@ -821,7 +731,7 @@ static void maybe_request_central_list(FFTViewer& v, NetClient* cli){
             // 같은 mission 만 비워 (다른 mission rows 는 유지해도 무방하나 단순화).
             // refresh-due 경로에서는 선제 비우지 않음 — 응답 지연 시 화면이 일시 비어 보이는
             // 부작용 방지. 응답 도착 시 page-level dedup (on_mission_file_list_recv) 이 멱등 갱신.
-            // v13.3.2 — sel_changed 여도 비우지 않는다. rows 는 (station,year,code)
+            // sel_changed 여도 비우지 않는다. rows 는 (station,year,code)
             // 로 스코프되어 draw 가 필터하므로 다른 미션 row 가 섞여 보이지 않고,
             // 비우면 응답 도착까지 화면이 빈다 (다운로드로 응답이 늦으면 길게).
             // 사라진 파일은 is_last_page 의 req_stale 정리가 처리.
@@ -1527,7 +1437,7 @@ static void draw_central_list(FFTViewer& v, NetClient* cli, uint8_t subdir){
         if(ImGui::SmallButton("Refresh##cf")){
             g_cf_last_req_time = 0;
             g_cf_req_pending = false;  // 강제 새로고침
-            // v13.3.2 — 캐시 기록에서 이 미션을 빼야 재요청이 나간다
+            // 캐시 기록에서 이 미션을 빼야 재요청이 나간다
             // (종료 미션은 캐시 히트로 요청을 건너뛰므로).
             std::lock_guard<std::mutex> lk(g_cf_mtx);
             g_cf_fetched.erase(
@@ -2436,7 +2346,7 @@ static void draw_left_tree(FFTViewer& v){
     ImGui::Separator();
 
     // disk 폴더 + mission_history union (종료 후 push&unlink 된 미션도 표시).
-    auto disk = collect_visible_missions(v, cur_station);
+    auto disk = collect_visible_missions(cur_station);
     if(act_year > 0){
         bool found = false;
         for(auto& d : disk) if(d.year == act_year && d.code == act_code){ found = true; break; }
@@ -2594,7 +2504,6 @@ static void draw_delete_confirm_submodal(FFTViewer& v, NetClient* cli){
                     }), g_cf_known_missions.end());
             }
             g_cf_last_req_time = 0;  // 다음 프레임 즉시 refresh
-            g_disk_scan_time = -1.0; // 좌측 트리 disk 스캔 캐시도 즉시 재스캔
             if(g_sel_year == g_del_year && g_sel_code == g_del_code){
                 g_sel_year = 0; g_sel_code.clear();
             }
@@ -2612,7 +2521,6 @@ void draw_modal(FFTViewer& v, NetClient* cli){
     static bool s_prev_modal_open = false;
     bool just_opened = (v.mission_modal_open && !s_prev_modal_open);
     s_prev_modal_open = v.mission_modal_open;
-    if(just_opened) g_disk_scan_time = -1.0;  // 좌측 트리 disk 스캔 캐시 리셋
     if(!v.mission_modal_open) return;
     ImGuiIO& io = ImGui::GetIO();
     // 전체화면 오버레이 (DEMOD/SA/LOG 와 동일 규격). 하단 상태바만 남긴다.
@@ -2820,7 +2728,7 @@ void on_mission_file_list_recv(const PktMissionFileList& page,
                         g_cf_rows.end());
         g_cf_last_page = true;
         g_cf_req_pending = false;   // 다음 refresh 허용
-        // v13.3.2 — 이 (station,year,code) 는 전체 목록을 받았다고 기록.
+        // 이 (station,year,code) 는 전체 목록을 받았다고 기록.
         // 종료 미션이면 maybe_request_central_list() 가 이후 재요청을 건너뛴다.
         if(g_cf_req_year != 0 && !g_cf_req_code.empty()){
             if(!cf_already_fetched(g_cf_req_station, g_cf_req_year, g_cf_req_code))

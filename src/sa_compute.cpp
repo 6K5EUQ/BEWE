@@ -1,5 +1,4 @@
 #include "fft_viewer.hpp"
-#include "audio.hpp"
 #include "bewe_paths.hpp"
 #include "sigmf.hpp"
 #include <fftw3.h>
@@ -11,7 +10,6 @@
 #include <thread>
 
 // ── Jet colormap (sa 전용) ─────────────────────────────────────────────────
-// Jet colormap (default)
 static uint32_t sa_jet(float t){
     t = t<0?0:t>1?1:t;
     float r = 1.5f-fabsf(4*t-3);
@@ -239,7 +237,6 @@ void FFTViewer::sa_start(const std::string& wav_path){
         sa_total_rows   = rows;    // 실제 FFT 행 수 (시간축)
         sa_actual_fft_n = actual_fft_n;
         // 뷰 리셋은 호출부에서 관리 (FFT 변경 시 줌 유지)
-        sa_sel_active = false;
         bewe_log_push(0,"[SA] FFT done: %d bins, %lld rows\n", actual_fft_n, (long long)rows);
         sa_pixel_ready.store(true);
         sa_computing.store(false);
@@ -390,7 +387,6 @@ void FFTViewer::sa_recompute_from_iq(bool reset_view){
             if(sa_view_y1 - sa_view_y0 < 0.001f){ sa_view_y0=0.f; sa_view_y1=1.f; }
             // x축(주파수)은 보존 — BPF/remove 후에도 주파수 줌 유지
         }
-        sa_sel_active = false;
         bewe_log_push(0,"[SA] recomputed: %d bins, %lld rows\n", actual_fft_n, (long long)rows);
         sa_pixel_ready.store(true);
         sa_computing.store(false);

@@ -1,15 +1,15 @@
-// Mission File Archive (Phase 1, v3.8.0)
+// Mission File Archive
 // Layout: ~/BEWE/DataBase/missions/<station>/<year>/<code>/{iq,audio,hist}/
 // HOST PUSH (IQ/audio):
 //   PUSH_META(transfer_id, mode, total, info)  ->  archive_dir/filename + .info
 //   PUSH_DATA(offset, chunk) xN
 //   PUSH_DATA(is_last=1)     -> Central close + PUSH_ACK(status=0)
-// HIST: PUSH 없이 LWF_LIVE_START/ROW/STOP 스트림 tap.
+// HIST: PUSH 없이 LWF_LIVE_START/STOP + FFT_FRAME 스트림 tap.
 #include "central_server.hpp"
 #include "../src/net_protocol.hpp"
 #include "../src/sigmf.hpp"
 #include "../src/long_waterfall.hpp"   // build_hist_filename_finalize
-#include <zstd.h>                      // HIST 행 6bit+zstd 해제 (v13.2)
+#include <zstd.h>                      // HIST v4 블록 압축/해제
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
@@ -392,9 +392,7 @@ void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room
     MissionFileTransfer xf;
     xf.key = m->key;
     xf.fp = fp;
-    xf.expected_bytes = m->total_bytes;
     xf.written_bytes = 0;
-    xf.high_water = 0;
     xf.archive_path = fullpath;
     xf.info_data.assign(m->info_data, strnlen(m->info_data, sizeof(m->info_data)));
     auto ins = room->mission_xfers.emplace(m->transfer_id, std::move(xf));
@@ -453,8 +451,6 @@ void CentralServer::handle_mission_file_push_data(std::shared_ptr<HostRoom> room
             return;
         }
         xf.written_bytes += w;
-        uint64_t hw = d->offset + d->chunk_bytes;
-        if(hw > xf.high_water) xf.high_water = hw;
     }
 
     if(d->is_last){
@@ -495,7 +491,6 @@ void CentralServer::send_push_ack(std::shared_ptr<HostRoom> room,
 
 // ── LIST_REQ ─────────────────────────────────────────────────────────────
 // 스캔 후 PktMissionFileList 페이지(들) 전송. count > MAX 면 다중 page.
-// requester != nullptr → JOIN, == nullptr → HOST.
 void CentralServer::handle_mission_file_list_req(std::shared_ptr<HostRoom> room,
                                                   std::shared_ptr<JoinEntry> requester,
                                                   const uint8_t* payload, size_t plen){
@@ -538,7 +533,7 @@ void CentralServer::handle_mission_file_list_req(std::shared_ptr<HostRoom> room,
                 time_t now = time(nullptr);
                 if(st.st_mtime + STALE_LIVE_SEC < now){
                     std::string fin = LongWaterfall::build_hist_filename_finalize(
-                                        std::string(n), (uint64_t)st.st_mtime, 0);
+                                        std::string(n), (uint64_t)st.st_mtime);
                     if(fin != n){
                         std::string fin_full = dir + "/" + fin;
                         // 충돌 회피: 같은 이름이 이미 있으면 _2, _3 ... (HOST 와 동일 규칙)
@@ -685,12 +680,7 @@ void CentralServer::handle_mission_file_list_req(std::shared_ptr<HostRoom> room,
         for(size_t i = 0; i < n; i++) list.entries[i] = rows[off + i];
         auto bewe = CentralServer::make_bewe_packet(
             BEWE_TYPE_MISSION_FILE_LIST, &list, sizeof(list));
-        if(requester){
-            requester->enqueue_ctrl(bewe.data(), bewe.size());
-        } else {
-            enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA,
-                              bewe.data(), (uint32_t)bewe.size());
-        }
+        requester->enqueue_ctrl(bewe.data(), bewe.size());
     }
 }
 
@@ -832,12 +822,7 @@ void CentralServer::handle_mission_sync_req(std::shared_ptr<HostRoom> room,
 
     auto bewe = CentralServer::make_bewe_packet(
         BEWE_TYPE_MISSION_SYNC_FOR, &out, sizeof(out));
-    if(requester){
-        requester->enqueue_ctrl(bewe.data(), bewe.size());
-    } else {
-        enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA,
-                          bewe.data(), (uint32_t)bewe.size());
-    }
+    requester->enqueue_ctrl(bewe.data(), bewe.size());
 }
 
 // ── DL_REQ ───────────────────────────────────────────────────────────────
@@ -869,9 +854,7 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
         head.total_bytes = 0; head.offset = 0; head.chunk_bytes = 0;
         auto bewe = CentralServer::make_bewe_packet(
             BEWE_TYPE_MISSION_FILE_DL_DATA, &head, sizeof(head));
-        if(requester) requester->enqueue_ctrl(bewe.data(), bewe.size());
-        else          enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA,
-                                        bewe.data(), (uint32_t)bewe.size());
+        requester->enqueue_ctrl(bewe.data(), bewe.size());
         return;
     }
     fseeko(fp, 0, SEEK_END); uint64_t total = (uint64_t)ftello(fp);
@@ -896,9 +879,7 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
         head.is_first = 1; head.is_last = 1;
         auto bewe = CentralServer::make_bewe_packet(
             BEWE_TYPE_MISSION_FILE_DL_DATA, &head, sizeof(head));
-        if(requester) requester->enqueue_ctrl(bewe.data(), bewe.size());
-        else          enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA,
-                                        bewe.data(), (uint32_t)bewe.size());
+        requester->enqueue_ctrl(bewe.data(), bewe.size());
         fclose(fp);
         printf("[Central][Archive] DL_REQ %s up-to-date (start=%lu total=%lu)\n",
                full.c_str(), (unsigned long)start, (unsigned long)total);
@@ -931,12 +912,7 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
                    (unsigned long)off, want, got);
             break;
         }
-        if(requester){
-            requester->enqueue_file(bewe.data(), bewe.size());
-        } else {
-            enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA,
-                              bewe.data(), (uint32_t)bewe.size());
-        }
+        requester->enqueue_file(bewe.data(), bewe.size());
         off += want;
         first = false;
     }
@@ -967,33 +943,6 @@ void CentralServer::handle_mission_file_delete(std::shared_ptr<HostRoom> room,
     int rc1 = unlink(full.c_str());
     int rc2 = unlink(SigMF::sidecar_path(full).c_str());
     printf("[Central][Archive] DELETE %s (file=%d info=%d)\n", full.c_str(), rc1, rc2);
-}
-
-// ── RENAME ───────────────────────────────────────────────────────────────
-void CentralServer::handle_mission_file_rename(std::shared_ptr<HostRoom> room,
-                                                std::shared_ptr<JoinEntry> requester,
-                                                const uint8_t* payload, size_t plen){
-    (void)room; (void)requester;
-    if(plen < sizeof(PktMissionFileRename)) return;
-    const auto* r = reinterpret_cast<const PktMissionFileRename*>(payload);
-    char station[65]={}; memcpy(station, r->key.station, 64); station[64]=0;
-    char code[9]={};    memcpy(code,    r->key.code,    8);  code[8]=0;
-    char fname[129]={}; memcpy(fname,   r->key.filename,128); fname[128]=0;
-    char newfn[129]={}; memcpy(newfn,   r->new_filename,128); newfn[128]=0;
-    if(!path_component_safe(station, 64) || !path_component_safe(code, 8) ||
-       !path_component_safe(fname, 128)  || !path_component_safe(newfn, 128) ||
-       subdir_name(r->key.subdir) == nullptr){
-        printf("[Central][Archive] RENAME invalid key\n");
-        return;
-    }
-    std::string dir = archive_dir(station, r->key.year, code, r->key.subdir);
-    if(dir.empty()) return;
-    std::string src = dir + "/" + fname;
-    std::string dst = dir + "/" + newfn;
-    int rc1 = rename(src.c_str(), dst.c_str());
-    int rc2 = rename(SigMF::sidecar_path(src).c_str(), SigMF::sidecar_path(dst).c_str());
-    printf("[Central][Archive] RENAME %s → %s (file=%d info=%d)\n",
-           src.c_str(), newfn, rc1, rc2);
 }
 
 // ── SET_NOTE: 파일별 메모를 사이드카에 기입 (IQ=bewe:notes / 그 외=Note: 라인) ──
@@ -1070,8 +1019,7 @@ void CentralServer::archive_hist_on_live_start(std::shared_ptr<HostRoom> room,
                full.c_str(), errno);
         return;
     }
-    // FileHeader 작성 (long_waterfall::FileHeader v3 128B와 동일 layout 재현)
-    // 이걸 직접 헤더 import 없이 inline으로 박는다 — 대신 fields 만큼 정확히.
+    // FileHeader 작성 (LongWaterfall::FileHeader v3 128B와 동일 layout)
     struct __attribute__((packed)) LwfHeader128 {
         char     magic[4];          // "BWWF"
         uint16_t version;           // 0x0003
@@ -1245,37 +1193,6 @@ void CentralServer::archive_hist_on_fft(std::shared_ptr<HostRoom> room,
     }
 }
 
-void CentralServer::archive_hist_on_live_row(std::shared_ptr<HostRoom> room,
-                                              const PktLwfLiveRowHdr& hdr,
-                                              const uint8_t* row, uint32_t row_bytes){
-    char fname[65]={}; memcpy(fname, hdr.filename, 64); fname[64]=0;
-    auto it = room->hist_streams.find(fname);
-    if(it == room->hist_streams.end() || !it->second.fp) return;
-    auto& st = it->second;
-    if(row_bytes == 0) return;
-    // v13.2: HOST 가 6bit 팩 + zstd 로 보낸다 (row_bytes != fft_size). 여기서 8bit 로
-    // 복원해 기록 → .bewehist 디스크 포맷은 불변 (기존 뷰어/파서 그대로).
-    // row_bytes == fft_size 면 구 HOST 의 raw 행 → 그대로 기록.
-    std::vector<uint8_t> restored;
-    if(st.fft_size && row_bytes != st.fft_size){
-        std::vector<uint8_t> packed(u6_packed_bytes(st.fft_size));
-        size_t d = ZSTD_decompress(packed.data(), packed.size(), row, row_bytes);
-        if(ZSTD_isError(d) || d != packed.size()){
-            printf("[Central][Archive] HIST row decode fail (%u B, expect %zu) — drop\n",
-                   row_bytes, packed.size());
-            return;
-        }
-        restored.resize(st.fft_size);
-        u6_unpack(packed.data(), st.fft_size, restored.data());
-        row = restored.data(); row_bytes = st.fft_size;
-    }
-    fwrite(row, 1, row_bytes, st.fp);
-    st.rows_written++;
-    // 매 row fflush — row_rate 5Hz 라 부담 없음. UI LIST_REQ 가 stat() 으로 size
-    // 가져올 때 libc user-buffer 가 비어있어야 정확한 progress 표시.
-    fflush(st.fp);
-}
-
 void CentralServer::archive_hist_on_live_stop(std::shared_ptr<HostRoom> room,
                                                const PktLwfLiveStop& stop){
     char fname[65]={}; memcpy(fname, stop.filename, 64); fname[64]=0;
@@ -1313,7 +1230,7 @@ void CentralServer::archive_hist_on_live_stop(std::shared_ptr<HostRoom> room,
                      ? it->second.archive_path
                      : it->second.archive_path.substr(slash0 + 1);
     std::string fin  = LongWaterfall::build_hist_filename_finalize(
-                        base, (uint64_t)time(nullptr), 0);
+                        base, (uint64_t)time(nullptr));
     std::string fin_path;   // 압축 대상: 성공적으로 finalize된 최종 파일
     if(fin != base){
         auto slash = it->second.archive_path.find_last_of('/');

@@ -132,7 +132,7 @@ bool FFTViewer::initialize_kraken(float cf_mhz){
         bewe_log_push(2,"[Kraken] no DAQ on %s:%u (%s)\n",
                       cfg.host, (unsigned)cfg.data_port,
                       st.last_error[0] ? st.last_error : "timeout");
-        // 경로를 박아두지 않는다 — 기지마다 홈이 다르다 (ku / raspb2 …). 그리고
+        // 경로를 박아두지 않는다 — 기지마다 홈이 다르다. 그리고
         // 운용 중 실제 복구 수단은 스크립트 직접 실행이 아니라 DAQ 유닛 재시작이다.
         // DAQ 가 떠 있는데도 여기로 오는 경우가 있다: 동글을 뽑았다 꽂으면 커널은
         // 새로 열거하지만 돌던 DAQ 는 옛 핸들을 붙들어 rtl_daq 가 -4(NO_DEVICE)로
@@ -178,8 +178,7 @@ bool FFTViewer::initialize_kraken(float cf_mhz){
     fft_data.resize((size_t)FFT_HISTORY_ROWS*fft_size);
     current_spectrum.resize(fft_size,-100.0f);
 
-    char title[256]; snprintf(title,256,"BEWE (" BEWE_VERSION ")");
-    window_title=title; display_power_min=-100; display_power_max=0;
+    display_power_min=-100; display_power_max=0;
     if(fft_in)  { fftwf_free(fft_in);  fft_in=nullptr; }
     if(fft_out) { fftwf_free(fft_out); fft_out=nullptr; }
     fft_in =fftwf_alloc_complex(fft_size);
@@ -202,7 +201,7 @@ bool FFTViewer::initialize_kraken(float cf_mhz){
                                                 std::memory_order_relaxed); }
 
     // ── 프레임 탭 등록 ──────────────────────────────────────────────────
-    // 엔진 스레드에서 불린다. 블로킹 금지 — 변환해서 스테이징에 넣고 즉시 반환.
+    // 엔진 스레드에서 불린다. 변환해서 스테이징에 넣고 즉시 반환.
     // 블로킹 금지 — 여기서 기다리면 DF 측정 루프가 통째로 멈춘다. 락도 try_to_lock
     // 으로만 잡고, 못 잡으면 그 프레임만 포기한다 (캡처가 큐를 만지는 그 짧은 순간).
     K.engine->set_frame_sink([](const df::Engine::FrameView& v){
@@ -482,7 +481,6 @@ bool FFTViewer::df_engine_ready() const {
 
 int FFTViewer::df_link_state() const {
     auto& K = kst();
-    // (JOIN arm 제거 — 이 TU 는 CLI 전용이라 net_cli 는 항상 null. JOIN 쪽 정본은 df_join.cpp)
     if(!K.engine || !K.engine->running()) return 0;
     switch(K.engine->status().link){
         case df::LinkState::Streaming:   return 2;
@@ -577,7 +575,6 @@ bool FFTViewer::df_request_by_display_num(int dnum, bool from_auto){
 
     if(hw.type != HWType::KRAKEN){
         snprintf(msg, sizeof msg, "Not Available");
-        (void)hw.name;
         df_post_refusal(dnum, msg); return false;
     }
     if(!K.engine || !K.engine->running()){

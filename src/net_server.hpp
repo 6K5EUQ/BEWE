@@ -147,37 +147,22 @@ struct ServerCallbacks {
     std::function<void(int idx, float s, float e, const char* creator)> on_create_ch;
     std::function<void(const char* who, int idx)>                     on_delete_ch;
     std::function<void(const char* who, int idx, int mode)>           on_set_ch_mode;
-    std::function<void(int idx, uint32_t mask)>      on_set_ch_audio;
-    std::function<void(int ch_idx)>                  on_start_rec;
-    std::function<void()>                            on_stop_rec;
-    std::function<void(int idx, int pan)>            on_set_ch_pan;
     std::function<void(int idx, float thr)>          on_set_sq_thresh;
     std::function<void()>                            on_set_autoscale;
     std::function<void(int idx, bool on)>            on_set_ch_detect;
     std::function<void(int dnum, bool from_auto)>   on_df_measure;
-    std::function<void(int snr_db)>                 on_df_set_snr;
     std::function<void(const PktDfConfig&)>         on_df_set_config;
         // 캘리브 명령 (capture/clear/remove). HOST 가 실행하고 요약을 되쏜다.
         std::function<void(const PktDfCalib&)> on_df_calib_cmd;
     std::function<void(int ch_idx, uint8_t op_idx, bool enable)> on_toggle_recv;
     std::function<void(int idx, float s, float e)>   on_update_ch_range;
     std::function<void()>                            on_toggle_tm_iq;
-    std::function<void(bool pause)>                  on_set_capture_pause;
-    std::function<void(bool pause)>                  on_set_spectrum_pause;
     std::function<void(uint8_t op_idx, const char* op_name,
                        int32_t fft_top, int32_t fft_bot,
                        float freq_lo, float freq_hi,
                        int64_t time_start_ms, int64_t time_end_ms,
                        int64_t samp_start, int64_t samp_end)> on_request_region;
     std::function<void(const char* from, const char* msg)> on_chat;
-    std::function<void(uint8_t op_idx, const char* who, uint8_t ch_idx)> on_start_iq_rec;
-    std::function<void(uint8_t op_idx, const char* who, uint8_t ch_idx)> on_stop_iq_rec;
-    // 예약 녹음: JOIN → server add/remove
-    std::function<void(uint8_t op_idx, const char* op_name, int64_t start_time,
-                       float duration_sec, float freq_mhz, float bw_khz,
-                       const char* target)> on_add_sched;
-    std::function<void(uint8_t op_idx, const char* op_name,
-                       int64_t start_time, float freq_mhz)> on_remove_sched;
     std::function<void(const char* who)> on_chassis_reset;
     std::function<void(const char* who)> on_net_reset;
     std::function<void(const char* who)> on_rx_stop;
@@ -212,16 +197,9 @@ struct ServerCallbacks {
     std::function<void(const PktBandCategory&)> on_band_cat_upsert;
     std::function<void(uint8_t /*id*/)>         on_band_cat_delete;
 
-    // ── Long Waterfall (host-owned files) ────────────────────────────────
-    // Default impl in net_server provides directory scan + chunk stream;
-    // host can override to filter or log.
-    std::function<void(int /*op_index*/, const char* /*who*/)>          on_lwf_list_req;
-    std::function<void(int /*op_index*/, const char* /*who*/, const char* /*filename*/)> on_lwf_dl_req;
-    std::function<void(int /*op_index*/, const char* /*who*/, const char* /*filename*/)> on_lwf_delete_req;
-
     // ── SIGINT Mission System ────────────────────────────────────────────
     // JOIN → Central → HOST relay. cb 콜백은 HOST 측 cli_host/ui에서 등록해
-    // FFTViewer.mission_start/end/update를 호출.
+    // FFTViewer.mission_start/end 를 호출.
     std::function<void(int /*op_index*/, const char* /*who*/)> on_mission_start;
     std::function<void(int /*op_index*/, const char* /*who*/)> on_mission_end;
     std::function<void(int /*op_index*/, const char* /*who*/)> on_mission_list_req;
@@ -257,10 +235,6 @@ public:
     void send_audio(uint32_t op_mask, uint8_t ch_idx, int8_t pan,
                     const float* pcm, uint32_t n_samples);
 
-    // Audio → all clients unconditionally (릴레이 서버가 per-JOIN 필터링)
-    void broadcast_audio_all(uint8_t ch_idx, int8_t pan,
-                             const float* pcm, uint32_t n_samples);
-
     // 채널 종료/모드전환 시 호출 — 해당 ch 의 Opus 인코더 상태 + 누적버퍼 리셋.
     // (stop_dem(ch, stop_decoders=true) 에서 호출; 다음 스트림이 stale 잔여 없이 시작)
     void reset_audio_ch(uint8_t ch_idx);
@@ -271,10 +245,6 @@ public:
                             uint8_t type, const char* label);
     void send_file_to(int op_index, const char* path, uint8_t transfer_id,
                       std::function<void(uint64_t done, uint64_t total)> progress_cb = nullptr);
-
-    // IQ 파이프 전송: 파이프 fd가 이미 열려있을 때 사용
-    void send_file_via_pipe(int pipe_fd, const char* path, uint32_t req_id,
-                            std::function<void(uint64_t done, uint64_t total)> progress_cb = nullptr);
 
     // IQ 진행상황 브로드캐스트 (모든 클라이언트)
     void broadcast_iq_progress(const PktIqProgress& prog);
@@ -299,27 +269,18 @@ public:
     void broadcast_band_plan(const PktBandPlan& pkt);
     void broadcast_band_categories(const PktBandCatSync& pkt);
 
-    // Long Waterfall list response (target a single client by op_index)
-    void send_lwf_list_to_op(int op_index, const PktLwfList& list);
-    // (HIST file download reuses existing send_file_to → FILE_META + FILE_DATA path.)
-
-    // LIVE 스트리밍 — host worker가 누적 row를 모든 JOIN에 broadcast
+    // HIST LIVE 파일 시작/종료 → Central (아카이브 메타)
     void broadcast_lwf_live_start(const PktLwfLiveStart& s);
-    void broadcast_lwf_live_row(const PktLwfLiveRowHdr& hdr,
-                                 const uint8_t* row, uint32_t row_bytes);
     void broadcast_lwf_live_stop(const PktLwfLiveStop& s);
-
-    // Digital decode log → clients with audio_mask bit set
 
     // Heartbeat → all clients
     // host_state: 0=OK, 1=CHASSIS_RESETTING, 2=SPECTRUM_PAUSED
-    // sdr_state:  0=streaming OK, 1=stream error
+    // sdr_state:  PktHeartbeat::sdr_state 참조
     void broadcast_heartbeat(uint8_t host_state = 0, uint8_t sdr_temp_c = 0, uint8_t sdr_state = 0, uint8_t iq_on = 0,
-                             uint8_t host_cpu_pct = 0, uint8_t host_ram_pct = 0, uint8_t host_cpu_temp_c = 0,
+                             uint8_t host_cpu_pct = 0, uint8_t host_cpu_temp_c = 0,
                              const char* antenna = nullptr, const char* sdr_kind = nullptr,
                              uint8_t host_bat_pct = 255, uint32_t host_up_x100 = 0,
-                             uint8_t host_bat_ac = 2, uint8_t df_state = 0,
-                             int8_t df_snr_thr = 0,
+                             uint8_t df_state = 0,
                              uint8_t uplink_kind = 0, uint8_t uplink_bars = 255,
                              uint8_t fpga_state = 0);
 
@@ -341,9 +302,6 @@ public:
 
     // Chat → all clients
     void broadcast_chat(const char* from, const char* msg);
-
-    // DB list → all clients
-    void broadcast_db_list(const std::vector<DbFileEntry>& entries);
 
     // HW status → all clients
     void broadcast_df_config(const PktDfConfig& c);

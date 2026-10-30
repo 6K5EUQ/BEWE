@@ -62,7 +62,7 @@ inline const char* elrs_mode_name(uint8_t ap_type, uint32_t cm){
     return "?";
 }
 
-// RATES: name, interval_ms, SF, CR_den, OTA_bytes, NPRE (uavdetect.py 와 동기)
+// RATES: name, interval_ms, SF, CR_den, OTA_bytes, NPRE (ELRS_UAV decoder/uavdetect.py 와 동기)
 struct ElrsRate { const char* name; double iv_ms; int sf; int cr_den; int ota; int npre; };
 static const ElrsRate ELRS_RATES[6] = {
     {"500Hz",   2.000, 5, 6,  8, 12},

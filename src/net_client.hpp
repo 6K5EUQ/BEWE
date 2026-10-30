@@ -107,7 +107,7 @@ public:
     bool is_connected() const { return connected_.load(); }
 
     // ── Remote FFT data (written by recv thread, read by UI) ─────────────
-    // UI calls pop_fft_frame() to get buffered frames (1s delay for smooth playback)
+    // UI calls pop_fft_frame() to get buffered frames (DISPLAY_DELAY_US delay for smooth playback)
     struct FftFrame {
         std::vector<float> data;
         uint64_t cf_hz;
@@ -118,18 +118,11 @@ public:
         int64_t  recv_us;    // steady_clock microseconds at receive time
         int64_t  iq_write_sample = 0;   // HOST IQ 좌표 (region_save용)
         int64_t  iq_total_samples = 0;  // HOST 롤링 버퍼 용량
-        uint32_t fft_input_size = 0;    // HOST 실제 입력 FFT 크기 (0 = 구 HOST, pad 역산 폴백)
+        uint32_t fft_input_size = 0;    // HOST 실제 입력 FFT 크기 (0 = FFT_META 미수신, pad 역산 폴백)
     };
 
-    mutable std::mutex   fft_mtx;
-    // Legacy single-frame access (kept for compatibility)
-    std::vector<float>   fft_data;
-    uint64_t             cf_hz   = 0;
-    uint32_t             sr      = 0;
-    uint16_t             fft_sz  = 0;
-    float                pmin    = -80.f, pmax = 0.f;
     std::atomic<int>     fft_seq{0};   // incremented each new buffered frame
-    // HOST 가 FFT_META 로 알려준 실제 입력 FFT 크기 (0 = 구 HOST → pad 역산 폴백)
+    // HOST 가 FFT_META 로 알려준 실제 입력 FFT 크기 (0 = 미수신 → pad 역산 폴백)
     std::atomic<uint32_t> host_fft_input_size{0};
 
     // Buffer queue: recv thread enqueues, UI dequeues after DISPLAY_DELAY_US
@@ -153,7 +146,6 @@ public:
     std::mutex              file_recv_mtx;
     std::vector<FileRecv>   file_recv_list;  // history for STAT display
 
-    int64_t               fft_wall_time = 0;  // wall_time from last FFT frame
     std::atomic<float>    remote_cf_mhz{450.f};
     std::atomic<float>    remote_gain_db{0.f};
     std::atomic<uint32_t> remote_sr{0};
@@ -162,24 +154,19 @@ public:
     // Heartbeat state: 0=OK, 1=CHASSIS_RESETTING, 2=SPECTRUM_PAUSED; -1=no HB yet
     std::atomic<int>      host_state{-1};
     std::atomic<uint8_t>  remote_sdr_temp_c{0};      // HOST SDR 온도 (°C, 0=미측정)
-    std::atomic<uint8_t>  remote_sdr_state{0};        // 0=OK, 1=stream error
+    std::atomic<uint8_t>  remote_sdr_state{0};        // PktHeartbeat::sdr_state
     std::atomic<uint8_t>  remote_df_state{0};         // HOST DF: 0=불가 1=가능 2=준비중/측정중
-    std::atomic<int8_t>   remote_df_snr_thr{10};      // HOST 의 DF SNR 임계 (dB)
     std::atomic<uint8_t>  remote_iq_on{0};            // HOST IQ 롤링 상태 (0=off, 1=on)
     std::atomic<uint8_t>  remote_host_cpu{0};          // HOST CPU %
-    std::atomic<uint8_t>  remote_host_ram{0};          // HOST RAM %
     std::atomic<uint8_t>  remote_host_cpu_temp{0};     // HOST CPU 온도 °C
     std::atomic<uint8_t>  remote_host_bat{255};        // HOST 배터리 % (255=읽을 값 없음)
-    std::atomic<uint8_t>  remote_host_bat_ac{2};       // 0=방전 중, 1=AC 연결, 2=알 수 없음
     std::atomic<uint8_t>  remote_uplink_kind{0};       // HOST 상행 0=미상 1=LTE 2=WiFi 3=유선
     std::atomic<uint8_t>  remote_uplink_bars{255};     // HOST 상행 신호 0~5, 255=세기 없음
     std::atomic<uint8_t>  remote_fpga_state{0};        // HOST BladeRF FPGA 스펙트럼 모드: 0=꺼짐 1=켜짐 2=전환중
     std::atomic<uint32_t> remote_host_up_x100{0};      // HOST→Central 업로드 (0.01 KB/s 단위)
     // ── 디스크 여유공간 (DISK_STAT 패킷 수신 시 갱신, JOIN UI 표시용) ──
     std::atomic<uint64_t> remote_host_disk_free{0};
-    std::atomic<uint64_t> remote_host_disk_total{0};
     std::atomic<uint64_t> remote_central_disk_free{0};
-    std::atomic<uint64_t> remote_central_disk_total{0};
     // steady_clock 의 epoch 기준 초. glfwGetTime() 과 비교하면 안 된다 — 그쪽은
     // GLFW 초기화 시점부터 세므로 두 값의 차가 부팅시각만큼 어긋난다.
     std::atomic<double>   last_heartbeat_time{0.0};  // steady_clock at last HB
@@ -195,10 +182,6 @@ public:
     std::function<void(const PktSchedSync&)>   on_sched_sync;
     std::function<void(const PktBandPlan&)>    on_band_plan;
     std::function<void(const PktBandCatSync&)> on_band_cat;
-    // Long Waterfall — file list + chunk-stream callback (data may span multiple chunks).
-    std::function<void(const PktLwfList&)>     on_lwf_list;
-    // payload includes header (PktLwfDlData) followed by chunk_bytes raw.
-    std::function<void(const PktLwfDlData&, const uint8_t* /*chunk*/, uint32_t /*chunk_len*/)> on_lwf_dl_data;
     // ── SIGINT Mission System ────────────────────────────────────────────
     std::function<void(const PktMissionSync&)> on_mission_sync;
 
@@ -209,8 +192,6 @@ public:
     // Download chunk: header + raw bytes (chunk_bytes). Caller buffers / writes to downloads/.
     std::function<void(const PktMissionFileDlData&,
                        const uint8_t* /*chunk*/, uint32_t /*chunk_len*/)> on_mission_file_dl_data;
-    // PUSH ACK (HOST-side only; JOIN ignores).
-    std::function<void(const PktMissionFilePushAck&)> on_mission_file_push_ack;
     // v13.4 — 다른 station 의 미션 메타 응답 (found=0 이면 캐시 없음).
     std::function<void(const PktMissionSyncFor&)> on_mission_sync_for;
 
@@ -242,7 +223,6 @@ public:
     // ── Operator list ─────────────────────────────────────────────────────
     mutable std::mutex   op_mtx;
     PktOperatorList      op_list{};
-    std::atomic<bool>    op_list_updated{false};
 
     // ── Audio rings (one per channel) ─────────────────────────────────────
     NetAudioRing audio[MAX_CHANNELS];
@@ -275,7 +255,6 @@ public:
     // JOIN 주기 STATS 출력용 누적(타입별 RX 바이트)
     std::atomic<uint64_t> stat_rx_fft_bytes{0};
     std::atomic<uint64_t> stat_rx_audio_bytes{0};
-    std::atomic<uint64_t> stat_rx_hb_bytes{0};
     std::atomic<uint64_t> stat_rx_db_bytes{0};  // DB 파일 송수신 (DB_SAVE_* / DB_DOWNLOAD_*)
     std::atomic<uint64_t> stat_tx_db_bytes{0};  // 업로드 측 누적 (cmd_db_save 호출 시 추적)
     std::atomic<uint64_t> stat_rx_file_bytes{0};  // MISSION_FILE_DL_DATA (미션 파일 다운로드 청크)
@@ -430,7 +409,7 @@ private:
 
     mutable std::mutex send_mtx_;
 
-    // FFT buffer queue (1s delay)
+    // FFT buffer queue (DISPLAY_DELAY_US delay)
     std::mutex              fft_queue_mtx_;
     std::deque<FftFrame>    fft_queue_;
 
