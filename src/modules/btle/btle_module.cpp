@@ -94,7 +94,7 @@ static void station_disp(const char* sid, char* out, size_t cap){
 }
 
 // ── 일 단위 JSONL 아카이브 ────────────────────────────────────────────────
-static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/btle"; }
+static std::string store_dir(){ return bewe_mod_store_dir("btle"); }   // modules/btle/<기지>
 static std::string store_path(int64_t t_ms){
     struct tm tmv; KST::to_tm((time_t)(t_ms/1000), tmv);
     char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
@@ -117,8 +117,6 @@ static void hex_mac(const char* h, uint8_t* mac){
     for(int i=0;i<6;i++){ unsigned b=0; sscanf(h+i*2,"%2x",&b); mac[i]=(uint8_t)b; }
 }
 void store_append(const BtleRecord& m){
-    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
-    mkdir(store_dir().c_str(),0755);
     FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
     char nm[48]; json_escape(m.name,nm,sizeof(nm));
     char inf[64]; json_escape(m.info,inf,sizeof(inf));

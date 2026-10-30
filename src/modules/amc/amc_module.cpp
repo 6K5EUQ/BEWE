@@ -139,15 +139,13 @@ static void json_escape(const char* s, char* out, size_t cap){
     }
     out[o]=0;
 }
-static std::string store_dir(){ return BEWEPaths::data_dir()+"/modules/amc"; }
+static std::string store_dir(){ return bewe_mod_store_dir("amc"); }   // modules/amc/<기지>
 static std::string store_path(int64_t t_ms){
     struct tm tmv; KST::to_tm((time_t)(t_ms/1000), tmv);
     char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
     return store_dir()+"/amc_"+d+".jsonl";
 }
 void store_append(const AmcRecord& m){
-    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
-    mkdir(store_dir().c_str(),0755);
     FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
     char mv[24]; json_escape(m.model,mv,sizeof(mv));
     // sr/sc 는 말미 추가 키다. 파서가 키 기반이라 구버전 줄에 없어도 0 으로 읽히고,

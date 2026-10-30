@@ -33,7 +33,7 @@ int64_t local_on_since(int ch);   // 켠 시각(epoch ms). 0 = 꺼짐. 집계 �
 
 // 공통 (amc_module.cpp)
 void append_log(const AmcRecord& m);
-void store_append(const AmcRecord& m);          // ~/BEWE/modules/amc/amc_YYYYMMDD.jsonl
+void store_append(const AmcRecord& m);          // ~/BEWE/modules/amc/<기지>/amc_YYYYMMDD.jsonl
 bool store_read_today(std::string& out);
 void store_parse_jsonl(const char* data, size_t n, std::vector<AmcRecord>& out);
 

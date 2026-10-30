@@ -118,11 +118,7 @@ static void station_disp(const char* sid, char* out, size_t cap){
 }
 
 // ── 호스트 일 단위 JSONL 아카이브 ──────────────────────────────────────────
-static std::string store_dir(){
-    const char* home = getenv("HOME");
-    std::string base = home ? std::string(home) : std::string(".");
-    return base + "/BEWE/modules/acars";
-}
+static std::string store_dir(){ return bewe_mod_store_dir("acars"); }   // modules/acars/<기지>
 static void mkdirs(const std::string& path){
     std::string p;
     for(size_t i=0;i<path.size();i++){

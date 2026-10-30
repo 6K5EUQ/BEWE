@@ -72,7 +72,7 @@ struct MD5 {
     }
 };
 
-// 바인딩 문구 사전: store_dir()/phrases.txt (1줄=1문구). md5 앞 6바이트 → UID.
+// 바인딩 문구 사전: modules/elrs/phrases.txt (기지 공용 — 기지 폴더 밖) (1줄=1문구). md5 앞 6바이트 → UID.
 // 전파로 받는 UID2..5 로 매칭하면 문구와 UID0,1 까지 확정된다 (MD5 단방향이라 역산 아님·후보 대조).
 struct Phrase { char name[24]; uint8_t uid[6]; };
 const std::vector<Phrase>& phrase_db(){

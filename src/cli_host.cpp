@@ -974,6 +974,7 @@ void run_cli_host(){
     extern FFTViewer* g_log_viewer;
     g_log_viewer = &v;
     v.station_name = station_str;
+    bewe_mod_set_store_station(station_str.c_str());   // 모듈 로컬 저장 = modules/<id>/<기지>/ (채널 복원·워커 기동 전)
     v.station_lat  = lat;
     v.station_lon  = lon;
     v.station_location_set = true;

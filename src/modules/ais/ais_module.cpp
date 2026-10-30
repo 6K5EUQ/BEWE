@@ -95,7 +95,7 @@ static void station_disp(const char* sid, char* out, size_t cap){
 }
 
 // ── 일 단위 JSONL 아카이브 ────────────────────────────────────────────────
-static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/ais"; }
+static std::string store_dir(){ return bewe_mod_store_dir("ais"); }   // modules/ais/<기지>
 static std::string store_path(int64_t t_ms){
     struct tm tmv; KST::to_tm((time_t)(t_ms/1000), tmv);
     char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
@@ -112,8 +112,6 @@ static void json_escape(const char* s, char* out, size_t cap){
     out[o]=0;
 }
 void store_append(const AisRecord& m){
-    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
-    mkdir(store_dir().c_str(),0755);
     FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
     char nm[64], cs[24], dt[64]; json_escape(m.name,nm,sizeof(nm)); json_escape(m.callsign,cs,sizeof(cs)); json_escape(m.dest,dt,sizeof(dt));
     fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"crc\":%d,\"ty\":%d,\"mmsi\":%u,"

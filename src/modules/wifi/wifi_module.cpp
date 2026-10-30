@@ -81,15 +81,13 @@ void append_log(const WifiRecord& m){
 }
 
 // ── 일 단위 JSONL 아카이브 ────────────────────────────────────────────────
-static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/wifi"; }
+static std::string store_dir(){ return bewe_mod_store_dir("wifi"); }   // modules/wifi/<기지>
 static std::string store_path(int64_t t_ms){
     struct tm tmv; KST::to_tm((time_t)(t_ms/1000), tmv);
     char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
     return store_dir() + "/wifi_" + d + ".jsonl";
 }
 void store_append(const WifiRecord& m){
-    mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755);
-    mkdir(store_dir().c_str(),0755);
     FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
     fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"bssid\":\"%s\",\"ssid\":\"%s\","
               "\"wch\":%d,\"rssi\":%d,\"phy\":\"%s\",\"sec\":\"%s\",\"bi\":%d,"

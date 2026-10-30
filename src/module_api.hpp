@@ -113,6 +113,12 @@ bool bewe_mod_ch_on(const char* id, const char* station, int ch);
 // HOST → Central: 모듈 패킷 1개 송신 (id=모듈, kind=BEWE_MK_*). 송신로가 없으면(JOIN/미접속) false.
 bool bewe_mod_host_send(const char* id, uint8_t kind, const void* d, size_t n);
 bool bewe_mod_host_ready();   // HOST 송신로가 연결돼 있나
+// 모듈 기지 데이터 로컬 저장 폴더: data_dir/modules/<id>/<기지>/ (없으면 만든다).
+// 기지는 cli_host 가 기지 선택 직후(채널 복원·워커 기동 전) 1회 설정. 미설정 = "LOCAL".
+// 아카이브 push 도 이 폴더만 본다 — 같은 PC 에서 돌았던 다른 기지의 파일은 건드리지 않는다.
+void        bewe_mod_set_store_station(const char* name);
+std::string bewe_mod_store_dir(const char* id);
+const char* bewe_mod_store_station();
 void bewe_mod_rec_request(const char* id, const char* station, int ch, uint64_t rec_id);            // JOIN→HOST: 녹음 WAV 요청
 void bewe_mod_rec_send(const char* id, uint64_t rec_id, uint32_t total, uint32_t off, const void* b, uint32_t n); // HOST→JOIN: WAV 청크 회신
 // HOST 워커 → 디코드 1건 방출: Central 전송(+로컬 뷰 반영). payload = 모듈 정의 레코드

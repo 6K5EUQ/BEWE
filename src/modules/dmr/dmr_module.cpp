@@ -101,7 +101,7 @@ static void station_disp(const char* sid, char* out, size_t cap){
 }
 
 // ── 호스트 일 단위 JSONL 아카이브 ──────────────────────────────────────────
-static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/dmr"; }   // rec 경로와 동일 베이스
+static std::string store_dir(){ return bewe_mod_store_dir("dmr"); }   // modules/dmr/<기지> — rec 일자 폴더도 여기
 static void mkdirs(const std::string& path){
     std::string p;
     for(size_t i=0;i<path.size();i++){ p += path[i];
@@ -298,7 +298,6 @@ void local_load_today(FFTViewer& v){
 #endif
 
 // ── 통화 녹음: 일자 폴더 + 온디맨드 페치 ───────────────────────────────────────
-static std::string rec_dir(){     return BEWEPaths::data_dir() + "/modules/dmr/rec"; }   // 구 단일 폴더 (이전 파일 호환)
 static std::string rec_tmp_dir(){ return BEWEPaths::data_dir() + "/tmp/dmr_rec"; }
 
 static std::string day_ymd_of_ms(int64_t t_ms){
@@ -315,19 +314,17 @@ std::string rec_day_dir_ms(int64_t t_ms){
 // 파일명이 dmr_<rec_id>_ 로 시작하는 파일 (확장자 .opus/.wav 무관)
 static std::string find_rec_file(uint64_t rec_id){
     char pref[48]; int pl=snprintf(pref,sizeof(pref),"dmr_%llu_",(unsigned long long)rec_id);
-    for(const std::string& dir : { rec_day_dir_path((int64_t)rec_id), rec_dir() }){
-        DIR* dp=opendir(dir.c_str()); if(!dp) continue;
-        struct dirent* e; std::string hit;
-        while((e=readdir(dp))){
-            size_t l=strlen(e->d_name);
-            const bool is_wav  = l>4 && !strcmp(e->d_name+l-4,".wav");
-            const bool is_opus = l>5 && !strcmp(e->d_name+l-5,".opus");
-            if(strncmp(e->d_name,pref,(size_t)pl)==0 && (is_wav||is_opus)){ hit=dir+"/"+e->d_name; break; }
-        }
-        closedir(dp);
-        if(!hit.empty()) return hit;
+    const std::string dir = rec_day_dir_path((int64_t)rec_id);
+    DIR* dp=opendir(dir.c_str()); if(!dp) return "";
+    struct dirent* e; std::string hit;
+    while((e=readdir(dp))){
+        size_t l=strlen(e->d_name);
+        const bool is_wav  = l>4 && !strcmp(e->d_name+l-4,".wav");
+        const bool is_opus = l>5 && !strcmp(e->d_name+l-5,".opus");
+        if(strncmp(e->d_name,pref,(size_t)pl)==0 && (is_wav||is_opus)){ hit=dir+"/"+e->d_name; break; }
     }
-    return "";
+    closedir(dp);
+    return hit;
 }
 
 // HOST: rec_id 에 해당하는 녹음(WAV 또는 변환된 BDO1)을 찾아 청크로 회신. 없으면 total=0.
@@ -395,7 +392,7 @@ void dmr_rec_cleanup(){
 // 날짜 D 의 폴더는 (D+1일 00:30 KST) 이후 올린다. 기지가 꺼져 있었다면 켜진 뒤 첫 틱에 못 올린 이전 날짜를
 // 전부 올린다. 흐름: 빈 통화(2KB 미만) 정리 → WAV→Opus → 하루치 묶음 전송 → Central ACK → 로컬 삭제.
 // 삭제는 ACK 를 받은 뒤에만 한다. 처음에는 삭제하지 않고 로그만 남기는 시험 모드 —
-// <data>/modules/dmr/.delete_enabled 파일을 만들면 실제로 삭제한다.
+// <data>/modules/dmr/<기지>/.delete_enabled 파일을 만들면 실제로 삭제한다.
 static std::atomic<bool> g_day_busy{false};
 static std::mutex g_day_mtx;
 static std::map<std::string,uint32_t> g_expect;     // date8 → 보낸 파일 수
@@ -491,6 +488,7 @@ static void day_process(const std::string& ymd, int64_t now){
     { std::lock_guard<std::mutex> lk(g_day_mtx); g_expect[d8]=cnt; }
     // 3) 전송 (META → CHUNK* → DONE). 송신큐 보호용으로 청크마다 잠깐 쉰다.
     MpRArchMeta meta{}; memcpy(meta.date,d8.c_str(),8); meta.total_bytes=(uint32_t)body.size(); meta.count=cnt;
+    strncpy(meta.station, bewe_mod_store_station(), sizeof(meta.station)-1);   // 파일 소유 기지
     bool sent = bewe_mod_host_send("dmr", BEWE_MK_RARCH_META, &meta, sizeof(meta));
     constexpr size_t CHUNK=8192;
     for(size_t off=0; sent && off<body.size(); off+=CHUNK){
@@ -513,16 +511,6 @@ static void day_process(const std::string& ymd, int64_t now){
 static void day_worker(){
     const std::string base = store_dir();
     int64_t now = wall_ms();
-    // 0) 구 단일 폴더(rec/) 파일을 날짜 폴더로 옮긴다 (파일명의 rec_id → KST 날짜). 방금 쓴 것(10분 이내)은 건드리지 않는다.
-    for(auto& wn : list_names(rec_dir(), ".wav")){
-        unsigned long long rid = strtoull(wn.c_str()+4, nullptr, 10);
-        if(wn.compare(0,4,"dmr_")!=0 || rid==0) continue;
-        std::string from = rec_dir()+"/"+wn; struct stat st{};
-        if(stat(from.c_str(),&st)!=0 || now - (int64_t)st.st_mtime*1000 < 10*60*1000) continue;
-        std::string to = rec_day_dir_ms((int64_t)rid)+"/"+wn;
-        rename(from.c_str(), to.c_str());
-    }
-    rmdir(rec_dir().c_str());   // 비었을 때만 지워진다
     // 1) 날짜 폴더 (오래된 것부터)
     std::vector<std::string> days;
     if(DIR* dp=opendir(base.c_str())){ struct dirent* e; while((e=readdir(dp))) if(is_ymd(e->d_name)) days.push_back(e->d_name); closedir(dp); }

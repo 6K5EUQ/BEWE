@@ -1934,6 +1934,12 @@ static void arch_station_disp(const std::string& sid, char* out, size_t cap){
 
 // ── 통화 녹음(Opus) 영구 보관: ~/BEWE/modules/<mod>/<YYYY-MM-DD>/<기지>/<파일> ──
 // 일자 폴더는 KST. 지우지 않는다 (보관기간 없음 — 사용자 지시 2026-10-16).
+// 아카이브 meta.station (파일 소유 기지) → 표시명. 비면 접속 룸의 기지명.
+static void arch_meta_station(const char (&ms)[24], const std::string& room_sid, char* out, size_t cap){
+    char s[25]={}; memcpy(s, ms, 24);
+    arch_station_disp(s[0] ? std::string(s) : room_sid, out, cap);
+}
+
 static std::string rec_dir_for(const char* mod, const char* date8, const char* stn, bool create){
     const char* home = getenv("HOME");
     std::string dir = std::string(home?home:".") + "/BEWE/modules/" + mod;
@@ -2192,6 +2198,7 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         auto& rx = room->arch_rx[mod];
         rx = HostRoom::ArchRx{};                    // 이전 미완 수신 폐기
         memcpy(rx.date, date8, 9);
+        arch_meta_station(am->station, room->station_id, rx.stn, sizeof(rx.stn));
         rx.total = am->total_bytes; rx.raw = am->raw_bytes;
         if(rx.total > 256u*1024*1024) return;       // 폭주 방어 (256MB 상한)
         rx.buf.reserve(rx.total); rx.active = true;
@@ -2218,7 +2225,7 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
                           (uLong)body.size())==Z_OK && dlen==rx.raw) body.swap(out);
             else { printf("[ARCH] %s %s: inflate 실패 — 폐기\n", mod, rx.date); return; }
         }
-        char stn[24]; arch_station_disp(room->station_id, stn, sizeof(stn));
+        const char* stn = rx.stn;
         std::string path = module_archive_dir(mod, rx.date) + "/" + stn + ".jsonl";
         FILE* f = fopen(path.c_str(), "wb");        // 재push = 교체
         if(f){ size_t wr = fwrite(body.data(),1,body.size(),f); bool ok = (fclose(f)==0) && wr==body.size();
@@ -2234,6 +2241,7 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         auto& rx = room->rarch_rx[mod];
         rx = HostRoom::RArchRx{};
         memcpy(rx.date, date8, 9);
+        arch_meta_station(am->station, room->station_id, rx.stn, sizeof(rx.stn));
         rx.total = am->total_bytes; rx.count = am->count;
         if(rx.total > 256u*1024*1024 || rx.total < 8) return;   // 폭주 방어
         rx.buf.reserve(rx.total); rx.active = true;
@@ -2253,7 +2261,7 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         auto& rx = it->second;
         rx.active = false;
         std::string body; body.swap(rx.buf);
-        char stn[24]; arch_station_disp(room->station_id, stn, sizeof(stn));
+        const char* stn = rx.stn;
         uint32_t saved = 0; uint64_t bytes = 0; bool ok = false;
         if(body.size() == rx.total && body.size() >= 8 && memcmp(body.data(), "BRA1", 4)==0){
             uint32_t cnt; memcpy(&cnt, body.data()+4, 4);

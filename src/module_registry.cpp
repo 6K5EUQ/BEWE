@@ -5,6 +5,7 @@
 #endif
 #include "kst_time.hpp"     // 오늘 누적 디코드수 시드 (저장 JSONL = KST 일자)
 #include "login.hpp"
+#include "bewe_paths.hpp"
 #include <set>        // CH_ADD owner = login_get_id()
 #include <cstring>
 #include <cstdio>
@@ -57,6 +58,31 @@ void bewe_mod_set_broadcast(std::function<bool(const void*, uint32_t)> f){ g_bro
 
 static char g_my_station[24] = {};
 const char* bewe_mod_my_station(){ return g_my_station; }
+
+// ── 모듈 로컬 저장 기지 (data_dir/modules/<id>/<기지>/) ──
+static char g_store_station[24] = "LOCAL";
+void bewe_mod_set_store_station(const char* name){
+    size_t o=0;
+    for(const char* p=name; p && *p && o+1<sizeof(g_store_station); p++){
+        char c=*p;
+        bool ok=(c>='0'&&c<='9')||(c>='A'&&c<='Z')||(c>='a'&&c<='z')||c=='-';
+        g_store_station[o++] = ok ? c : '_';
+    }
+    if(o==0){ strcpy(g_store_station,"LOCAL"); return; }
+    g_store_station[o]=0;
+}
+const char* bewe_mod_store_station(){ return g_store_station; }
+std::string bewe_mod_store_dir(const char* id){
+    std::string root = BEWEPaths::data_dir() + "/modules";
+    std::string mdir = root + "/" + id, dir = mdir + "/" + g_store_station;
+    static std::mutex mk_mtx; static std::set<std::string> made;
+    std::lock_guard<std::mutex> lk(mk_mtx);
+    if(!made.count(dir)){
+        mkdir(root.c_str(),0755); mkdir(mdir.c_str(),0755); mkdir(dir.c_str(),0755);
+        made.insert(dir);
+    }
+    return dir;
+}
 
 // ── 모듈별 framework 상태 ──
 struct ModFw {
@@ -356,6 +382,7 @@ static void host_arch_push_file(std::string id, std::string path, std::string da
     }
     MpArchMeta meta{}; memcpy(meta.date, date8.c_str(), 8);
     meta.total_bytes=(uint32_t)wire.size(); meta.raw_bytes=raw;
+    strncpy(meta.station, g_store_station, sizeof(meta.station)-1);
     if(!bcast(id.c_str(), BEWE_MK_ARCH_META, &meta, sizeof(meta))){ g_arch_pushing=false; return; }
     constexpr size_t CHUNK = 8192;
     for(size_t off=0; off<wire.size(); off+=CHUNK){
@@ -373,8 +400,6 @@ static void host_arch_push_check(){
     static int64_t last=0; int64_t now=mod_now_ms();
     if(now-last < 60000) return; last=now;            // 1분 주기
     if(g_arch_pushing.load()) return;                 // 한 번에 한 파일
-    const char* home = getenv("HOME");
-    std::string base = home ? std::string(home) : std::string(".");
     time_t tnow = time(nullptr);
     // ACK 를 받는 모듈(on_arch_ack): 날짜 제한 없이 미push 파일 전부 + push 했는데 1시간 넘게 확인(.acked)이
     // 없는 파일을 다시 보낸다 (Central 재시작·구버전 Central 대비, 덮어쓰기라 안전). 확인 뒤 정리는 모듈이 한다.
@@ -383,7 +408,7 @@ static void host_arch_push_check(){
         char today[9]; snprintf(today,sizeof(today),"%04d%02d%02d",tv.tm_year+1900,tv.tm_mon+1,tv.tm_mday);
         for(auto& m : reg()){
             if(!m.on_arch_ack) continue;
-            std::string dir = base + "/BEWE/modules/" + m.id, pre = std::string(m.id) + "_";
+            std::string dir = bewe_mod_store_dir(m.id), pre = std::string(m.id) + "_";   // 현 기지 폴더만
             std::vector<std::string> names;
             if(DIR* dp=opendir(dir.c_str())){ struct dirent* e;
                 while((e=readdir(dp))){ std::string n=e->d_name;
@@ -408,7 +433,7 @@ static void host_arch_push_check(){
         char d[9]; snprintf(d,sizeof(d),"%04d%02d%02d",tv.tm_year+1900,tv.tm_mon+1,tv.tm_mday);
         for(auto& m : reg()){
             if(!m.target_modes || m.on_arch_ack) continue;   // ACK 모듈은 위에서 처리
-            std::string path = base + "/BEWE/modules/" + m.id + "/" + m.id + "_" + d + ".jsonl";
+            std::string path = bewe_mod_store_dir(m.id) + "/" + m.id + "_" + d + ".jsonl";
             FILE* f=fopen(path.c_str(),"rb"); if(!f) continue; fclose(f);
             FILE* mk=fopen((path+".pushed").c_str(),"rb"); if(mk){ fclose(mk); continue; }
             g_arch_pushing=true;
@@ -589,14 +614,12 @@ static long host_today_count_cached(const char* id, int ch, bool force=false){
     auto& e = cache[id];
     if(force || now - e.t >= 3000 || e.t==0){
         e.t = now;
-        const char* home = getenv("HOME");
-        std::string base = home ? std::string(home) : std::string(".");
         int64_t s = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count();
         struct tm tmv{}; KST::to_tm((time_t)s, tmv);
         char d[9]; snprintf(d,sizeof(d),"%04d%02d%02d",tmv.tm_year+1900,tmv.tm_mon+1,tmv.tm_mday);
         if(strncmp(e.date,d,8)!=0){ memcpy(e.date,d,9); e.off=0; e.cnt.fill(0); }  // KST 자정 → 새 파일
-        std::string path = base + "/BEWE/modules/" + id + "/" + id + "_" + d + ".jsonl";
+        std::string path = bewe_mod_store_dir(id) + "/" + id + "_" + d + ".jsonl";
         FILE* f = fopen(path.c_str(),"rb");
         if(!f){ e.off=0; e.cnt.fill(0); }                    // 파일 없음/삭제 — 기존 동작과 동일하게 0
         else {

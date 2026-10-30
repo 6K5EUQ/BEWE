@@ -225,9 +225,10 @@ struct __attribute__((packed)) MpRecv     { uint8_t on; };
 // req_id: kind==2 일 때 HFETCH.gen 에코 (클라 세대 매칭 → 옛 날짜의 늦게 온 스트림 폐기). 그 외 0.
 struct __attribute__((packed)) MpHistMeta { uint32_t total_bytes; uint32_t raw_bytes; uint32_t stream_kind; uint32_t req_id; };
 // ── 과거 데이터 아카이브 (HOST 00시 push + JOIN 과거 조회) ──
-struct __attribute__((packed)) MpArchMeta { char date[9]; uint8_t _r[3]; uint32_t total_bytes; uint32_t raw_bytes; }; // date="YYYYMMDD"
+// station = 파일 소유 기지 (HOST 로컬 저장 폴더명). Central 은 접속 룸이 아니라 이 이름으로 저장.
+struct __attribute__((packed)) MpArchMeta { char date[9]; uint8_t _r[3]; uint32_t total_bytes; uint32_t raw_bytes; char station[24]; }; // date="YYYYMMDD"
 // 통화 녹음 하루치 묶음: 본문 = ("BRA1"[4] u32 count) 뒤에 (u8 namelen, name, u32 size, 데이터)*count. date="YYYYMMDD"(KST)
-struct __attribute__((packed)) MpRArchMeta { char date[9]; uint8_t _r[3]; uint32_t total_bytes; uint32_t count; };
+struct __attribute__((packed)) MpRArchMeta { char date[9]; uint8_t _r[3]; uint32_t total_bytes; uint32_t count; char station[24]; };
 // what: 0=JSONL 아카이브(ARCH_DONE 응답) 1=녹음 묶음(RARCH_DONE 응답). ok=1 저장 성공. count=저장한 파일 수(JSONL 은 1)
 struct __attribute__((packed)) MpArchAck  { char date[9]; uint8_t what; uint8_t ok; uint8_t _r; uint32_t count; uint32_t bytes; };
 struct __attribute__((packed)) MpHistDate { char date[9]; uint8_t stations; uint8_t _r[2]; uint32_t bytes; };        // 날짜별 보유 요약

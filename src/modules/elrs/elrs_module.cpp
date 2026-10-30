@@ -116,7 +116,7 @@ void append_log(const ElrsRecord& m){
 }
 
 // ── 일 단위 JSONL 아카이브 ────────────────────────────────────────────────
-static std::string store_dir(){ return BEWEPaths::data_dir() + "/modules/elrs"; }
+static std::string store_dir(){ return bewe_mod_store_dir("elrs"); }   // modules/elrs/<기지>
 static std::string store_path(int64_t t_ms){
     struct tm tmv; KST::to_tm((time_t)(t_ms/1000), tmv);
     char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
@@ -125,9 +125,8 @@ static std::string store_path(int64_t t_ms){
 void store_append(const ElrsRecord& m){
     // 핸들 캐시: 레코드마다 mkdir/fopen/fclose 하지 않고 열어 둔 채 날짜 롤오버 때만 reopen.
     // 다중 DM_NONE 워커가 동시 호출 가능 → mutex 필수. fflush 로 동일프로세스 read 가시성 유지.
-    static std::mutex fmtx; static FILE* f=nullptr; static std::string cur_path; static bool dir_made=false;
+    static std::mutex fmtx; static FILE* f=nullptr; static std::string cur_path;
     std::lock_guard<std::mutex> lk(fmtx);
-    if(!dir_made){ mkdir((BEWEPaths::data_dir()+"/modules").c_str(),0755); mkdir(store_dir().c_str(),0755); dir_made=true; }
     std::string p=store_path(m.t_ms);
     if(f && p!=cur_path){ fclose(f); f=nullptr; }
     if(!f){ f=fopen(p.c_str(),"ab"); if(!f) return; cur_path=p; }
