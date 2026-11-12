@@ -683,11 +683,12 @@ void NetServer::send_audio(uint32_t op_mask, uint8_t ch_idx, int8_t pan,
 
 
 // ── Broadcast FFT meta (입력 크기) ────────────────────────────────────────
-void NetServer::broadcast_fft_meta(int fft_size, int fft_input_size){
+void NetServer::broadcast_fft_meta(int fft_size, int fft_input_size, int time_average){
     if(bcast_pause_.load(std::memory_order_relaxed)) return;
     PktFftMeta m{};
     m.fft_input_size = (uint32_t)fft_input_size;
     m.fft_size       = (uint32_t)fft_size;
+    m.time_average   = (uint32_t)time_average;
     auto pkt = make_packet(PacketType::FFT_META, &m, sizeof(m));
     if(cb.on_relay_broadcast && has_relay())
         cb.on_relay_broadcast(pkt.data(), pkt.size(), false);

@@ -1,3 +1,4 @@
+#include <cstddef>
 #include "net_client.hpp"
 #include "bewe_paths.hpp"
 #include "login.hpp"
@@ -337,10 +338,12 @@ void NetClient::handle_packet(PacketType type,
     case PacketType::FFT_META: {
         // HOST 의 실제 입력 FFT 크기 (pad 역산 불가한 헤드리스 HOST 대응).
         // 첫 FFT_META 가 오기 전까지는 0 → 수신측이 /FFT_PAD_FACTOR 로 폴백.
-        if(len < sizeof(PktFftMeta)) break;
+        if(len < offsetof(PktFftMeta, time_average)) break;   // 구 HOST = 8B
         auto* mm = reinterpret_cast<const PktFftMeta*>(payload);
         if(mm->fft_input_size > 0 && mm->fft_size > 0)
             host_fft_input_size.store(mm->fft_input_size, std::memory_order_relaxed);
+        if(len >= sizeof(PktFftMeta) && mm->time_average > 0)
+            host_time_average.store(mm->time_average, std::memory_order_relaxed);
         break;
     }
 
@@ -407,6 +410,7 @@ void NetClient::handle_packet(PacketType type,
         frm.sr        = fh->sample_rate;
         frm.fft_sz    = real_fft_size;
         frm.fft_input_size = fis;   // 0 = FFT_META 미수신 → 수신측이 /FFT_PAD_FACTOR 로 폴백
+        frm.time_average   = host_time_average.load(std::memory_order_relaxed);
         frm.pmin      = fh->power_min;
         frm.pmax      = fh->power_max;
         frm.wall_time = fh->wall_time;

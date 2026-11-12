@@ -149,7 +149,8 @@ std::string FFTViewer::do_region_save_work(){
         int ntaps = std::max(31, decim * 8 + 1);
         if(ntaps % 2 == 0) ntaps++;              // 홀수 탭 유지
         ntaps = std::min(ntaps, 1023);           // 상한 제한
-        double cutoff_norm = 0.45 / decim;
+        // exact_decim 이 약수를 고르면 out_sr 가 선택 폭보다 넓을 수 있다 — 통과대역은 선택 폭까지만.
+        double cutoff_norm = std::min(0.45 / decim, 0.5 * (double)bw_hz / (double)sr);
         double beta = 8.0;                       // ~58dB stopband
         fir_taps  = make_kaiser_lpf(ntaps, cutoff_norm, beta);
         fir_state.assign((ntaps - 1) * 2, 0.0f); // 지연 라인 초기화 (I,Q 쌍)

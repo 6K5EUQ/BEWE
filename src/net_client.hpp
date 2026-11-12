@@ -119,11 +119,13 @@ public:
         int64_t  iq_write_sample = 0;   // HOST IQ 좌표 (region_save용)
         int64_t  iq_total_samples = 0;  // HOST 롤링 버퍼 용량
         uint32_t fft_input_size = 0;    // HOST 실제 입력 FFT 크기 (0 = FFT_META 미수신, pad 역산 폴백)
+        uint32_t time_average = 0;      // HOST 행당 FFT 평균 횟수 (0 = 구 HOST, 미수신)
     };
 
     std::atomic<int>     fft_seq{0};   // incremented each new buffered frame
     // HOST 가 FFT_META 로 알려준 실제 입력 FFT 크기 (0 = 미수신 → pad 역산 폴백)
     std::atomic<uint32_t> host_fft_input_size{0};
+    std::atomic<uint32_t> host_time_average{0};
 
     // Buffer queue: recv thread enqueues, UI dequeues after DISPLAY_DELAY_US
     static constexpr int64_t DISPLAY_DELAY_US = 50'000;  // 50ms

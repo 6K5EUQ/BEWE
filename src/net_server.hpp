@@ -252,7 +252,7 @@ public:
 
     // FFT 입력 크기 메타 → 전 클라이언트. PktFftFrame 은 크기가 동결(구 JOIN 호환)이라
     // 별도 패킷으로 보낸다. auth 직후 + fft_size 변경 시 + 1초 주기(재동기 보험).
-    void broadcast_fft_meta(int fft_size, int fft_input_size);
+    void broadcast_fft_meta(int fft_size, int fft_input_size, int time_average);
 
     // Channel state → all clients
     // periodic=true: 메인루프 10Hz 주기 호출 전용 — 내용 불변 시 1Hz 감속 +

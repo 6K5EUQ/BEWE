@@ -2497,7 +2497,7 @@ void run_cli_host(){
             bool force = v.net_srv->fftmeta_force_.exchange(false, std::memory_order_relaxed);
             if(force || clk::now() - fm_last >= std::chrono::seconds(1)){
                 fm_last = clk::now();
-                v.net_srv->broadcast_fft_meta(v.fft_size, v.fft_input_size);
+                v.net_srv->broadcast_fft_meta(v.fft_size, v.fft_input_size, v.time_average);
             }
         }
 

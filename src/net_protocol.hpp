@@ -330,6 +330,9 @@ static_assert(sizeof(PktFftFrame) == 48, "PktFftFrame wire size is frozen at 48B
 struct __attribute__((packed)) PktFftMeta {
     uint32_t fft_input_size;   // 실제 입력 샘플 수 (윈도우 길이)
     uint32_t fft_size;         // padded 크기 (검증용 — 불일치 시 JOIN 이 무시)
+    // 이하 뒤에 덧붙인 필드 — 구 HOST 는 8B 만 보낸다(수신측은 len 으로 판별),
+    // 구 JOIN 은 앞 8B 만 읽는다.
+    uint32_t time_average;     // 행당 FFT 평균 횟수 (JOIN 행레이트 = sr/fft_input_size/time_average)
 };
 
 // ── AUDIO_FRAME ───────────────────────────────────────────────────────────

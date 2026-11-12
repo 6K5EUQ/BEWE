@@ -3368,6 +3368,10 @@ void run_streaming_viewer(){
             }
             // 영역 IQ 요청 결과 > record/iq에 저장됨, rec_iq_files에 추가 + .info 생성
             if(is_region_iq){
+                // 길이 = 실제 데이터 (ci16 IQ 4B/샘플). req_time_* 는 HOST wall_time(초) 라 ±1 s 잘린다.
+                struct stat rst{};
+                if(rgn_sr > 0 && stat(path.c_str(), &rst) == 0 && rst.st_size > 0)
+                    rgn_dur_sec = (double)rst.st_size / 4.0 / (double)rgn_sr;
                 // .info 자동 생성 (HOST가 region_save에서 만드는 것과 동일 정책)
                 write_default_info_file(path, "Region IQ",
                     rgn_cf_mhz, rgn_bw_khz, rgn_dur_sec, "",
@@ -4249,6 +4253,8 @@ void run_streaming_viewer(){
                 v.fft_input_size = (frm.fft_input_size > 0)
                                      ? (int)frm.fft_input_size
                                      : fsz / FFT_PAD_FACTOR;
+                // 행 시간 = HOST time_average 기준 — 기본값(200)으로 두면 Duration·시간축이 절반으로 나온다.
+                if(frm.time_average > 0) v.time_average = (int)frm.time_average;
                 v.header.center_frequency = frm.cf_hz;
                 v.header.sample_rate      = frm.sr;
                 v.header.power_min        = frm.pmin;

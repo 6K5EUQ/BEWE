@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <algorithm>
 #include <string>
 #include <ctime>
 
@@ -26,11 +27,14 @@ namespace SigMF {
 // Decimation factor for an output that is stored as an integer sample rate.
 // sr / decim must be exact, or the written core:sample_rate is truncated
 // (250 kHz / 29 = 8620.69 stored as 8620, -80 ppm on the time axis).
-// Returns the largest divisor of sr in [2, want]; if there is none, want itself
-// (old behaviour), so callers never lose the decimation they asked for.
+// Returns the largest divisor of sr in [ceil(want*3/4), want]; if there is none,
+// want itself, so the output never grows more than 4/3 wider than asked.
+// (A measured sr such as 61439987 = 7 x 8777141 has no divisor near want, and an
+// unbounded search fell to 7 — a 49 kHz region came out 8.78 MHz wide.)
 inline uint32_t exact_decim(uint32_t sr, uint32_t want){
     if(want < 2 || sr == 0) return want;
-    for(uint32_t d = want; d >= 2; d--) if(sr % d == 0) return d;
+    uint32_t lo = std::max<uint32_t>(2, (want * 3 + 3) / 4);
+    for(uint32_t d = want; d >= lo; d--) if(sr % d == 0) return d;
     return want;
 }
 
