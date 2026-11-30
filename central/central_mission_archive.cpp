@@ -9,6 +9,7 @@
 #include "../src/net_protocol.hpp"
 #include "../src/sigmf.hpp"
 #include "../src/long_waterfall.hpp"   // build_hist_filename_finalize
+#include "cold_store.hpp"
 #include <zstd.h>                      // HIST v4 블록 압축/해제
 #include <cstdio>
 #include <cstring>
@@ -371,6 +372,8 @@ void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room
 
     std::string fullpath = dir + "/" + fname;
 
+    // HOST(mux) 와 JOIN(LOCAL Upload) 스레드가 같은 map 을 쓴다
+    std::lock_guard<std::mutex> xlk(room->mission_xfers_mtx);
     // 기존 transfer 있으면 닫음 (id 충돌 → 이전 transfer 폐기)
     auto it = room->mission_xfers.find(m->transfer_id);
     if(it != room->mission_xfers.end() && it->second.fp){
@@ -380,8 +383,14 @@ void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room
 
     // mode==1(append) 일 때 + 기존 파일 있으면 append, 없으면 new
     // mode==0(replace) 일 때 truncate
-    const char* fmode = (m->mode == 1) ? "ab" : "wb";
-    FILE* fp = fopen(fullpath.c_str(), fmode);
+    // 압축 보관본(.zst)만 남은 이름: 이어쓰기면 먼저 풀어 두고, 교체면 옛 압축본을 버린다.
+    FILE* fp = nullptr;
+    if(m->mode == 1){
+        fp = cold::open_append(fullpath);
+    } else {
+        unlink((fullpath + cold::ZST).c_str());
+        fp = fopen(fullpath.c_str(), "wb");
+    }
     if(!fp){
         printf("[Central][Archive] PUSH_META fopen FAIL '%s' errno=%d (%s)\n",
                fullpath.c_str(), errno, strerror(errno));
@@ -424,6 +433,7 @@ void CentralServer::handle_mission_file_push_data(std::shared_ptr<HostRoom> room
         return;
     }
 
+    std::unique_lock<std::mutex> xlk(room->mission_xfers_mtx);
     auto it = room->mission_xfers.find(d->transfer_id);
     if(it == room->mission_xfers.end() || !it->second.fp){
         printf("[Central][Archive] PUSH_DATA unknown xfer=%u (no META)\n", d->transfer_id);
@@ -468,6 +478,7 @@ void CentralServer::handle_mission_file_push_data(std::shared_ptr<HostRoom> room
         const bool is_hist = (xf.key.subdir == MFS_HIST);
         const std::string merged_src = xf.archive_path;
         room->mission_xfers.erase(it);
+        xlk.unlock();
         if(is_hist && !merged_src.empty()) merge_hist_segment(merged_src);
         return;
     }
@@ -515,6 +526,14 @@ void CentralServer::handle_mission_file_list_req(std::shared_ptr<HostRoom> room,
             if(!ent->d_name || ent->d_name[0] == '.') continue;
             // stale-LIVE finalize 시 이름이 바뀌므로 소유권 있는 문자열로 받는다.
             std::string nm = ent->d_name;
+            // 압축 보관본(<원본>.zst)은 원본 이름·크기로 싣는다. 평문이 있으면 그쪽만.
+            std::string logical;
+            const bool zst = cold::strip_zst(nm, logical);
+            if(zst){
+                struct stat pst;
+                if(stat((dir + "/" + logical).c_str(), &pst) == 0) continue;
+                nm = logical;
+            }
             const char* n = nm.c_str();
             // sidecar(.info / .sigmf-meta) 는 list에서 제외
             size_t nlen = nm.size();
@@ -522,14 +541,19 @@ void CentralServer::handle_mission_file_list_req(std::shared_ptr<HostRoom> room,
             if(nlen >= 11 && strcmp(n + nlen - 11, ".sigmf-meta") == 0) continue;
             std::string full = dir + "/" + n;
             struct stat st;
-            if(stat(full.c_str(), &st) != 0) continue;
+            if(stat((zst ? full + cold::ZST : full).c_str(), &st) != 0) continue;
             if(!S_ISREG(st.st_mode)) continue;
+            if(zst){
+                uint64_t lsz = 0;
+                if(!cold::zst_content_size(full + cold::ZST, lsz)) continue;
+                st.st_size = (off_t)lsz;
+            }
             // Stale -LIVE.bewehist: mtime 이 STALE_LIVE_SEC 이상 안 변경됐으면 host stream
             // 이 끊긴 것으로 판단. 예전엔 unlink 했으나 HIST 는 Central 이 유일본이라
             // (HOST 는 업로드 후 로컬을 지운다) 삭제하면 그 시간대 기록이 영구 소실된다.
             // → HOST 의 finalize_stale_live_in_dir() 과 동일하게 mtime 을 종료시각으로 삼아
             //   -HHMM 이름으로 rename 한다. 끊긴 시점까지의 데이터는 유효하다.
-            if(strstr(n, "-LIVE.bewehist")){
+            if(!zst && strstr(n, "-LIVE.bewehist")){
                 time_t now = time(nullptr);
                 if(st.st_mtime + STALE_LIVE_SEC < now){
                     std::string fin = LongWaterfall::build_hist_filename_finalize(
@@ -844,8 +868,8 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
     std::string dir = archive_dir(station, r->key.year, code, r->key.subdir);
     if(dir.empty()) return;
     std::string full = dir + "/" + fname;
-    FILE* fp = fopen(full.c_str(), "rb");
-    if(!fp){
+    cold::Reader rd;   // 압축 보관본(.zst)이면 풀어서 원본 바이트·크기로 보낸다
+    if(!rd.open(full)){
         printf("[Central][Archive] DL_REQ open FAIL %s errno=%d\n", full.c_str(), errno);
         // 빈 응답 (chunk_bytes=0, is_first=1, is_last=1) → caller가 실패 인지
         PktMissionFileDlData head{};
@@ -857,10 +881,21 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
         requester->enqueue_ctrl(bewe.data(), bewe.size());
         return;
     }
-    fseeko(fp, 0, SEEK_END); uint64_t total = (uint64_t)ftello(fp);
+    uint64_t total = rd.size();
     uint64_t start = r->start_offset;
     if(start > total) start = total;
-    fseeko(fp, (off_t)start, SEEK_SET);
+    if(start < total && !rd.skip(start)){
+        printf("[Central][Archive] DL_REQ seek FAIL %s start=%lu\n", full.c_str(), (unsigned long)start);
+        // 열기 실패와 같은 빈 응답 — JOIN 이 무한 대기하지 않게
+        PktMissionFileDlData head{};
+        head.key = r->key;
+        head.is_first = 1; head.is_last = 1;
+        head.total_bytes = 0; head.offset = 0; head.chunk_bytes = 0;
+        auto bewe = CentralServer::make_bewe_packet(
+            BEWE_TYPE_MISSION_FILE_DL_DATA, &head, sizeof(head));
+        requester->enqueue_ctrl(bewe.data(), bewe.size());
+        return;
+    }
 
     // sidecar(.sigmf-meta/.info) — start==0(처음부터 받기) 일 때만 동봉. resume 시엔 이미 받았다고 간주.
     char info[1024] = {};
@@ -880,7 +915,6 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
         auto bewe = CentralServer::make_bewe_packet(
             BEWE_TYPE_MISSION_FILE_DL_DATA, &head, sizeof(head));
         requester->enqueue_ctrl(bewe.data(), bewe.size());
-        fclose(fp);
         printf("[Central][Archive] DL_REQ %s up-to-date (start=%lu total=%lu)\n",
                full.c_str(), (unsigned long)start, (unsigned long)total);
         return;
@@ -906,7 +940,12 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
         bewe[4] = BEWE_TYPE_MISSION_FILE_DL_DATA;
         memcpy(bewe.data()+5, &pkt_plen, 4);
         memcpy(bewe.data()+BEWE_HDR_SIZE, &head, sizeof(head));
-        size_t got = fread(bewe.data()+BEWE_HDR_SIZE+sizeof(head), 1, want, fp);
+        size_t got = 0;
+        while(got < want){
+            size_t g = rd.read(bewe.data()+BEWE_HDR_SIZE+sizeof(head)+got, want - got);
+            if(g == 0) break;
+            got += g;
+        }
         if(got != want){
             printf("[Central][Archive] DL_REQ read short off=%lu want=%u got=%zu\n",
                    (unsigned long)off, want, got);
@@ -916,7 +955,7 @@ void CentralServer::handle_mission_file_dl_req(std::shared_ptr<HostRoom> room,
         off += want;
         first = false;
     }
-    fclose(fp);
+    rd.close();
     printf("[Central][Archive] DL_REQ done %s start=%lu sent=%lu total=%lu\n",
            full.c_str(), (unsigned long)start, (unsigned long)(off - start),
            (unsigned long)total);
@@ -940,7 +979,7 @@ void CentralServer::handle_mission_file_delete(std::shared_ptr<HostRoom> room,
     std::string dir = archive_dir(station, r->key.year, code, r->key.subdir);
     if(dir.empty()) return;
     std::string full = dir + "/" + fname;
-    int rc1 = unlink(full.c_str());
+    int rc1 = cold::remove(full);   // 평문 + 압축 보관본(.zst)
     int rc2 = unlink(SigMF::sidecar_path(full).c_str());
     printf("[Central][Archive] DELETE %s (file=%d info=%d)\n", full.c_str(), rc1, rc2);
 }
@@ -1194,7 +1233,7 @@ void CentralServer::archive_hist_on_fft(std::shared_ptr<HostRoom> room,
 }
 
 void CentralServer::archive_hist_on_live_stop(std::shared_ptr<HostRoom> room,
-                                               const PktLwfLiveStop& stop){
+                                               const PktLwfLiveStop& stop, bool keep_short){
     char fname[65]={}; memcpy(fname, stop.filename, 64); fname[64]=0;
     auto it = room->hist_streams.find(fname);
     if(it == room->hist_streams.end()) return;
@@ -1209,7 +1248,7 @@ void CentralServer::archive_hist_on_live_stop(std::shared_ptr<HostRoom> room,
     //      추가 rotate 로 정각 직후 몇십 초 만에 닫힌 파일(실측 12~77초, 예 0000-0001).
     //      종전엔 rows==0 만 잡아 몇백KB~2MB 조각이 finalize 되어 남았다.
     //  수명(open→close) 기준이라 분 경계를 넘겨 닫혀도 잡힌다. 정상 세그먼트는 수십 분+.
-    bool short_stub =
+    bool short_stub = !keep_short &&
         LongWaterfall::hist_is_short_stub(it->second.start_utc, (uint64_t)time(nullptr));
     if(it->second.rows_written == 0 || short_stub){
         printf("[Central][Archive] HIST discard %s %s (%u rows)\n",
@@ -1262,6 +1301,31 @@ void CentralServer::archive_hist_on_live_stop(std::shared_ptr<HostRoom> room,
     if(!fin_path.empty() && getenv("BEWE_HIST_COMPRESS"))
         hist_compress_enqueue(fin_path);
     room->hist_streams.erase(it);
+}
+
+void CentralServer::archive_close_room(std::shared_ptr<HostRoom> room){
+    // HIST: 정상 LIVE_STOP 과 같은 경로로 flush·close·finalize (0행만 버린다).
+    std::vector<std::string> keys;
+    for(auto& kv : room->hist_streams) keys.push_back(kv.first);
+    for(auto& k : keys){
+        PktLwfLiveStop stop{};
+        strncpy(stop.filename, k.c_str(), sizeof(stop.filename)-1);
+        archive_hist_on_live_stop(room, stop, /*keep_short=*/true);
+    }
+    for(auto& kv : room->hist_streams) if(kv.second.fp){ fclose(kv.second.fp); kv.second.fp = nullptr; }
+    room->hist_streams.clear();
+    // 미완 push: fd 만 닫는다. 받은 만큼은 디스크에 남기고(HOST 가 재전송하면 교체/이어쓰기),
+    // ACK 는 보내지 않는다 — HOST 는 ACK 를 못 받았으니 로컬 원본을 지우지 않는다.
+    std::lock_guard<std::mutex> xlk(room->mission_xfers_mtx);
+    for(auto& kv : room->mission_xfers){
+        if(!kv.second.fp) continue;
+        fflush(kv.second.fp);
+        fclose(kv.second.fp);
+        kv.second.fp = nullptr;
+        printf("[Central][Archive] PUSH aborted on room close xfer=%u %s (%lu bytes)\n",
+               kv.first, kv.second.archive_path.c_str(), (unsigned long)kv.second.written_bytes);
+    }
+    room->mission_xfers.clear();
 }
 
 // ── MISSION_SYNC.active shadow ───────────────────────────────────────────
@@ -1530,3 +1594,6 @@ void CentralServer::merge_hist_segment(const std::string& seg_path){
 
     if(getenv("BEWE_HIST_COMPRESS")) hist_compress_enqueue(merged);
 }
+
+// cold_store.cpp 의 옛 v3 HIST 일괄 압축용 (hist_compress_enqueue 는 이 파일 내부 전용)
+void cold_hist_compress_enqueue(const std::string& path){ hist_compress_enqueue(path); }

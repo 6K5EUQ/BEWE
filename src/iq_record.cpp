@@ -4,6 +4,7 @@
 #include "mission_push.hpp"
 #include "kst_time.hpp"
 #include "sigmf.hpp"
+#include "ring_scale.hpp"
 #include <ctime>
 #include <algorithm>
 #include <chrono>
@@ -297,26 +298,67 @@ void FFTViewer::rec_worker(){
         return (int16_t)(std::max(-1.0f,std::min(1.0f,v))*32767.0f);
     };
 
-    const float inv_scale=1.0f/hw.iq_scale;  // ÷ → ×
+    // ring 실제 풀스케일로 정규화 (hw.iq_scale 은 RTL/Pluto 에서 ring 과 16배 어긋난다 — ring_scale.hpp)
+    const float inv_scale=1.0f/ring_full_scale(hw);  // ÷ → ×
+    // 전대역 예약 녹음(decim 1, 믹서 오프셋 0): 혼합·평균 없이 int16 → int16 스케일만
+    const bool passthru = (decim==1) && (rec_ch<0 || off==0.f);
+    const float pass_k = 32767.0f*inv_scale;
+    // 리더가 ring 절반 이상 뒤처지면 곧 덮어쓰인 샘플을 읽게 된다 → 앞으로 점프하고 버린 양을 센다
+    // 점프 후 남길 양은 판정 기준(capacity/2)보다 작아야 한다 — 고SR(122.88M)에서 20ms 가 기준을 넘으면 매번 다시 점프
+    const size_t keep = std::min(ring_keep_after_lag(msr, hw.burst_samples), (size_t)(IQ_RING_CAPACITY/4));
+    uint64_t dropped=0; bool overrun=false;
     while(!rec_stop.load(std::memory_order_relaxed) && !sdr_stream_error.load()){
         size_t wp=ring_wp.load(std::memory_order_acquire);
         size_t rp=rec_rp.load(std::memory_order_relaxed);
         if(rp==wp){ std::this_thread::sleep_for(std::chrono::milliseconds(5)); continue; }
-        size_t avail=std::min((wp-rp)&IQ_RING_MASK,(size_t)65536);
-        for(size_t s=0;s<avail;s++){
-            size_t pos=(rp+s)&IQ_RING_MASK;
-            float si=ring[pos*2]*inv_scale, sq=ring[pos*2+1]*inv_scale;
-            float mi,mq; osc.mix(si,sq,mi,mq);
-            ai+=mi; aq+=mq; cnt++;
-            if(cnt>=(int)decim){
-                wav.push(c16((float)(ai/cnt)),c16((float)(aq/cnt)));
-                rec_frames.fetch_add(1);
-                ai=aq=0; cnt=0;
+        size_t lag=(wp-rp)&IQ_RING_MASK;
+        if(lag>IQ_RING_CAPACITY/2){
+            size_t nrp=(wp-keep)&IQ_RING_MASK;
+            dropped+=(nrp-rp)&IQ_RING_MASK;
+            if(!overrun) bewe_log_push(0,"REC IQ overrun: reader %zu samples behind - skipped (dropped total %llu)\n",
+                                       lag,(unsigned long long)dropped);
+            overrun=true;
+            rp=nrp; rec_rp.store(rp,std::memory_order_release);
+            ai=aq=0; cnt=0;
+            lag=(wp-rp)&IQ_RING_MASK;
+        } else overrun=false;
+        size_t avail=std::min(lag,(size_t)65536);
+        uint64_t nout=0;
+        if(passthru){
+            const size_t p1=std::min(avail,IQ_RING_CAPACITY-rp);   // ring 끝에서 끊어 두 구간
+            for(int part=0;part<2;part++){
+                const size_t b=part?0:rp, n=part?avail-p1:p1;
+                if(!n) continue;
+                const int16_t* src=&ring[b*2];
+                const size_t o=wav.buf.size();
+                wav.buf.resize(o+n*2);
+                int16_t* dst=wav.buf.data()+o;
+                for(size_t k=0;k<n*2;k++){
+                    float x=src[k]*pass_k;
+                    x=x<-32767.f?-32767.f:(x>32767.f?32767.f:x);
+                    dst[k]=(int16_t)x;
+                }
+                wav.num_samples+=n; nout+=n;
+                if(wav.buf.size()>=WAVWriter::BUF_FRAMES*2) wav.flush();
+            }
+        } else {
+            for(size_t s=0;s<avail;s++){
+                size_t pos=(rp+s)&IQ_RING_MASK;
+                float si=ring[pos*2]*inv_scale, sq=ring[pos*2+1]*inv_scale;
+                float mi,mq; osc.mix(si,sq,mi,mq);
+                ai+=mi; aq+=mq; cnt++;
+                if(cnt>=(int)decim){
+                    wav.push(c16((float)(ai/cnt)),c16((float)(aq/cnt)));
+                    nout++;
+                    ai=aq=0; cnt=0;
+                }
             }
         }
+        if(nout) rec_frames.fetch_add(nout,std::memory_order_relaxed);
         rec_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release);
     }
     wav.close();
+    if(dropped) bewe_log_push(0,"REC IQ: %llu samples dropped by overrun\n",(unsigned long long)dropped);
     bewe_log("REC IQ done: %llu frames → %s\n",(unsigned long long)rec_frames.load(),rec_filename.c_str());
 
     // .info Duration 갱신
@@ -614,6 +656,8 @@ void FFTViewer::start_iq_rec(int ch_idx){
         actual_inter=header.sample_rate/cap_decim;
     }
     ch.iq_rec_sr=actual_inter;
+    // demod/iq_only 경로는 hw.iq_scale 로 정규화한 값을 넘긴다 — 녹음은 ring 실제 풀스케일 기준
+    ch.iq_rec_gain = hw.iq_scale / ring_full_scale(hw);
 
     time_t t=time(nullptr); struct tm tm2; KST::to_tm(t,tm2);
     char fn[512];

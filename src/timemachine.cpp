@@ -1,6 +1,7 @@
 #include "fft_viewer.hpp"
 #include "bewe_paths.hpp"
 #include "long_waterfall.hpp"
+#include "ring_scale.hpp"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -124,9 +125,12 @@ void FFTViewer::tm_iq_writer_loop(){
             recycle(std::move(ck.data));
             continue;
         }
-        // SC16_Q11 → ×16 스케일링: ±2048 → ±32768 (URH 풀스케일 정규화)
+        // ring 풀스케일 → ±32768 (URH 풀스케일 정규화). ring 이 ±2048 인 백엔드
+        // (BladeRF SC16/RTL/Kraken) 는 ×16, 이미 ±32768 인 Pluto 는 그대로 (×16 하면 포화).
+        const int tm_mul = std::max(1, (int)lrintf(32768.f / ring_full_scale(hw)));
+        if(tm_mul != 1)
         for(size_t i=0;i<ck.data.size();i++){
-            int32_t v=(int32_t)ck.data[i]*16;
+            int32_t v=(int32_t)ck.data[i]*tm_mul;
             ck.data[i]=(int16_t)std::max(-32768,std::min(32767,v));
         }
         int n=(int)(ck.data.size()/2);

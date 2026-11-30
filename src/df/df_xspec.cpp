@@ -1,6 +1,7 @@
 #include "df_xspec.hpp"
 
 #include <fftw3.h>
+#include "../fftw_lock.hpp"   // header-only — df/ 단독 링크 유지
 #include <cmath>
 #include <mutex>
 #include <algorithm>
@@ -10,14 +11,13 @@ namespace df {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
 
-// FFTW 플랜 생성은 스레드 안전하지 않다. BEWE 본체도 같은 이유로 자체 뮤텍스를
-// 쓴다. 여기서 그쪽 헬퍼를 부르지 않는 건 df/ 를 단독으로 링크해 테스트할 수
-// 있게 유지하려는 것 — 대신 프로세스에 이미 로드된 wisdom 은 그대로 쓴다
+// FFTW 플랜 생성은 스레드 안전하지 않다 — 프로세스 전역 락(fftw_lock.hpp,
+// header-only)을 쓴다. bewe_fft_plan 을 부르지 않는 건 df/ 를 단독으로 링크해
+// 테스트할 수 있게 유지하려는 것 — 대신 프로세스에 이미 로드된 wisdom 은 그대로 쓴다
 // (같은 크기 8192 를 BEWE 스펙트럼 경로가 이미 학습해 둔다).
-std::mutex g_plan_mtx;
 
 fftwf_plan make_plan(int n, fftwf_complex* in, fftwf_complex* out){
-    std::lock_guard<std::mutex> lk(g_plan_mtx);
+    std::lock_guard<std::mutex> lk(bewe_fftw_mutex());
     if(fftwf_plan p = fftwf_plan_dft_1d(n, in, out, FFTW_FORWARD,
                                         FFTW_WISDOM_ONLY | FFTW_MEASURE))
         return p;
@@ -28,7 +28,7 @@ fftwf_plan make_plan(int n, fftwf_complex* in, fftwf_complex* out){
 XSpec::~XSpec(){ destroy_plan(); }
 
 void XSpec::destroy_plan(){
-    std::lock_guard<std::mutex> lk(g_plan_mtx);
+    std::lock_guard<std::mutex> lk(bewe_fftw_mutex());
     if(plan_){ fftwf_destroy_plan((fftwf_plan)plan_); plan_ = nullptr; }
     if(fft_in_){  fftwf_free((fftwf_complex*)fft_in_);  fft_in_  = nullptr; }
     if(fft_out_){ fftwf_free((fftwf_complex*)fft_out_); fft_out_ = nullptr; }

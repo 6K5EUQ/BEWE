@@ -1,6 +1,7 @@
 #include "sat_trim.hpp"
 #include "sigmf.hpp"
 #include <fftw3.h>
+#include "fftw_lock.hpp"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -48,7 +49,7 @@ Result trim(const std::string& path, const std::function<double(double)>& dop_fn
     for(int i = 0; i < N; i++) win[i] = 0.5f - 0.5f*cosf(2.f*(float)M_PI*i/(N-1));
     fftwf_complex* in  = fftwf_alloc_complex(N);
     fftwf_complex* out = fftwf_alloc_complex(N);
-    fftwf_plan plan = fftwf_plan_dft_1d(N, in, out, FFTW_FORWARD, FFTW_ESTIMATE);
+    fftwf_plan plan = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(N, in, out, FFTW_FORWARD, FFTW_ESTIMATE); });
     std::vector<float> P(rows * (size_t)N, 0.f);       // fftshift 순서, 행별 정규화
     for(size_t r = 0; r < rows; r++){
         float* row = &P[r*(size_t)N];
@@ -68,7 +69,7 @@ Result trim(const std::string& path, const std::function<double(double)>& dop_fn
             got++;
         }
     }
-    fftwf_destroy_plan(plan); fftwf_free(in); fftwf_free(out);
+    bewe_fftw_destroy(plan); fftwf_free(in); fftwf_free(out);
 
     // 1차 파일은 채널 LPF 로 양끝이 깎여 있다. 행 중앙값으로만 나누면 그 모양이
     // 모든 행을 "신호"로 만든다 (DGS-2 실측 681/681). 먼저 bin 별 시간축 10번째

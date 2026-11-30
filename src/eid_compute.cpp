@@ -1,6 +1,7 @@
 #include "fft_viewer.hpp"
 #include "sigmf.hpp"
 #include "symrate.hpp"
+#include "fftw_lock.hpp"
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -295,8 +296,8 @@ void FFTViewer::eid_apply_bpf(float uv_lo, float uv_hi){
 
     fftwf_complex* in  = (fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex)*fft_n);
     fftwf_complex* out = (fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex)*fft_n);
-    fftwf_plan fwd = fftwf_plan_dft_1d(fft_n, in, out, FFTW_FORWARD, FFTW_ESTIMATE);
-    fftwf_plan inv = fftwf_plan_dft_1d(fft_n, out, in, FFTW_BACKWARD, FFTW_ESTIMATE);
+    fftwf_plan fwd = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(fft_n, in, out, FFTW_FORWARD, FFTW_ESTIMATE); });
+    fftwf_plan inv = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(fft_n, out, in, FFTW_BACKWARD, FFTW_ESTIMATE); });
 
     eid_bpf_center_uv = (uv_lo + uv_hi) * 0.5f;  // 복조 시 이 중심으로 재중심(mix-down)
     double sr = (double)eid_sample_rate;
@@ -340,7 +341,7 @@ void FFTViewer::eid_apply_bpf(float uv_lo, float uv_hi){
         }
     }
 
-    fftwf_destroy_plan(fwd); fftwf_destroy_plan(inv);
+    bewe_fftw_destroy(fwd); bewe_fftw_destroy(inv);
     fftwf_free(in); fftwf_free(out);
 
     {

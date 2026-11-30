@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <deque>
 #include <vector>
 
 struct FFTViewer;
@@ -12,7 +13,7 @@ struct FFTViewer;
 namespace btle_mod {
 
 extern std::mutex               mtx;
-extern std::vector<BtleRecord>  log;
+extern std::deque<BtleRecord>  log;
 extern char                     filter[64];
 constexpr int LOG_MAX = 100000;
 

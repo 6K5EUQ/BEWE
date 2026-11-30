@@ -712,13 +712,54 @@ static uint8_t read_bat_pct(uint8_t* ac_out){
 //
 // LTE 세기는 동글의 admin(192.168.0.1) 이 로그인 없이 내주므로 그대로 읽는다.
 // 그 호출이 수 초 걸릴 수 있어 30초 주기로만 새로 읽고 그 사이는 캐시를 쓴다.
+// 메인 루프(50 Hz)를 막지 않도록: default route 는 /proc/net/route 를 직접 읽고
+// (프로세스 생성 없음), curl 은 백그라운드 스레드가 30초마다 돌려 캐시만 갱신한다.
+static std::atomic<uint8_t> g_uplink_lte_bar{255};
+static std::atomic<time_t>  g_uplink_lte_seen{0};   // 메인이 LTE 경로를 마지막으로 본 시각
+static void uplink_lte_worker(){
+    time_t next_at = 0;
+    for(;;){
+        time_t now = time(nullptr);
+        if(now - g_uplink_lte_seen.load() <= 2 && now >= next_at){
+            next_at = now + 30;
+            uint8_t bar = 255;
+            if(FILE* f = popen("curl -s -m 3 'http://192.168.0.1/goform/goform_get_cmd_process?cmd=signalbar'"
+                               " -H 'Referer: http://192.168.0.1/index.html' 2>/dev/null","r")){
+                char buf[256] = {};
+                if(fgets(buf,sizeof(buf),f)){
+                    if(const char* p = strstr(buf,"\"signalbar\":\"")){
+                        int b = atoi(p + 13);
+                        if(b >= 0 && b <= 5) bar = (uint8_t)b;
+                    }
+                }
+                pclose(f);
+            }
+            g_uplink_lte_bar.store(bar);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+// `ip route show default | awk '{print $5; exit}'` 와 같은 결과: IPv4 main 테이블의
+// default(dst 0/mask 0) 중 metric 최소(동률이면 먼저 나온 것)의 인터페이스.
+static void default_route_ifc(char* ifc, size_t n){
+    ifc[0] = 0;
+    FILE* f = fopen("/proc/net/route","r"); if(!f) return;
+    char line[256]; unsigned long best_metric = ~0UL;
+    if(fgets(line,sizeof(line),f)){                            // 헤더 줄
+        while(fgets(line,sizeof(line),f)){
+            char name[64]; unsigned long dst, gw, flags, refcnt, use, metric, mask;
+            if(sscanf(line,"%63s %lx %lx %lx %lu %lu %lu %lx",
+                      name,&dst,&gw,&flags,&refcnt,&use,&metric,&mask) != 8) continue;
+            if(dst != 0 || mask != 0 || !(flags & 0x1)) continue;   // RTF_UP default 만
+            if(metric < best_metric){ best_metric = metric; snprintf(ifc,n,"%s",name); }
+        }
+    }
+    fclose(f);
+}
 static uint8_t read_uplink(uint8_t* kind_out){
     *kind_out = 0;
     char ifc[64] = {};
-    if(FILE* f = popen("ip route show default 2>/dev/null | awk '/^default/{print $5; exit}'","r")){
-        if(fgets(ifc,sizeof(ifc),f)){ char* nl=strchr(ifc,'\n'); if(nl) *nl=0; }
-        pclose(f);
-    }
+    default_route_ifc(ifc, sizeof(ifc));
     if(!ifc[0]) return 255;
 
     if(strncmp(ifc,"wl",2)==0)                                   { *kind_out = 2; return 255; }
@@ -726,24 +767,10 @@ static uint8_t read_uplink(uint8_t* kind_out){
     else if(strncmp(ifc,"eth",3)==0 || strncmp(ifc,"en",2)==0)   { *kind_out = 3; return 255; }
     else                                                         { *kind_out = 0; return 255; }
 
-    static time_t next_at = 0;
-    static uint8_t cached  = 255;
-    if(time(nullptr) < next_at) return cached;
-    next_at = time(nullptr) + 30;
-
-    cached = 255;
-    if(FILE* f = popen("curl -s -m 3 'http://192.168.0.1/goform/goform_get_cmd_process?cmd=signalbar'"
-                       " -H 'Referer: http://192.168.0.1/index.html' 2>/dev/null","r")){
-        char buf[256] = {};
-        if(fgets(buf,sizeof(buf),f)){
-            if(const char* p = strstr(buf,"\"signalbar\":\"")){
-                int b = atoi(p + 13);
-                if(b >= 0 && b <= 5) cached = (uint8_t)b;
-            }
-        }
-        pclose(f);
-    }
-    return cached;
+    g_uplink_lte_seen.store(time(nullptr));
+    static std::once_flag once;
+    std::call_once(once, []{ std::thread(uplink_lte_worker).detach(); });
+    return g_uplink_lte_bar.load();
 }
 static long long read_io_ms(){
     FILE* f=fopen("/proc/diskstats","r"); if(!f) return 0;
@@ -1169,7 +1196,7 @@ void run_cli_host(){
         }
         Mission::stop_utc0_worker();
         LongWaterfall::stop_worker();
-        if(v.fft_plan){ fftwf_destroy_plan(v.fft_plan); v.fft_plan=nullptr; }
+        if(v.fft_plan){ bewe_fftw_destroy(v.fft_plan); v.fft_plan=nullptr; }
         if(v.fft_in)  { fftwf_free(v.fft_in);   v.fft_in=nullptr; }
         if(v.fft_out) { fftwf_free(v.fft_out);  v.fft_out=nullptr; }
         // 장치 핸들은 4종 전부 닫는다. 하나라도 남기면 그 USB 를 뽑았을 때 커널
@@ -1502,10 +1529,12 @@ void run_cli_host(){
         // HOST에서 FFT 인덱스 변환 없이 time 기반으로 직접 샘플 위치 계산
         float fl=freq_lo, fh=freq_hi;
         uint8_t oidx=op_idx;
+        // 요청한 JOIN 의 연결을 지금 잡아 둔다 (op_index 는 재사용될 수 있다). 끊기면 전송 취소.
+        std::weak_ptr<ClientConn> req_conn = srv->find_op(op_idx);
         std::string sid = v.station_name + "_" + std::string(login_get_id());
         static std::atomic<uint32_t> g_req_id{1000};
         uint32_t req_id_val = g_req_id.fetch_add(1);
-        std::thread([&v,srv,fl,fh,time_start_ms,time_end_ms,samp_start,samp_end,oidx,fname,sid,&central_cli,req_id_val,local_mode](){
+        std::thread([&v,srv,fl,fh,time_start_ms,time_end_ms,samp_start,samp_end,oidx,req_conn,fname,sid,&central_cli,req_id_val,local_mode](){
           try {
             uint32_t req_id = req_id_val;
             for(int w=0;w<200&&v.rec_busy_flag.load();w++)
@@ -1563,22 +1592,40 @@ void run_cli_host(){
                 bewe_log_push(0,"[CLI] IQ_CHUNK transfer start: req_id=%u file='%s' size=%.1fMB\n",
                        req_id, fn_only2, fsz/1048576.0);
                 uint32_t rsr=0; { SigMF::Meta m; if(SigMF::read_meta(path,m)) rsr=m.sample_rate; }
-                // LOCAL: 요청한 JOIN 하나에게만, 큐가 차면 버리지 않고 기다린다 (방송은 느린 창 때문에 청크를 잃는다)
-                auto emit = [srv, local_mode, oidx](const std::vector<uint8_t>& pkt){
-                    if(local_mode) srv->send_direct(pkt.data(), pkt.size(), 1u << oidx, false, false, /*block=*/true);
-                    else if(srv->cb.on_relay_broadcast) srv->cb.on_relay_broadcast(pkt.data(), pkt.size(), true);
+                // 요청한 JOIN 하나에게만, 버리지 않고 보낸다. LOCAL 은 직결 큐(가득 차면 대기),
+                // Central 경유는 그 JOIN 의 relay socketpair 에 블로킹 기록 → pump 가 그 conn_id 로
+                // 감싸 Central 이 그 JOIN 에게만 전달 (방송하면 룸의 모든 JOIN 이 파일을 받는다).
+                // false = 요청자 연결이 끊김 → 전송 취소.
+                auto emit = [srv, local_mode, oidx, req_conn](const std::vector<uint8_t>& pkt) -> bool {
+                    if(local_mode){
+                        auto c = req_conn.lock();
+                        if(!c || !c->alive.load()) return false;
+                        srv->send_direct(pkt.data(), pkt.size(), 1u << oidx, false, false, /*block=*/true);
+                        return true;
+                    }
+                    return srv->send_to_conn(req_conn, pkt.data(), pkt.size());
                 };
+                bool start_ok;
                 {
                     PktIqChunkHdr ch{};
                     ch.req_id = req_id; ch.seq = 0;
                     strncpy(ch.filename, fn_only2, 127);
                     ch.filesize = fsz; ch.data_len = 0; ch.sample_rate = rsr;
                     auto bewe = make_packet(PacketType::IQ_CHUNK, &ch, sizeof(ch));
-                    emit(bewe);
+                    start_ok = emit(bewe);
                 }
                 auto* central_ptr = &central_cli;
-                std::thread([&v, fname, path, fsz, srv, req_id, emit,
+                std::thread([&v, fname, path, fsz, srv, req_id, emit, start_ok,
                              fn2 = std::string(fn_only2), central_ptr](){
+                    auto drop_tmp = [&path](){
+                        remove(path.c_str());
+                        std::string mp = path; size_t pp = mp.rfind(".sigmf-data");
+                        if(pp != std::string::npos){ mp.replace(pp, 11, ".sigmf-meta"); remove(mp.c_str()); }
+                    };
+                    if(!start_ok){
+                        bewe_log_push(0,"[CLI] IQ_CHUNK req_id=%u cancelled - requester disconnected\n", req_id);
+                        drop_tmp(); return;
+                    }
                     FILE* fp = fopen(path.c_str(), "rb");
                     if(!fp) return;
                     const size_t CHUNK = 64 * 1024;
@@ -1592,7 +1639,12 @@ void run_cli_host(){
                         strncpy(ch->filename, fn2.c_str(), 127);
                         ch->filesize = fsz; ch->data_len = (uint32_t)n;
                         auto bewe = make_packet(PacketType::IQ_CHUNK, buf.data(), (uint32_t)(sizeof(PktIqChunkHdr)+n));
-                        emit(bewe);
+                        if(!emit(bewe)){
+                            fclose(fp);
+                            bewe_log_push(0,"[CLI] IQ_CHUNK req_id=%u cancelled at %.1f/%.1f MB - requester disconnected\n",
+                                          req_id, sent/1048576.0, fsz/1048576.0);
+                            drop_tmp(); return;
+                        }
                         sent += n;
                         // pacing: 큐가 2MB 넘으면 sender가 따라잡을 때까지 대기
                         while(central_ptr->queue_bytes() > 2*1024*1024)
@@ -3279,7 +3331,7 @@ void run_cli_host(){
             if(usb_reset_in_progress.load()) sdr_retry_timer = 1.f;
             if(sdr_retry_timer <= 0.f && cap_joined.load() && !usb_reset_in_progress.load()){
                 sdr_retry_timer = 2.f;
-                if(v.fft_plan){ fftwf_destroy_plan(v.fft_plan); v.fft_plan=nullptr; }
+                if(v.fft_plan){ bewe_fftw_destroy(v.fft_plan); v.fft_plan=nullptr; }
                 if(v.fft_in)  { fftwf_free(v.fft_in);   v.fft_in=nullptr; }
                 if(v.fft_out) { fftwf_free(v.fft_out);  v.fft_out=nullptr; }
                 float cur_cf = (float)(v.header.center_frequency / 1e6);

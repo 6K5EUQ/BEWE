@@ -64,6 +64,7 @@
 #include <vector>
 #include <algorithm>
 #include <fftw3.h>
+#include "fftw_lock.hpp"   // bewe_fftw_mutex() — 전역 플래너 락 (header-only)
 
 namespace symrate {
 
@@ -96,7 +97,7 @@ constexpr int BG_STEP = 16;
 constexpr double AGREE_BINS = 2.0;
 
 // FFTW 플래너는 스레드 안전하지 않다. 실행(execute)은 안전하므로 계획 수립만 잠근다.
-inline std::mutex& plan_mtx(){ static std::mutex m; return m; }
+inline std::mutex& plan_mtx(){ return bewe_fftw_mutex(); }   // 전역 플래너 락 공유
 
 // r2c 플랜 + 버퍼. 채널 워커가 여러 개 도는데 매번 계획을 세우면 그 뮤텍스가
 // 직렬화 지점이 되므로 스레드마다 캐시한다.

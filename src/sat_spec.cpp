@@ -1,6 +1,7 @@
 #include "sat_spec.hpp"
 #include "sigmf.hpp"
 #include <fftw3.h>
+#include "fftw_lock.hpp"
 #include <png.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -43,7 +44,7 @@ bool write_png(const std::string& path, const std::string& png_path){
     for(int i = 0; i < N; i++) win[i] = 0.5f - 0.5f*cosf(2.f*(float)M_PI*i/(N-1));
     fftwf_complex* in  = fftwf_alloc_complex(N);
     fftwf_complex* out = fftwf_alloc_complex(N);
-    fftwf_plan plan = fftwf_plan_dft_1d(N, in, out, FFTW_FORWARD, FFTW_ESTIMATE);
+    fftwf_plan plan = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(N, in, out, FFTW_FORWARD, FFTW_ESTIMATE); });
     std::vector<float> D(rows * (size_t)N, 0.f);       // fftshift 순서, dB
     for(size_t r = 0; r < rows; r++){
         float* row = &D[r*(size_t)N];
@@ -64,7 +65,7 @@ bool write_png(const std::string& path, const std::string& png_path){
         }
         for(int i = 0; i < N; i++) row[i] = 10.f * log10f(row[i] / std::max(1, got) + 1e-12f);
     }
-    fftwf_destroy_plan(plan); fftwf_free(in); fftwf_free(out);
+    bewe_fftw_destroy(plan); fftwf_free(in); fftwf_free(out);
     munmap(map, (size_t)st.st_size);
 
     // 채널 LPF 가 양끝을 깎은 모양을 지운다: bin 별 시간축 10번째 백분위를 뺀다 (sat_trim 과 같은 방법)

@@ -23,7 +23,7 @@
 namespace amc_mod {
 
 std::mutex             mtx;
-std::vector<AmcRecord> log;
+std::deque<AmcRecord> log;
 
 // ── 워커 슬롯 ──────────────────────────────────────────────────────────────
 struct ChWork {
@@ -225,7 +225,7 @@ static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t 
 }
 
 // ── 과거조회(Hist) ─────────────────────────────────────────────────────────
-static std::vector<AmcRecord> g_stash;
+static std::deque<AmcRecord> g_stash;
 static void log_stash(){
     std::lock_guard<std::mutex> lk(mtx);
     g_stash = std::move(log); log.clear();

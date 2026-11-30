@@ -25,10 +25,9 @@ std::mutex g_db_list_mtx;
 //  아직 플랜을 만들지 않는다 — 런타임 size 변경 경로는 ESTIMATE 폴백이라 레이스 창이
 //  기존과 동일하다.)
 fftwf_plan bewe_fft_plan(int n, fftwf_complex* in, fftwf_complex* out, int sign, bool learn){
-    static std::mutex plan_mtx;
     static std::once_flag once;
     static std::string wpath;
-    std::lock_guard<std::mutex> lk(plan_mtx);
+    std::lock_guard<std::mutex> lk(bewe_fftw_mutex());   // 전역 플래너 락 (fftw_lock.hpp)
     std::call_once(once, [&]{
         wpath = BEWEPaths::data_dir() + "/fftw_wisdom.f";
         if(fftwf_import_wisdom_from_filename(wpath.c_str()))

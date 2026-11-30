@@ -25,6 +25,14 @@ static int64_t now_ms(){
 void worker(FFTViewer& v, int ch_idx){
     Channel& ch = v.channels[ch_idx];
     uint32_t msr = v.header.sample_rate;
+    // SDR 없이 기동(sample_rate 0)하면 아래 DDC 설계가 out_sr=0 을 내고 msr/out_sr 가
+    // 정수 0 나눗셈(SIGFPE)으로 프로세스를 죽인다. 어차피 아래 루프는 sdr_stream_error 면
+    // 즉시 빠지므로 같은 종료 경로로 바로 나간다.
+    if(msr == 0){
+        if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx);
+        bewe_log_push(0,"DMR[%d] stop (no SDR)\n",ch_idx);
+        return;
+    }
     const float inv_scale=1.0f/v.hw.iq_scale;  // ÷ → ×
     uint64_t init_cf = v.live_cf_hz.load(std::memory_order_acquire);
     float off_hz = (((ch.s+ch.e)/2.0f) - (float)(init_cf/1e6f)) * 1e6f;
@@ -223,6 +231,7 @@ void worker(FFTViewer& v, int ch_idx){
     std::atomic<size_t>& my_rp = worker_rp(ch_idx);
     my_rp.store(v.ring_wp.load());
     int64_t last_diag=now_ms();
+    long last_diag_frames=0;
     bool gate_prev=false;   // 스컬치 게이트 이전상태 (AM/FM 과 동일 sq_gate 사용)
     bool hold_prev=false;   // Holding 이전상태 (전환 edge 에서만 runtime freeze/resume)
     bool idle_skip=false;   // 무신호 스킵 상태 — 복귀 시 워커 DSP 리셋 (demod.cpp 와 동형)
@@ -322,7 +331,10 @@ void worker(FFTViewer& v, int ch_idx){
 
         int64_t t=now_ms();
         if(t-last_diag>=10000){
-            bewe_log_push(0,"DMR[%d] diag: records=%ld\n", ch_idx, frames);
+            if(frames!=last_diag_frames){   // 변화 없으면 안 찍음 (채널당 10초 반복 스팸)
+                bewe_log_push(0,"DMR[%d] diag: records=%ld\n", ch_idx, frames);
+                last_diag_frames=frames;
+            }
             last_diag=t;
         }
     }

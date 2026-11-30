@@ -330,6 +330,7 @@ struct HostRoom {
     // HOST→Central 파일 push 진행 중인 transfer 들 (transfer_id → state).
     // host_mux_loop 단일 스레드만 접근 → mutex 불필요.
     std::unordered_map<uint8_t, MissionFileTransfer> mission_xfers;
+    std::mutex mission_xfers_mtx;   // HOST mux + JOIN(LOCAL Upload) 스레드 공용
 
     // LWF live stream tap → HIST archive 파일.
     // host_mux_loop가 LWF_LIVE_START에서 open, FFT_FRAME 에서 append, LWF_LIVE_STOP에서 close.
@@ -533,8 +534,12 @@ private:
     // FFT_FRAME 을 HIST 행으로 아카이브
     void archive_hist_on_fft       (std::shared_ptr<HostRoom> room,
                                     const uint8_t* bewe_pkt, uint32_t bewe_len);
+    // keep_short=true: 짧은-수명 조각도 버리지 않고 finalize (룸 종료 시 — 끊기기 전까지 받은 행 보존)
     void archive_hist_on_live_stop (std::shared_ptr<HostRoom> room,
-                                    const PktLwfLiveStop& stop);
+                                    const PktLwfLiveStop& stop, bool keep_short = false);
+    // 룸 종료(HOST 끊김·축출·워치독) 시 열린 HIST 스트림/미션 push fd 정리.
+    // host_mux_loop 종료부(그 룸 아카이브 상태의 유일한 소유 스레드)에서 호출. 재호출 안전.
+    void archive_close_room(std::shared_ptr<HostRoom> room);
     // MISSION_SYNC.active 변동 시 HostRoom shadow 갱신 (cached_mission_sync 업데이트 직후 호출)
     void update_active_mission_shadow(std::shared_ptr<HostRoom> room,
                                       const uint8_t* bewe_pkt, size_t bewe_len);

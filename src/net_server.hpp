@@ -274,6 +274,11 @@ public:
     // IQ 진행상황 브로드캐스트 (모든 클라이언트)
     void broadcast_iq_progress(const PktIqProgress& prog);
     void send_region_response(int op_index, bool allowed);
+    // 특정 JOIN 한 명 (직결 TCP 든 Central relay socketpair 든) 에게 보내는 유니캐스트.
+    // find_op 은 요청 시점에 잡아 두고(op_index 재사용 대비), send_to_conn 은 큐를 거치지 않고
+    // fd 에 블로킹 기록한다 — 버리면 안 되는 IQ_CHUNK 용. 상대가 끊겼으면 false.
+    std::weak_ptr<ClientConn> find_op(int op_index);
+    bool send_to_conn(const std::weak_ptr<ClientConn>& wc, const uint8_t* pkt, size_t len);
 
     // FFT 입력 크기 메타 → 전 클라이언트. PktFftFrame 은 크기가 동결(구 JOIN 호환)이라
     // 별도 패킷으로 보낸다. auth 직후 + fft_size 변경 시 + 1초 주기(재동기 보험).

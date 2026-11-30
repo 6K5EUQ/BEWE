@@ -8,6 +8,7 @@
 #include "elrs_dsp.hpp"
 #include "module_api.hpp"
 #include <fftw3.h>
+#include "fftw_lock.hpp"
 #include <cmath>
 #include <algorithm>
 #include <chrono>
@@ -565,9 +566,9 @@ void worker(FFTViewer& v, int ch_idx){
     int NT=(int)std::thread::hardware_concurrency(); if(NT<1)NT=1; if(NT>8)NT=8;
     fftwf_complex* xin=fftwf_alloc_complex(L);
     fftwf_complex* spec=fftwf_alloc_complex((size_t)L*nblk);
-    fftwf_plan pf=fftwf_plan_dft_1d(L,xin,spec,FFTW_FORWARD,FFTW_ESTIMATE);
+    fftwf_plan pf=bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(L,xin,spec,FFTW_FORWARD,FFTW_ESTIMATE); });
     fftwf_complex* tb0=fftwf_alloc_complex(M);
-    fftwf_plan pi=fftwf_plan_dft_1d(M,tb0,tb0,FFTW_BACKWARD,FFTW_ESTIMATE);
+    fftwf_plan pi=bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(M,tb0,tb0,FFTW_BACKWARD,FFTW_ESTIMATE); });
     fftwf_free(tb0);
     std::vector<fftwf_complex*> tbs(NT), ys(NT), xins(NT); std::vector<std::vector<cd>> bbs(NT);
     for(int t=0;t<NT;t++){ tbs[t]=fftwf_alloc_complex(M); ys[t]=fftwf_alloc_complex(ny);
@@ -925,7 +926,7 @@ void worker(FFTViewer& v, int ch_idx){
             dg_t=nw; dg_win=dg_skip=dg_ms=0; dg_pk=0; dg_ok=0; dg_hop=0; dg_drop=0; dg_dem_us=0; dg_trk=0; } }
     }
     { std::lock_guard<std::mutex> lk(jmx); jstop=true; } jcv.notify_one(); demod_thr.join();
-    fftwf_destroy_plan(pf); fftwf_destroy_plan(pi); fftwf_free(xin); fftwf_free(spec);
+    bewe_fftw_destroy(pf); bewe_fftw_destroy(pi); fftwf_free(xin); fftwf_free(spec);
     for(int t=0;t<NT;t++){ fftwf_free(tbs[t]); fftwf_free(ys[t]); fftwf_free(xins[t]); }
     if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx);
     bewe_log_push(0,"ELRS[%d] stop\n",ch_idx);

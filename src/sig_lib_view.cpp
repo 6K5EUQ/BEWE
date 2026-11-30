@@ -127,15 +127,16 @@ void draw_emitter_table(FFTViewer& v, NetClient* cli){
             bool asc = sort->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
             auto& src = v.sig_lib_emitters;
             std::sort(rows.begin(), rows.end(), [&](int a, int b){
-                int sign = asc ? 1 : -1;
+                auto cmp3 = [](auto x, auto y){ return (x < y) ? -1 : (y < x) ? 1 : 0; };
+                int c = 0;
                 switch(col){
-                case 0: return sign * strcmp(src[a].display_name, src[b].display_name) < 0;
-                case 1: return sign * (src[a].freq_center_mhz < src[b].freq_center_mhz ? -1 : 1) < 0;
-                case 2: return sign * strcmp(src[a].modulation, src[b].modulation) < 0;
-                case 3: return sign * (src[a].sighting_count < src[b].sighting_count ? -1 : 1) < 0;
-                case 4: return sign * (src[a].last_seen_utc < src[b].last_seen_utc ? -1 : 1) < 0;
+                case 0: c = strcmp(src[a].display_name, src[b].display_name); break;
+                case 1: c = cmp3(src[a].freq_center_mhz, src[b].freq_center_mhz); break;
+                case 2: c = strcmp(src[a].modulation, src[b].modulation); break;
+                case 3: c = cmp3(src[a].sighting_count, src[b].sighting_count); break;
+                case 4: c = cmp3(src[a].last_seen_utc, src[b].last_seen_utc); break;
                 }
-                return false;
+                return asc ? c < 0 : c > 0;
             });
         }
     }

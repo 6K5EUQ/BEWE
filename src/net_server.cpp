@@ -968,6 +968,22 @@ void NetServer::send_region_response(int op_index, bool allowed){
     }
 }
 
+std::weak_ptr<ClientConn> NetServer::find_op(int op_index){
+    std::lock_guard<std::mutex> lk(clients_mtx_);
+    for(auto& cli : clients_)
+        if(cli->authed && cli->alive.load() && cli->op_index==(uint8_t)op_index) return cli;
+    return {};
+}
+
+bool NetServer::send_to_conn(const std::weak_ptr<ClientConn>& wc, const uint8_t* pkt, size_t len){
+    auto c = wc.lock();
+    if(!c || !c->alive.load()) return false;
+    std::lock_guard<std::mutex> slk(c->fd_write_mtx);   // send 스레드와 패킷 단위로 직렬화
+    if(!send_all(c->fd, pkt, len)) return false;
+    c->stat_tx.fetch_add(len, std::memory_order_relaxed);
+    return true;
+}
+
 void NetServer::send_file_to(int op_index, const char* path, uint8_t transfer_id,
                               std::function<void(uint64_t,uint64_t)> progress_cb){
     FILE* fp = fopen(path, "rb");

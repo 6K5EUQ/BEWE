@@ -200,6 +200,7 @@ struct Channel {
     std::vector<int16_t> iq_rec_buf;   // 기록 스테이징 (worker 스레드 전용)
     uint64_t          iq_rec_frames  = 0;
     uint32_t          iq_rec_sr      = 0;
+    float             iq_rec_gain    = 1.f;   // 입력(hw.iq_scale 정규화) → ring 풀스케일 정규화 (start_iq_rec 이 설정)
     std::string       iq_rec_path;
     int      iq_sqr_state       = SQR_IDLE;
     uint32_t iq_sqr_tail_remain = 0;
@@ -243,8 +244,8 @@ struct Channel {
             }
         }
         auto c16=[](float v)->int16_t{ return (int16_t)(v<-1.f?-32767:v>1.f?32767:(int)(v*32767.f)); };
-        int16_t si = write_silence ? 0 : c16(fi);
-        int16_t sq = write_silence ? 0 : c16(fq);
+        int16_t si = write_silence ? 0 : c16(fi*iq_rec_gain);
+        int16_t sq = write_silence ? 0 : c16(fq*iq_rec_gain);
         // 샘플당 fwrite 2회 대신 REC_BUF_FRAMES 단위 일괄 기록
         iq_rec_buf.push_back(si);
         iq_rec_buf.push_back(sq);

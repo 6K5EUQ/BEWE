@@ -26,6 +26,7 @@
 #include <rtl-sdr.h>
 #endif
 #include <fftw3.h>
+#include "fftw_lock.hpp"   // bewe_fftw_mutex() — 전역 FFTW 플래너 락
 
 #include <cstdint>
 #include <cstdio>

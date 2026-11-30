@@ -4,6 +4,7 @@
 #include "../src/sigmf.hpp"
 #include "../src/modules/ais/ais_meta.hpp"   // AisWireMsg — AIS 구독 요약/단일선박 이력 빌더용
 #include "info_parse.hpp"
+#include "cold_store.hpp"
 #include <cstdio>
 #include <cstring>
 #include <cerrno>
@@ -136,8 +137,7 @@ static std::string db_unique_name(const std::string& base, const char* subdir,
     std::string cand = name;
     for(int i = 2; i <= 1000; i++){
         std::string p = dir + "/" + cand;
-        struct stat st{};
-        if(stat(p.c_str(), &st) != 0){
+        if(!cold::exists(p)){          // 압축 보관본(.zst)도 같은 이름으로 친다
             dst_path_out = p;
             return cand;
         }
@@ -223,10 +223,26 @@ void CentralServer::stop(){
 }
 
 void CentralServer::accept_loop(){
+    bool fd_warned = false;   // EMFILE/ENFILE 로그는 한 사건에 1회
     while(running_.load()){
         sockaddr_in caddr{}; socklen_t clen = sizeof(caddr);
         int cfd = accept(listen_fd_, (sockaddr*)&caddr, &clen);
-        if(cfd < 0){ if(running_.load()) perror("accept"); break; }
+        if(cfd < 0){
+            // 일시 오류로 accept 스레드가 끝나면 Central 이 영구히 접속을 못 받는다.
+            // 종료 중(stop() 이 listen fd 를 닫음)일 때만 빠진다.
+            const int e = errno;
+            if(!running_.load()) break;
+            if(e == EINTR || e == ECONNABORTED || e == EPROTO) continue;
+            if(e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM){
+                if(!fd_warned){ printf("[Central] accept: %s — retrying every 1s\n", strerror(e)); fd_warned = true; }
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+                continue;
+            }
+            printf("[Central] accept: errno=%d(%s)\n", e, strerror(e));
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        fd_warned = false;
 
         char ip_str[INET_ADDRSTRLEN] = {};
         inet_ntop(AF_INET, &caddr.sin_addr, ip_str, sizeof(ip_str));
@@ -426,6 +442,7 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
     uint64_t win_hb_bytes = 0, win_fft_bytes = 0, win_audio_bytes = 0;
     auto last_stat = std::chrono::steady_clock::now();
     auto start_time = last_stat;
+    auto next_stat_chk = last_stat;   // joins 수 확인은 3초에 1회만 (패킷마다 lock 방지)
 
     printf("[Central] host_mux_loop started room='%s' fd=%d\n",
            room->station_id.c_str(), room->fd);
@@ -459,16 +476,19 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
         }
         recv_bytes += CENTRAL_MUX_HDR_SIZE;
 
-        // 3초마다 통계 (구간 값)
+        // 통계 (구간 값): JOIN 이 있으면 3초마다, 없으면 60초마다 (무접속 로그 도배 방지)
         auto now_s = std::chrono::steady_clock::now();
         auto stat_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now_s - last_stat).count();
-        if(stat_elapsed >= 3000){
+        size_t join_count = 0;
+        bool stat_due = false;
+        if(stat_elapsed >= 3000 && now_s >= next_stat_chk){
+            next_stat_chk = now_s + std::chrono::seconds(3);
+            std::lock_guard<std::mutex> jlk(room->joins_mtx);
+            join_count = room->joins.size();
+            stat_due = (join_count > 0 || stat_elapsed >= 60000);
+        }
+        if(stat_due){
             auto total_sec = std::chrono::duration_cast<std::chrono::seconds>(now_s - start_time).count();
-            size_t join_count = 0;
-            {
-                std::lock_guard<std::mutex> jlk(room->joins_mtx);
-                join_count = room->joins.size();
-            }
             double win_sec = stat_elapsed / 1000.0;
             printf("[Central] [STATS] room='%s' uptime=%llds | recv: %.1f KB/s | "
                    "hb=%.1f KB/s fft=%.1f KB/s audio=%.1f KB/s | joins=%zu\n",
@@ -604,6 +624,8 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
 
     room->alive.store(false);
     if(room->fd >= 0){ shutdown(room->fd, SHUT_RDWR); close(room->fd); room->fd=-1; }
+    // 열린 HIST 스트림·미션 push fd 정리 — 축출/워치독 경로도 fd 를 닫아 여기로 온다.
+    archive_close_room(room);
     // 진행 중이던 DB 업로드가 있으면 partial 파일 정리
     if(room->db_fp){
         fclose(room->db_fp); room->db_fp=nullptr;
@@ -957,19 +979,18 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
             // subdir-aware lookup: 분류된 곳 → fallback 3개 subdir
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
-            struct stat _st{};
-            if(stat(fpath.c_str(), &_st) != 0){
+            if(!cold::exists(fpath)){
                 static const char* subs[3] = {"iq","audio","hist"};
                 bool found = false;
                 for(int i=0;i<3 && !found;i++){
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
-                    if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
+                    if(cold::exists(p)){ fpath = p; found = true; }
                 }
             }
             printf("[Central] DB_DOWNLOAD_REQ(HOST): '%s' by '%s' → %s\n", fn, op, fpath.c_str());
-            FILE* fp = fopen(fpath.c_str(), "rb");
-            if(fp){
-                fseek(fp, 0, SEEK_END); uint64_t fsz = (uint64_t)ftell(fp); fseek(fp, 0, SEEK_SET);
+            cold::Reader rd;   // 압축 보관본(.zst)이면 풀어서 원본 바이트·크기로 보낸다
+            if(rd.open(fpath)){
+                uint64_t fsz = rd.size();
                 // 1) .info 먼저 전송 (DB_DL_INFO)
                 {
                     PktDbDownloadInfo dinfo{};
@@ -988,9 +1009,11 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                 const size_t CHUNK = 64*1024;
                 std::vector<uint8_t> buf(sizeof(PktDbDownloadData) + CHUNK);
                 bool first = true;
+                uint64_t done_b = 0;
                 while(true){
-                    size_t n = fread(buf.data() + sizeof(PktDbDownloadData), 1, CHUNK, fp);
-                    bool last = (n == 0 || feof(fp));
+                    size_t n = rd.read(buf.data() + sizeof(PktDbDownloadData), CHUNK);
+                    done_b += n;
+                    bool last = (n == 0 || done_b >= fsz);
                     if(n == 0 && !first) break;
                     auto* d = reinterpret_cast<PktDbDownloadData*>(buf.data());
                     memset(d, 0, sizeof(PktDbDownloadData));
@@ -1010,7 +1033,7 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
                     enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA, bewe.data(), (uint32_t)bewe.size());
                     if(n == 0 || last) break;
                 }
-                fclose(fp);
+                rd.close();
                 printf("[Central] DB_DOWNLOAD sent(HOST): '%s' (%.1fMB)\n", fn, fsz/1048576.0);
             }
         }
@@ -1033,17 +1056,16 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
             // subdir-aware: 분류 → fallback 3개
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
-            struct stat _st{};
-            if(stat(fpath.c_str(), &_st) != 0){
+            if(!cold::exists(fpath)){
                 static const char* subs[3] = {"iq","audio","hist"};
                 bool found = false;
                 for(int i=0;i<3 && !found;i++){
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
-                    if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
+                    if(cold::exists(p)){ fpath = p; found = true; }
                 }
             }
             std::string ipath = SigMF::sidecar_path(fpath);
-            int r1 = remove(fpath.c_str());
+            int r1 = cold::remove(fpath);   // 평문 + 압축 보관본(.zst)
             int r2 = remove(ipath.c_str());
             if(r1 != 0)
                 printf("[Central] DB_DELETE(HOST) FAILED: '%s' errno=%d (%s)\n", fpath.c_str(), errno, strerror(errno));
@@ -1297,20 +1319,19 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             std::string db_base = db_base_dir();
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
-            struct stat _st{};
-            if(stat(fpath.c_str(), &_st) != 0){
+            if(!cold::exists(fpath)){
                 static const char* subs[3] = {"iq","audio","hist"};
                 bool found = false;
                 for(int i=0;i<3 && !found;i++){
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
-                    if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
+                    if(cold::exists(p)){ fpath = p; found = true; }
                 }
             }
             printf("[Central] DB_DOWNLOAD_REQ: '%s' by '%s' → %s conn_id=%u\n", fn, op, fpath.c_str(), je->conn_id);
 
-            FILE* fp = fopen(fpath.c_str(), "rb");
-            if(fp){
-                fseek(fp, 0, SEEK_END); uint64_t fsz = (uint64_t)ftell(fp); fseek(fp, 0, SEEK_SET);
+            cold::Reader rd;   // 압축 보관본(.zst)이면 풀어서 원본 바이트·크기로 보낸다
+            if(rd.open(fpath)){
+                uint64_t fsz = rd.size();
                 // 1) .info 먼저 전송 (DB_DL_INFO)
                 {
                     PktDbDownloadInfo dinfo{};
@@ -1329,9 +1350,11 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
                 const size_t CHUNK = 64*1024;
                 std::vector<uint8_t> buf(sizeof(PktDbDownloadData) + CHUNK);
                 bool first = true;
+                uint64_t done_b = 0;
                 while(true){
-                    size_t n = fread(buf.data() + sizeof(PktDbDownloadData), 1, CHUNK, fp);
-                    bool last = (n == 0 || feof(fp));
+                    size_t n = rd.read(buf.data() + sizeof(PktDbDownloadData), CHUNK);
+                    done_b += n;
+                    bool last = (n == 0 || done_b >= fsz);
                     if(n == 0 && !first) break;
                     auto* d = reinterpret_cast<PktDbDownloadData*>(buf.data());
                     memset(d, 0, sizeof(PktDbDownloadData));
@@ -1352,7 +1375,7 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
                     je->enqueue_file(bewe.data(), bewe.size());
                     if(n == 0 || last) break;
                 }
-                fclose(fp);
+                rd.close();
                 printf("[Central] DB_DOWNLOAD sent: '%s' (%.1fMB)\n", fn, fsz/1048576.0);
             } else {
                 printf("[Central] DB_DOWNLOAD_REQ: file not found '%s'\n", fpath.c_str());
@@ -1376,17 +1399,16 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             std::string db_base = db_base_dir();
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
-            struct stat _st{};
-            if(stat(fpath.c_str(), &_st) != 0){
+            if(!cold::exists(fpath)){
                 static const char* subs[3] = {"iq","audio","hist"};
                 bool found = false;
                 for(int i=0;i<3 && !found;i++){
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
-                    if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
+                    if(cold::exists(p)){ fpath = p; found = true; }
                 }
             }
             std::string ipath = SigMF::sidecar_path(fpath);
-            int r1 = remove(fpath.c_str());
+            int r1 = cold::remove(fpath);   // 평문 + 압축 보관본(.zst)
             int r2 = remove(ipath.c_str());
             if(r1 != 0)
                 printf("[Central] DB_DELETE FAILED: '%s' errno=%d (%s)\n", fpath.c_str(), errno, strerror(errno));
@@ -1414,13 +1436,12 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             std::string db_base = db_base_dir();
             const char* primary_sub = db_subdir_for(fn);
             std::string fpath = db_base + "/" + primary_sub + "/" + fn;
-            struct stat _st{};
-            if(stat(fpath.c_str(), &_st) != 0){
+            if(!cold::exists(fpath)){
                 static const char* subs[3] = {"iq","audio","hist"};
                 bool found = false;
                 for(int i=0;i<3 && !found;i++){
                     std::string p = db_base + "/" + subs[i] + "/" + fn;
-                    if(stat(p.c_str(), &_st) == 0){ fpath = p; found = true; }
+                    if(cold::exists(p)){ fpath = p; found = true; }
                 }
             }
             bool ok = SigMF::update_note(fpath, nt);
@@ -1701,8 +1722,8 @@ void CentralServer::handle_db_save_from_archive(std::shared_ptr<HostRoom> room,
         return;
     }
     std::string src = src_dir + "/" + r.key.filename;
-    struct stat sst{};
-    if(stat(src.c_str(), &sst) != 0 || !S_ISREG(sst.st_mode)){
+    uint64_t src_sz = 0; time_t src_mt = 0;   // 압축 보관본이면 원본 크기
+    if(!cold::stat_logical(src, src_sz, src_mt)){
         printf("[Central] DB_SAVE_FROM_ARCHIVE not found: %s\n", src.c_str());
         return;
     }
@@ -1714,22 +1735,20 @@ void CentralServer::handle_db_save_from_archive(std::shared_ptr<HostRoom> room,
     // 중복 판정: 같은 이름이 이미 있으면 크기를 비교한다. 같으면 같은 파일로 보고
     // 건너뛰고, 다르면 덮어쓴다 (db_unique_name 의 _2 접미사를 쓰지 않는다 —
     // 같은 아카이브 파일을 두 번 눌렀을 때 사본이 늘어나면 안 된다).
-    struct stat dst_st{};
-    if(stat(dst.c_str(), &dst_st) == 0 && S_ISREG(dst_st.st_mode) &&
-       (uint64_t)dst_st.st_size == (uint64_t)sst.st_size){
+    uint64_t dst_sz = 0; time_t dst_mt = 0;
+    if(cold::stat_logical(dst, dst_sz, dst_mt) && dst_sz == src_sz){
         printf("[Central] DB_SAVE_FROM_ARCHIVE already in DB (same size %.1fMB): %s\n",
-               sst.st_size/1048576.0, r.key.filename);
+               src_sz/1048576.0, r.key.filename);
         return;
     }
 
-    FILE* fi = fopen(src.c_str(), "rb");
-    if(!fi){
+    cold::Reader fi;
+    if(!fi.open(src)){
         printf("[Central] DB_SAVE_FROM_ARCHIVE open src failed: %s\n", src.c_str());
         return;
     }
     FILE* fo = fopen(dst.c_str(), "wb");
     if(!fo){
-        fclose(fi);
         printf("[Central] DB_SAVE_FROM_ARCHIVE open dst failed: %s\n", dst.c_str());
         return;
     }
@@ -1737,13 +1756,15 @@ void CentralServer::handle_db_save_from_archive(std::shared_ptr<HostRoom> room,
     uint64_t copied = 0;
     bool io_ok = true;
     for(;;){
-        size_t n = fread(buf.data(), 1, buf.size(), fi);
+        size_t n = fi.read(buf.data(), buf.size());
         if(n == 0) break;
         if(fwrite(buf.data(), 1, n, fo) != n){ io_ok = false; break; }
         copied += n;
     }
-    fclose(fi);
+    if(fi.error() || copied != src_sz) io_ok = false;
+    fi.close();
     fclose(fo);
+    if(io_ok) unlink((dst + cold::ZST).c_str());   // 덮어쓴 이름의 옛 압축본 제거
     if(!io_ok){
         unlink(dst.c_str());
         printf("[Central] DB_SAVE_FROM_ARCHIVE write failed (disk full?): %s\n", dst.c_str());
@@ -1778,7 +1799,7 @@ void CentralServer::broadcast_db_list(std::shared_ptr<HostRoom> room, JoinEntry*
     // 1단계: (mtime, path) 만 수집 — sidecar 파싱은 목록에 실릴 상위 500개만 한다.
     std::string db_base = db_base_dir();
 
-    struct Cand { time_t mtime; uint64_t size; std::string fp, fn; };
+    struct Cand { time_t mtime; uint64_t size; std::string fp, fn; bool zst; };
     std::vector<Cand> cands;
     auto scan_dir = [&](const std::string& dir, const char* allow_ext1, const char* allow_ext2){
         DIR* top = opendir(dir.c_str());
@@ -1787,6 +1808,14 @@ void CentralServer::broadcast_db_list(std::shared_ptr<HostRoom> room, JoinEntry*
         while((de = readdir(top))){
             if(de->d_name[0]=='.') continue;
             std::string fn(de->d_name);
+            // 압축 보관본(<원본>.zst): 원본 이름으로 싣는다. 평문이 아직 있으면 그쪽만.
+            std::string logical;
+            const bool zst = cold::strip_zst(fn, logical);
+            if(zst){
+                struct stat pst{};
+                if(stat((dir + "/" + logical).c_str(), &pst) == 0) continue;
+                fn = logical;
+            }
             // 허용 확장자만 (.wav, .bewehist). .info 등 제외.
             auto ends_with = [&](const char* ext){
                 size_t el = strlen(ext);
@@ -1795,10 +1824,11 @@ void CentralServer::broadcast_db_list(std::shared_ptr<HostRoom> room, JoinEntry*
             bool ok = (allow_ext1 && ends_with(allow_ext1)) ||
                       (allow_ext2 && ends_with(allow_ext2));
             if(!ok) continue;
-            std::string fp = dir + "/" + fn;
+            std::string fp = dir + "/" + fn;      // 논리 경로 (sidecar 기준)
             struct stat st{};
-            if(stat(fp.c_str(),&st)!=0 || !S_ISREG(st.st_mode)) continue;
-            cands.push_back({st.st_mtime, (uint64_t)st.st_size, std::move(fp), std::move(fn)});
+            std::string real = zst ? fp + cold::ZST : fp;
+            if(stat(real.c_str(),&st)!=0 || !S_ISREG(st.st_mode)) continue;
+            cands.push_back({st.st_mtime, (uint64_t)st.st_size, std::move(fp), std::move(fn), zst});
         }
         closedir(top);
     };
@@ -1828,6 +1858,8 @@ void CentralServer::broadcast_db_list(std::shared_ptr<HostRoom> room, JoinEntry*
         DbFileEntry& e = dst[i];
         strncpy(e.filename, cands[i].fn.c_str(), 127);
         e.size_bytes = cands[i].size;
+        uint64_t lsz = 0;
+        if(cands[i].zst && cold::zst_content_size(cands[i].fp + cold::ZST, lsz)) e.size_bytes = lsz;
         FILE* fi = fopen(SigMF::sidecar_path(cands[i].fp).c_str(), "r");
         if(fi){
             size_t n = fread(e.info_data, 1, sizeof(e.info_data)-1, fi);
@@ -1982,11 +2014,7 @@ static void send_arch_ack(std::shared_ptr<HostRoom>& room, const char* mod, cons
 
 // 오늘 .dat 전체를 out 으로 읽기
 static bool module_read_today(const char* mod, std::string& out){
-    FILE* f = fopen(module_store_today(mod).c_str(), "rb");
-    if(!f) return false;
-    char buf[8192]; size_t n;
-    while((n=fread(buf,1,sizeof(buf),f))>0) out.append(buf,n);
-    fclose(f); return true;
+    return cold::read_all(module_store_today(mod), out);
 }
 
 // ── AIS 온디맨드 스트림 빌더 (Central) ───────────────────────────────────────
@@ -2229,6 +2257,7 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         std::string path = module_archive_dir(mod, rx.date) + "/" + stn + ".jsonl";
         FILE* f = fopen(path.c_str(), "wb");        // 재push = 교체
         if(f){ size_t wr = fwrite(body.data(),1,body.size(),f); bool ok = (fclose(f)==0) && wr==body.size();
+               if(ok) unlink((path + cold::ZST).c_str());   // 교체된 옛 압축본 제거
                printf("[ARCH] %s %s %s: %zu bytes 저장\n", mod, rx.date, stn, body.size());
                send_arch_ack(room, mod, rx.date, 0, ok, 1, (uint32_t)body.size()); }
         return;
@@ -2358,10 +2387,18 @@ void CentralServer::handle_join_module_pipe(std::shared_ptr<JoinEntry> je,
                 if(!d2) continue;
                 struct dirent* fe;
                 while((fe = readdir(d2))){
-                    size_t l = strlen(fe->d_name);
-                    if(l<7 || strcmp(fe->d_name+l-6, ".jsonl")) continue;
-                    struct stat st{};
-                    if(stat((ddir+"/"+fe->d_name).c_str(), &st)==0){ bytes += (uint64_t)st.st_size; nst++; }
+                    if(fe->d_name[0]=='.') continue;
+                    std::string nm = fe->d_name, logical;
+                    const bool zst = cold::strip_zst(nm, logical);
+                    if(zst){
+                        struct stat pst{};
+                        if(stat((ddir+"/"+logical).c_str(), &pst)==0) continue;   // 평문이 정본
+                        nm = logical;
+                    }
+                    size_t l = nm.size();
+                    if(l<7 || nm.compare(l-6, 6, ".jsonl")) continue;
+                    uint64_t sz = 0; time_t mt = 0;
+                    if(cold::stat_logical(ddir+"/"+nm, sz, mt)){ bytes += sz; nst++; }
                 }
                 closedir(d2);
                 if(!nst) continue;
@@ -2393,15 +2430,19 @@ void CentralServer::handle_join_module_pipe(std::shared_ptr<JoinEntry> je,
             if(d2){
                 struct dirent* fe;
                 while((fe = readdir(d2))){
-                    size_t l = strlen(fe->d_name);
-                    if(l<7 || strcmp(fe->d_name+l-6, ".jsonl")) continue;
+                    if(fe->d_name[0]=='.') continue;
+                    std::string nm = fe->d_name, logical;
+                    const bool zst = cold::strip_zst(nm, logical);
+                    if(zst){
+                        struct stat pst{};
+                        if(stat((ddir+"/"+logical).c_str(), &pst)==0) continue;   // 평문이 정본
+                        nm = logical;
+                    }
+                    size_t l = nm.size();
+                    if(l<7 || nm.compare(l-6, 6, ".jsonl")) continue;
                     std::string content;
-                    FILE* f = fopen((ddir+"/"+fe->d_name).c_str(), "rb");
-                    if(!f) continue;
-                    char b[8192]; size_t n;
-                    while((n=fread(b,1,sizeof(b),f))>0) content.append(b,n);
-                    fclose(f);
-                    char stn[24]={}; memcpy(stn, fe->d_name, std::min(l-6, sizeof(stn)-1));  // 파일명(확장자 제외)=기지 표시명
+                    if(!cold::read_all(ddir+"/"+nm, content)) continue;   // 압축 보관본 투명 해제
+                    char stn[24]={}; memcpy(stn, nm.data(), std::min(l-6, sizeof(stn)-1));  // 파일명(확장자 제외)=기지 표시명
                     uint32_t fl = (uint32_t)content.size();
                     body.append(stn, 24);
                     body.append((const char*)&fl, 4);

@@ -17,7 +17,7 @@
 namespace acars_mod {
 
 std::mutex            mtx;
-std::vector<AcarsMsg> msglog;
+std::deque<AcarsMsg> msglog;
 bool                  scroll = true;
 char                  filter[64] = {};
 
@@ -250,7 +250,7 @@ static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t 
 }
 
 // ── 과거조회(Hist): 라이브 log 대피/복원 + 과거 JSONL 오버레이 ──────────────
-static std::vector<AcarsMsg> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
+static std::deque<AcarsMsg> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
 static void log_stash(){
     std::lock_guard<std::mutex> lk(mtx);
     g_stash = std::move(msglog); msglog.clear();   // move: 이전 잔여 버퍼 폐기
@@ -281,7 +281,7 @@ void local_load_today(FFTViewer& v){
     store_parse_jsonl(body.data(), body.size(), parsed);
     for(auto& m : parsed) strncpy(m.station, "LOCAL", sizeof(m.station)-1);
     std::lock_guard<std::mutex> lk(mtx);
-    if(!parsed.empty()) msglog = std::move(parsed);
+    if(!parsed.empty()) msglog.assign(parsed.begin(), parsed.end());
     if((int)msglog.size() > LOG_MAX) msglog.erase(msglog.begin(), msglog.end()-LOG_MAX);
     scroll = true;
 }

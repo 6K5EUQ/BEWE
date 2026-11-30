@@ -9,6 +9,7 @@ add_executable(bewe_central
     central_mission_archive.cpp
     emitter_db.cpp
     info_parse.cpp
+    cold_store.cpp
 )
 target_include_directories(bewe_central PRIVATE . ${CMAKE_SOURCE_DIR}/../src)
 find_package(ZLIB REQUIRED)

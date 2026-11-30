@@ -539,7 +539,7 @@ void FFTViewer::capture_and_process(){
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
             // ① Off-lock: capture 전용 FFTW/VOLK 자원 재구성
-            fftwf_destroy_plan(fft_plan); fftwf_free(fft_in); fftwf_free(fft_out);
+            bewe_fftw_destroy(fft_plan); fftwf_free(fft_in); fftwf_free(fft_out);
             fft_in =fftwf_alloc_complex(new_fft_sz);
             fft_out=fftwf_alloc_complex(new_fft_sz);
             memset(fft_in, 0, new_fft_sz*sizeof(fftwf_complex));

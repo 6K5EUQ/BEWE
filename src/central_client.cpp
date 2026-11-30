@@ -300,8 +300,10 @@ void CentralClient::stop_mux_adapter(){
     }
     std::lock_guard<std::mutex> lk(mux_joins_mtx_);
     for(auto& [id, jp] : mux_joins_){
-        if(jp->local_fd  >= 0){ shutdown(jp->local_fd,  SHUT_RDWR); close(jp->local_fd);  }
-        if(jp->remote_fd >= 0){ shutdown(jp->remote_fd, SHUT_RDWR); close(jp->remote_fd); }
+        // local_fd 는 NetServer(inject_fd 한 ClientConn)가 소유 — shutdown 만 하면 그쪽
+        // client_loop 가 깨어나 drop_client 에서 한 번 close 한다 (CONN_CLOSE 경로와 동일).
+        if(jp->local_fd  >= 0){ shutdown(jp->local_fd,  SHUT_RDWR); jp->local_fd = -1; }
+        if(jp->remote_fd >= 0){ shutdown(jp->remote_fd, SHUT_RDWR); close(jp->remote_fd); jp->remote_fd = -1; }
         if(jp->thr.joinable()) jp->thr.detach();
     }
     mux_joins_.clear();
@@ -325,10 +327,14 @@ void CentralClient::mux_loop(int central_fd,
         auto now = std::chrono::steady_clock::now();
         double win_sec = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats_last).count() / 1000.0;
         if(win_sec < 2.999) return;
-        long long uptime = std::chrono::duration_cast<std::chrono::seconds>(now - stats_start).count();
         uint64_t t=stat_tx_total_bytes.load(), f=stat_tx_fft_bytes.load();
         uint64_t a=stat_tx_audio_bytes.load();
         uint64_t fl=stat_tx_file_bytes.load();
+        // JOIN 이 있거나 파일 전송 중이면 3초마다, 아니면 60초마다 (무접속 로그 도배 방지)
+        bool busy = (fl != sp_file);
+        if(!busy){ std::lock_guard<std::mutex> lk(mux_joins_mtx_); busy = !mux_joins_.empty(); }
+        if(!busy && win_sec < 59.999) return;
+        long long uptime = std::chrono::duration_cast<std::chrono::seconds>(now - stats_start).count();
         bewe_log_push(0,"[HOST] room='%s' uptime=%llds | trans: %.1f KB/s | fft=%.1f KB/s audio=%.1f KB/s File=%.0f KB/s\n",
             stat_room_id.c_str(), uptime,
             (double)(t-sp_tot)/win_sec/1024.0,
@@ -473,8 +479,9 @@ void CentralClient::mux_loop(int central_fd,
                     bool no_drop = false;
                     uint8_t btype = hdr[4];
                     if(btype == 0x02 || btype == 0x06 || btype == 0x0F
-                       || btype == 0x0D || btype == 0x0E)   // FILE_DATA + FILE_META
-                        no_drop = true;  // AUTH_ACK, CMD_ACK, REGION_RESPONSE, FILE_*
+                       || btype == 0x0D || btype == 0x0E    // FILE_DATA + FILE_META
+                       || btype == 0x20)                    // IQ_CHUNK (요청 JOIN 단일 전송)
+                        no_drop = true;  // AUTH_ACK, CMD_ACK, REGION_RESPONSE, FILE_*, IQ_CHUNK
                     CentralMuxHdr mh{}; mh.conn_id=cid;
                     mh.type = static_cast<uint8_t>(CentralMuxType::DATA);
                     mh.len  = (uint32_t)pkt.size();

@@ -1,7 +1,6 @@
 #include "fft_viewer.hpp"
 #include "frame_analyze.hpp"   // Bits 뷰 프레임 구조 자동 추출
 #include "detect_base.hpp"
-#include "iq_filename.hpp"
 #include "sigmf.hpp"
 #include <clocale>   // setlocale — 한글 IME(XIM) 활성화
 #include "login.hpp"
@@ -3462,7 +3461,7 @@ void run_streaming_viewer(){
                         is_region_iq = true; break;
                     }
             }
-            // 영역 IQ 요청 결과 > record/iq에 저장됨, rec_iq_files에 추가 + .info 생성
+            // 영역 IQ 요청 결과 > record/iq에 저장됨, .info 생성 + 목록 재스캔
             if(is_region_iq){
                 // 길이 = 실제 데이터 (ci16 IQ 4B/샘플). req_time_* 는 HOST wall_time(초) 라 ±1 s 잘린다.
                 struct stat rst{};
@@ -3473,8 +3472,8 @@ void run_streaming_viewer(){
                     rgn_cf_mhz, rgn_bw_khz, rgn_dur_sec, "",
                     login_get_id(), v.station_name.c_str(),
                     rgn_start_wt, rgn_sr);
-                bool f2=false; for(auto& s:rec_iq_files) if(s==name){f2=true;break;}
-                if(!f2) rec_iq_files.push_back(name);
+                // recv 스레드 → 목록 직접 수정 대신 UI 스레드 재스캔에 일임
+                g_arch_rescan.store(true);
             }
         };
 
@@ -3848,16 +3847,7 @@ void run_streaming_viewer(){
                             break;
                         }
                 }
-                // record 목록에 추가
-                bool is_iq = (is_iq_filename(d->filename));
-                std::string fn2(d->filename);
-                if(is_iq){
-                    bool dup=false; for(auto& s:rec_iq_files) if(s==fn2){dup=true;break;}
-                    if(!dup) rec_iq_files.push_back(fn2);
-                } else {
-                    bool dup=false; for(auto& s:rec_audio_files) if(s==fn2){dup=true;break;}
-                    if(!dup) rec_audio_files.push_back(fn2);
-                }
+                // 목록은 UI 스레드 재스캔이 재구성 (recv 스레드에서 직접 수정 금지)
                 // 캐시 무효화: 다운로드 진행중 stat()으로 캐싱된 작은 size 폐기
                 g_arch_rescan.store(true);
             }
@@ -8399,12 +8389,12 @@ void run_streaming_viewer(){
                         pw_n_avg=0;
                         if(pwin>=fft_n){
                             if(pw_plan_n!=fft_n){
-                                if(pw_plan) fftwf_destroy_plan(pw_plan);
+                                if(pw_plan) bewe_fftw_destroy(pw_plan);
                                 if(pw_fin)  fftwf_free(pw_fin);
                                 if(pw_fout) fftwf_free(pw_fout);
                                 pw_fin=(fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex)*fft_n);
                                 pw_fout=(fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex)*fft_n);
-                                pw_plan=fftwf_plan_dft_1d(fft_n,pw_fin,pw_fout,FFTW_FORWARD,FFTW_ESTIMATE);
+                                pw_plan=bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(fft_n,pw_fin,pw_fout,FFTW_FORWARD,FFTW_ESTIMATE); });
                                 pw_win.resize(fft_n);
                                 for(int i=0;i<fft_n;i++){
                                     double x=2.0*M_PI*i/(fft_n-1);

@@ -2,6 +2,7 @@
 #include "bewe_paths.hpp"
 #include "sigmf.hpp"
 #include <fftw3.h>
+#include "fftw_lock.hpp"
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -118,9 +119,9 @@ void FFTViewer::sa_start(const std::string& wav_path){
         // ── FFTW 플랜 ─────────────────────────────────────────────────────
         std::vector<float> in_f(actual_fft_n*2);
         fftwf_complex* out = (fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex)*actual_fft_n);
-        fftwf_plan plan = fftwf_plan_dft_1d(actual_fft_n,
+        fftwf_plan plan = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(actual_fft_n,
                               (fftwf_complex*)in_f.data(), out,
-                              FFTW_FORWARD, FFTW_ESTIMATE);
+                              FFTW_FORWARD, FFTW_ESTIMATE); });
 
         int64_t hop  = actual_fft_n;
         int64_t rows = n_samples / hop;
@@ -129,7 +130,7 @@ void FFTViewer::sa_start(const std::string& wav_path){
             hop  = std::max((int64_t)1, hop / 2);
             rows = (n_samples - actual_fft_n) / hop + 1;
         }
-        if(rows < 1){ fftwf_destroy_plan(plan); fftwf_free(out); sa_computing.store(false); return; }
+        if(rows < 1){ bewe_fftw_destroy(plan); fftwf_free(out); sa_computing.store(false); return; }
 
         // ── power 누산 → normalize 범위 파악 ─────────────────────────────
         // 첫 패스: min/max dB 파악
@@ -159,7 +160,7 @@ void FFTViewer::sa_start(const std::string& wav_path){
             all_db[r*actual_fft_n + half] = all_db[r*actual_fft_n + half - 1];
         }
 
-        fftwf_destroy_plan(plan); fftwf_free(out);
+        bewe_fftw_destroy(plan); fftwf_free(out);
 
         // ── 히스토그램 이퀄라이제이션으로 대비 극대화 ───────────────────
         // 1) dB 범위 파악 (1st~99th percentile) — nth_element 2단계 (전체 sort 회피)
@@ -275,9 +276,9 @@ void FFTViewer::sa_recompute_from_iq(bool reset_view){
         // FFTW
         std::vector<float> in_f(actual_fft_n*2);
         fftwf_complex* out = (fftwf_complex*)fftwf_malloc(sizeof(fftwf_complex)*actual_fft_n);
-        fftwf_plan plan = fftwf_plan_dft_1d(actual_fft_n,
+        fftwf_plan plan = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(actual_fft_n,
                               (fftwf_complex*)in_f.data(), out,
-                              FFTW_FORWARD, FFTW_ESTIMATE);
+                              FFTW_FORWARD, FFTW_ESTIMATE); });
 
         int64_t hop = actual_fft_n;
         int64_t rows = n_samples / hop;
@@ -285,7 +286,7 @@ void FFTViewer::sa_recompute_from_iq(bool reset_view){
             hop = std::max((int64_t)1, hop / 2);
             rows = (n_samples - actual_fft_n) / hop + 1;
         }
-        if(rows < 1){ fftwf_destroy_plan(plan); fftwf_free(out); sa_computing.store(false); return; }
+        if(rows < 1){ bewe_fftw_destroy(plan); fftwf_free(out); sa_computing.store(false); return; }
 
         // float IQ → FFT (scale = 1/fft_n, IQ 이미 [-1,1] 정규화됨)
         const float scale = 1.0f / actual_fft_n;
@@ -309,7 +310,7 @@ void FFTViewer::sa_recompute_from_iq(bool reset_view){
             }
             all_db[r*actual_fft_n + half] = all_db[r*actual_fft_n + half - 1];
         }
-        fftwf_destroy_plan(plan); fftwf_free(out);
+        bewe_fftw_destroy(plan); fftwf_free(out);
 
         // 히스토그램 이퀄라이제이션 — nth_element 2단계 (전체 sort 회피)
         std::vector<float> sorted_db(all_db);

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <deque>
 #include <vector>
 
 struct FFTViewer;
@@ -12,7 +13,7 @@ struct FFTViewer;
 namespace wifi_mod {
 
 extern std::mutex               mtx;
-extern std::vector<WifiRecord>  log;     // 표시 로그
+extern std::deque<WifiRecord>  log;     // 표시 로그
 extern char                     filter[64];
 constexpr int LOG_MAX = 20000;
 

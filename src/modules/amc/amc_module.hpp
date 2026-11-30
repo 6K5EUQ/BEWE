@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <deque>
 #include <vector>
 
 struct FFTViewer;
@@ -12,7 +13,7 @@ struct FFTViewer;
 namespace amc_mod {
 
 extern std::mutex              mtx;
-extern std::vector<AmcRecord>  log;
+extern std::deque<AmcRecord>  log;
 constexpr int LOG_MAX = 100000;
 
 // 워커 슬롯 접근자 (amc_module.cpp)

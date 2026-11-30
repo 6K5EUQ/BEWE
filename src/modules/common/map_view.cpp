@@ -309,7 +309,9 @@ MapResult draw_map(const char* id, MapView& v, const std::vector<MapPoint>& pts,
     }
 
     // ── OSM 한국 해안선 (KR_OSM_COAST: interleaved lat,lon, NAN 끊김, 화면밖 컬링) ──
-    // 카메라(bbox)/크기 변경 시만 재투영 → v._coast 세그먼트(p0 상대 px) 캐시, 정지 프레임은 재방출만.
+    // 카메라(bbox)/크기 변경 시만 재투영 → v._coast 폴리라인(p0 상대 px) 캐시, 정지 프레임은 재방출만.
+    // v._coast = x,y,x,y,...,NAN,NAN 반복 (런 하나 = 끊김 없는 가시 구간).
+    // 직전 채택점에서 COAST_MERGE_PX 미만인 점은 합침 (원래 선에서의 편차 < 그 값) → 줌아웃 시 세그 수 급감.
     if(v.show_coast && kr_active){
         bool changed = v.lat0!=v._co_lat0 || v.lat1!=v._co_lat1
                     || v.lon0!=v._co_lon0 || v.lon1!=v._co_lon1
@@ -317,7 +319,20 @@ MapResult draw_map(const char* id, MapView& v, const std::vector<MapPoint>& pts,
         if(changed){
             v._co_lat0=v.lat0; v._co_lat1=v.lat1; v._co_lon0=v.lon0; v._co_lon1=v.lon1; v._co_W=W; v._co_H=H;
             v._coast.clear();
+            const float COAST_MERGE_PX = 0.5f;
+            const float m2 = COAST_MERGE_PX*COAST_MERGE_PX;
             double latsp=v.lat1-v.lat0, lonsp=v.lon1-v.lon0;
+            size_t run0=0; bool inrun=false;
+            bool pend=false; float ex=0,ey=0;      // 합쳐져 아직 안 넣은 최신점 (런 끝에서 보존)
+            float kx=0,ky=0;                        // 마지막 채택점
+            auto put=[&](float x,float y){ v._coast.push_back(x); v._coast.push_back(y); kx=x; ky=y; };
+            auto end_run=[&](){
+                if(!inrun) return;
+                if(pend){ put(ex,ey); pend=false; }
+                if(v._coast.size()-run0 >= 4){ v._coast.push_back(NAN); v._coast.push_back(NAN); }
+                else v._coast.resize(run0);
+                inrun=false;
+            };
             for(const CoastChunk& c : coast_chunks()){
                 if((double)c.la1<v.lat0||(double)c.la0>v.lat1||(double)c.lo1<v.lon0||(double)c.lo0>v.lon1)
                     continue;                                   // 뷰 무교차 → 통째 스킵 (기존 세그 컬링과 동치)
@@ -327,17 +342,27 @@ MapResult draw_map(const char* id, MapView& v, const std::vector<MapPoint>& pts,
                     float qy=(float)((v.lat1-KR_OSM_COAST[i])/latsp*H);
                     if(have){
                         bool out=(px<0&&qx<0)||(px>W&&qx>W)||(py<0&&qy<0)||(py>H&&qy>H);
-                        if(!out){ v._coast.push_back(px); v._coast.push_back(py);
-                                  v._coast.push_back(qx); v._coast.push_back(qy); }
+                        if(out) end_run();
+                        else {
+                            if(!inrun){ run0=v._coast.size(); inrun=true; put(px,py); }
+                            float dx=qx-kx, dy=qy-ky;
+                            if(dx*dx+dy*dy >= m2){ put(qx,qy); pend=false; }
+                            else { pend=true; ex=qx; ey=qy; }
+                        }
                     }
                     px=qx; py=qy; have=true;
                 }
+                end_run();                                      // 청크 경계 (경계점 중복이라 다음 런과 이어짐)
             }
         }
-        for(size_t i=0;i+3<v._coast.size();i+=4)
-            dl->AddLine(ImVec2(p0.x+v._coast[i],  p0.y+v._coast[i+1]),
-                        ImVec2(p0.x+v._coast[i+2],p0.y+v._coast[i+3]),
-                        IM_COL32(120,150,175,255), 1.2f);
+        static std::vector<ImVec2> run;
+        const ImU32 cc=IM_COL32(120,150,175,255);
+        run.clear();
+        for(size_t i=0;i+1<v._coast.size();i+=2){
+            float x=v._coast[i];
+            if(std::isnan(x)){ dl->AddPolyline(run.data(), (int)run.size(), cc, ImDrawFlags_None, 1.2f); run.clear(); }
+            else run.push_back(ImVec2(p0.x+x, p0.y+v._coast[i+1]));
+        }
     }
     dl->PopClipRect();   // KR bbox 클립 해제 (격자/마커는 전체 캔버스에)
 

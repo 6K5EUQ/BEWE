@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <deque>
 #include <vector>
 
 struct FFTViewer;
@@ -23,7 +24,7 @@ struct __attribute__((packed)) WireMsg {
 
 // ── 디코드 로그 (표시) ──
 extern std::mutex            mtx;
-extern std::vector<AcarsMsg> msglog;
+extern std::deque<AcarsMsg> msglog;
 extern bool                  scroll;
 extern char                  filter[64];
 constexpr int LOG_MAX = 100000;

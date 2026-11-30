@@ -11,6 +11,7 @@
 #include <cmath>
 #include <functional>
 #include <fftw3.h>
+#include "fftw_lock.hpp"
 #include "wifi_meta.hpp"
 
 namespace wifi_ofdm {
@@ -108,16 +109,17 @@ static inline uint32_t crc32_802(const uint8_t* d, size_t n){
 struct FFT64 {
     fftwf_complex *i,*o; fftwf_plan p; cf ltf_t[64];
     FFT64(){ i=fftwf_alloc_complex(64); o=fftwf_alloc_complex(64);
-        p=fftwf_plan_dft_1d(64,i,o,FFTW_FORWARD,FFTW_ESTIMATE);
+        p=bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(64,i,o,FFTW_FORWARD,FFTW_ESTIMATE); });
         // LTF time 기준 (matched-filter 용): IFFT of LONG/LTF_FREQ
         fftwf_complex *fi=fftwf_alloc_complex(64),*fo=fftwf_alloc_complex(64);
-        fftwf_plan ip=fftwf_plan_dft_1d(64,fi,fo,FFTW_BACKWARD,FFTW_ESTIMATE);
+        fftwf_plan ip=bewe_fftw_locked([&]{ return fftwf_plan_dft_1d(64,fi,fo,FFTW_BACKWARD,FFTW_ESTIMATE); });
         for(int k=0;k<64;k++){fi[k][0]=0;fi[k][1]=0;}
         for(int sc=-26;sc<=26;sc++) fi[ofdm_bin(sc)][0]=LTF_FREQ[sc+26];
         fftwf_execute(ip); for(int k=0;k<64;k++) ltf_t[k]=cf(fo[k][0],fo[k][1])/64.0f;
-        fftwf_destroy_plan(ip); fftwf_free(fi); fftwf_free(fo);
+        bewe_fftw_destroy(ip); fftwf_free(fi); fftwf_free(fo);
     }
-    ~FFT64(){ fftwf_destroy_plan(p); fftwf_free(i); fftwf_free(o); }
+    ~FFT64(){ bewe_fftw_destroy(p);   // thread_local — 스레드 종료 시에도 락
+    fftwf_free(i); fftwf_free(o); }
     void run(const cf* t, cf* f){ for(int k=0;k<64;k++){i[k][0]=t[k].real();i[k][1]=t[k].imag();}
         fftwf_execute(p); for(int k=0;k<64;k++) f[k]=cf(o[k][0],o[k][1]); }
 };

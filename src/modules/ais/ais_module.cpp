@@ -19,7 +19,7 @@
 namespace ais_mod {
 
 std::mutex             mtx;
-std::vector<AisRecord> log;      // 변형 시 반드시 log_gen++ (뷰 캐시 무효화)
+std::deque<AisRecord> log;      // 변형 시 반드시 log_gen++ (뷰 캐시 무효화)
 uint64_t               log_gen = 0;
 char                   filter[64] = {};
 
@@ -181,7 +181,7 @@ static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t 
 }
 
 // ── 과거조회(Hist): 라이브 log 대피/복원 + 과거 JSONL 오버레이 ──────────────
-static std::vector<AisRecord> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
+static std::deque<AisRecord> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
 static void log_stash(){
     std::lock_guard<std::mutex> lk(mtx);
     g_stash = std::move(log); log.clear();   // move: 이전 잔여 버퍼 폐기
@@ -241,7 +241,7 @@ void local_load_today(FFTViewer& v){
     store_parse_jsonl(body.data(), body.size(), parsed);
     for(auto& m : parsed) strncpy(m.station, "LOCAL", sizeof(m.station)-1);
     std::lock_guard<std::mutex> lk(mtx);
-    if(!parsed.empty()) log = std::move(parsed);
+    if(!parsed.empty()) log.assign(parsed.begin(), parsed.end());
     if((int)log.size() > LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
     log_gen++;
 }

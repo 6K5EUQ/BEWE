@@ -5,6 +5,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <deque>
 #include <vector>
 
 struct FFTViewer;
@@ -12,7 +13,7 @@ struct FFTViewer;
 namespace adsb_mod {
 
 extern std::mutex               mtx;
-extern std::vector<AdsbRecord>  log;
+extern std::deque<AdsbRecord>  log;
 extern char                     filter[64];
 constexpr int LOG_MAX = 100000;
 

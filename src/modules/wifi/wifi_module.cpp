@@ -17,7 +17,7 @@
 namespace wifi_mod {
 
 std::mutex              mtx;
-std::vector<WifiRecord> log;
+std::deque<WifiRecord> log;
 char                    filter[64] = {};
 
 // ── 워커 슬롯 ──────────────────────────────────────────────────────────────
@@ -151,7 +151,7 @@ static void on_data(FFTViewer& v, const char* station, const uint8_t* d, size_t 
 }
 
 // ── 과거조회(Hist): 라이브 log 대피/복원 + 과거 JSONL 오버레이 ──────────────
-static std::vector<WifiRecord> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
+static std::deque<WifiRecord> g_stash;   // Hist 진입 시 라이브 log 대피 버퍼
 static void log_stash(){
     std::lock_guard<std::mutex> lk(mtx);
     g_stash = std::move(log); log.clear();   // move: 이전 잔여 버퍼 폐기
@@ -180,7 +180,7 @@ void local_load_today(FFTViewer& v){
     std::vector<WifiRecord> parsed;
     store_parse_jsonl(body.data(), body.size(), parsed);
     std::lock_guard<std::mutex> lk(mtx);
-    if(!parsed.empty()) log = std::move(parsed);
+    if(!parsed.empty()) log.assign(parsed.begin(), parsed.end());
     if((int)log.size() > LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
 }
 #endif

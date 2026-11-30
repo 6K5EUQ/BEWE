@@ -2,6 +2,7 @@
 #include "sigmf.hpp"
 #include "bewe_paths.hpp"
 #include <fftw3.h>
+#include "fftw_lock.hpp"
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -24,15 +25,15 @@ double Frame::stable_frac() const {
 // 복소 신호를 FFT 영역에서 길이 m 으로 늘린다 (대역제한 보간 — Python 검증과 동일)
 static std::vector<std::complex<float>> resample(const std::complex<float>* z, size_t n, size_t m){
     std::vector<std::complex<float>> X(n), Y(m, 0.f), out(m);
-    fftwf_plan p1 = fftwf_plan_dft_1d((int)n, (fftwf_complex*)const_cast<std::complex<float>*>(z),
-                                      (fftwf_complex*)X.data(), FFTW_FORWARD, FFTW_ESTIMATE);
-    fftwf_execute(p1); fftwf_destroy_plan(p1);
+    fftwf_plan p1 = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d((int)n, (fftwf_complex*)const_cast<std::complex<float>*>(z),
+                                      (fftwf_complex*)X.data(), FFTW_FORWARD, FFTW_ESTIMATE); });
+    fftwf_execute(p1); bewe_fftw_destroy(p1);
     const size_t h = (n + 1) / 2;                // 양의 주파수 [0,h), 음의 [h,n)
     for(size_t i = 0; i < h; i++)        Y[i] = X[i];
     for(size_t i = h; i < n; i++)        Y[m - (n - i)] = X[i];
-    fftwf_plan p2 = fftwf_plan_dft_1d((int)m, (fftwf_complex*)Y.data(),
-                                      (fftwf_complex*)out.data(), FFTW_BACKWARD, FFTW_ESTIMATE);
-    fftwf_execute(p2); fftwf_destroy_plan(p2);
+    fftwf_plan p2 = bewe_fftw_locked([&]{ return fftwf_plan_dft_1d((int)m, (fftwf_complex*)Y.data(),
+                                      (fftwf_complex*)out.data(), FFTW_BACKWARD, FFTW_ESTIMATE); });
+    fftwf_execute(p2); bewe_fftw_destroy(p2);
     const float s = 1.0f / n;
     for(auto& v : out) v *= s;
     return out;
@@ -43,13 +44,13 @@ static std::vector<double> circ_corr(const std::vector<double>& a, const std::ve
     const int n = (int)a.size();
     std::vector<std::complex<float>> A(n/2+1), B(n/2+1);
     std::vector<float> ta(a.begin(), a.end()), tb(b.begin(), b.end()), c(n);
-    fftwf_plan pa = fftwf_plan_dft_r2c_1d(n, ta.data(), (fftwf_complex*)A.data(), FFTW_ESTIMATE);
-    fftwf_plan pb = fftwf_plan_dft_r2c_1d(n, tb.data(), (fftwf_complex*)B.data(), FFTW_ESTIMATE);
+    fftwf_plan pa = bewe_fftw_locked([&]{ return fftwf_plan_dft_r2c_1d(n, ta.data(), (fftwf_complex*)A.data(), FFTW_ESTIMATE); });
+    fftwf_plan pb = bewe_fftw_locked([&]{ return fftwf_plan_dft_r2c_1d(n, tb.data(), (fftwf_complex*)B.data(), FFTW_ESTIMATE); });
     fftwf_execute(pa); fftwf_execute(pb);
     for(int i = 0; i <= n/2; i++) A[i] *= std::conj(B[i]);
-    fftwf_plan pc = fftwf_plan_dft_c2r_1d(n, (fftwf_complex*)A.data(), c.data(), FFTW_ESTIMATE);
+    fftwf_plan pc = bewe_fftw_locked([&]{ return fftwf_plan_dft_c2r_1d(n, (fftwf_complex*)A.data(), c.data(), FFTW_ESTIMATE); });
     fftwf_execute(pc);
-    fftwf_destroy_plan(pa); fftwf_destroy_plan(pb); fftwf_destroy_plan(pc);
+    bewe_fftw_destroy(pa); bewe_fftw_destroy(pb); bewe_fftw_destroy(pc);
     return std::vector<double>(c.begin(), c.end());   // 크기 비교만 하므로 1/n 생략
 }
 
@@ -117,8 +118,8 @@ Result run(const std::string& path){
     mean /= (y.size() - 1);
     for(size_t i = 1; i < y.size(); i++) d[i] -= (float)mean;
     std::vector<std::complex<float>> D(N/2+1);
-    fftwf_plan pd = fftwf_plan_dft_r2c_1d((int)N, d.data(), (fftwf_complex*)D.data(), FFTW_ESTIMATE);
-    fftwf_execute(pd); fftwf_destroy_plan(pd);
+    fftwf_plan pd = bewe_fftw_locked([&]{ return fftwf_plan_dft_r2c_1d((int)N, d.data(), (fftwf_complex*)D.data(), FFTW_ESTIMATE); });
+    fftwf_execute(pd); bewe_fftw_destroy(pd);
     d.clear(); d.shrink_to_fit();
     size_t k_lo = (size_t)(RATE_LO * N / FS), k_hi = (size_t)(RATE_HI * N / FS), kb = k_lo;
     for(size_t k = k_lo; k <= k_hi; k++) if(std::norm(D[k]) > std::norm(D[kb])) kb = k;

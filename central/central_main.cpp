@@ -1,4 +1,5 @@
 #include "central_server.hpp"
+#include "cold_store.hpp"
 #include <cstdio>
 #include <cstring>
 #include <csignal>
@@ -96,6 +97,7 @@ int main(int argc, char** argv){
         return 1;
     }
     std::thread tle_th(tle_sync_thread, std::cref(g_should_stop));
+    std::thread cold_th(cold::compaction_thread, std::cref(g_should_stop));   // 콜드 데이터 zstd 보관
 
     // sig handler는 flag만 set. 메인 루프가 polling으로 stop() 호출 — 재진입/락 데드락 방지.
     while(!g_should_stop.load()){
@@ -103,6 +105,7 @@ int main(int argc, char** argv){
     }
     printf("[Central] received shutdown signal, stopping...\n");
     if(tle_th.joinable()) tle_th.join();
+    if(cold_th.joinable()) cold_th.join();
     central_srv.stop();
     printf("[Central] shutdown complete\n");
     return 0;
