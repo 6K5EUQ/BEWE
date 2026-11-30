@@ -70,6 +70,8 @@ if(CLI)
     add_executable(BEWE
         src/main.cpp
         src/cli_host.cpp
+        src/local_station.cpp
+        src/local_relay.cpp
         src/host_state.cpp
         src/fft_viewer.cpp
         src/bladerf_io.cpp
@@ -213,6 +215,7 @@ else()
         src/df_view.cpp
         src/df_join.cpp
         src/session_spawn.cpp
+        src/local_station.cpp
         ${IMGUI_SOURCES}
     )
 

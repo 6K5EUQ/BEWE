@@ -28,6 +28,8 @@ df::MrcStatus kraken_mrc_status();
 #include "kst_time.hpp"
 #include <sstream>
 #include "long_waterfall.hpp"
+#include "local_station.hpp"
+#include "local_relay.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -44,7 +46,10 @@ df::MrcStatus kraken_mrc_status();
 #include <chrono>
 #include <poll.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <termios.h>
+#include <sys/prctl.h>
+#include <cerrno>
 #include <sys/stat.h>
 
 // ── bewe_log (ui.cpp 대체) ───────────────────────────────────────────────
@@ -839,7 +844,30 @@ static std::string prompt_input(const char* label, const char* def=nullptr){
 // EOF 가 된다. EOF 파이프에 poll(STDIN, timeout) 은 즉시 POLLHUP 리턴이라 메인 루프
 // sleep 이 전혀 안 걸려 코어 하나를 통째로 스핀 — EOF 감지 후엔 plain sleep 사용.
 static bool g_stdin_eof = false;
+// LOCAL: stdin = cmd FIFO (O_NONBLOCK). 줄바꿈 없는 조각이 들어와도 fgets 처럼 막히지 않게
+// 자체 버퍼에 모았다가 완성된 줄만 내준다.
+static bool        g_stdin_fifo = false;
+static std::string g_stdin_acc;
 static bool read_line_nb(std::string& out){
+    if(g_stdin_fifo){
+        for(;;){
+            size_t nl = g_stdin_acc.find('\n');
+            if(nl != std::string::npos){
+                std::string ln = g_stdin_acc.substr(0, nl);
+                g_stdin_acc.erase(0, nl + 1);
+                while(!ln.empty() && ln.back() == '\r') ln.pop_back();
+                if(ln.empty()) continue;
+                out = ln;
+                return true;
+            }
+            char buf[512];
+            ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+            if(n <= 0) return false;
+            g_stdin_acc.append(buf, (size_t)n);
+            if(g_stdin_acc.size() > 8192 && g_stdin_acc.find('\n') == std::string::npos)
+                g_stdin_acc.clear();      // 줄바꿈 없는 쓰레기 — 버린다
+        }
+    }
     if(g_stdin_eof) return false;
     struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
     if(poll(&pfd,1,0)<=0) return false;
@@ -894,19 +922,49 @@ void run_cli_host(){
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
 
-    // ── Interactive prompts ──────────────────────────────────────────────
-    bewe_log_push(0,"\n=== WELCOME TO BEWE HOST CLI ====\n\n");
+    // ── LOCAL 기지 (--local) ─────────────────────────────────────────────
+    // 이 PC 의 SDR 을 이 PC 에서만 쓴다. 로그인·위치 메뉴가 없고 Central 에 절대 붙지
+    // 않는다 (아래 central_host 를 비워 Central 블록 전체를 건너뛴다). 명령은 stdin 대신
+    // 런타임 디렉터리의 cmd FIFO 로 받는다 — GUI 의 LOCAL 버튼과 자동화가 같은 길을 쓴다.
+    const bool local_mode = g_session_args.local;
+    if(local_mode){
+        LocalStation::Info running = LocalStation::query();
+        if(running.running || !LocalStation::acquire()){
+            fprintf(stderr, "[BEWE] local station already running (pid %d, port %d)\n",
+                    (int)running.pid, running.port);
+            std::exit(2);
+        }
+        extern FILE* g_bewe_log_tee;
+        g_bewe_log_tee = fopen(LocalStation::path("log").c_str(), "w");
+        if(!LocalStation::redirect_stdin_to_fifo()){
+            fprintf(stderr, "[BEWE] cannot create %s\n", LocalStation::path("cmd").c_str());
+            LocalStation::release();
+            std::exit(2);
+        }
+        fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
+        g_stdin_fifo = true;
+        // 띄운 쪽(GUI)이 죽으면 같이 내려간다. PDEATHSIG 는 부모 "스레드" 종료에도
+        // 걸리므로, 메인 루프에서 pid 를 직접 확인하는 것을 정본으로 삼는다.
+        if(g_session_args.local_parent > 0) prctl(PR_SET_PDEATHSIG, SIGTERM);
+        bewe_log_push(0,"\n=== BEWE LOCAL STATION ====\n\n");
+    } else {
+        bewe_log_push(0,"\n=== WELCOME TO BEWE HOST CLI ====\n\n");
+    }
 
-    std::string id_str = prompt_input("ID ");
+    // ── Interactive prompts ──────────────────────────────────────────────
+
+    std::string id_str = local_mode ? std::string("LOCAL") : prompt_input("ID ");
     if(id_str.empty()){ bewe_log_push(0,"Aborted.\n"); return; }
 
+    char pw_buf[64]={};
+    int tier = 1;
+    if(!local_mode){
     // 패스워드 에코 숨기기
     bewe_log_push(0,"PW : "); fflush(stdout);
     struct termios old_t, new_t;
     tcgetattr(STDIN_FILENO,&old_t); new_t=old_t;
     new_t.c_lflag &= ~(ECHO);
     tcsetattr(STDIN_FILENO,TCSANOW,&new_t);
-    char pw_buf[64]={};
     if(!fgets(pw_buf,sizeof(pw_buf),stdin)){
         tcsetattr(STDIN_FILENO,TCSANOW,&old_t);
         if(g_shutdown.load()){ bewe_log_push(0,"\n"); std::exit(0); }
@@ -917,8 +975,9 @@ void run_cli_host(){
     pw_buf[strcspn(pw_buf,"\r\n")]=0;
     bewe_log_push(0,"\n");
 
-    int tier = atoi(prompt_input("Tier ").c_str());
+    tier = atoi(prompt_input("Tier ").c_str());
     if(tier<1||tier>2){ bewe_log_push(0,"CLI HOST requires tier 1 or 2.\n"); return; }
+    }
 
     std::string server_str = CENTRAL_DEFAULT_HOST;
 
@@ -933,7 +992,11 @@ void run_cli_host(){
 
     float lat, lon;
     std::string station_str;
-    if(!g_session_args.station_name.empty()){
+    if(local_mode){
+        station_str = "LOCAL";
+        lat = g_session_args.station_lat;      // 안 주면 0,0
+        lon = -g_session_args.station_lon;     // 동경(E) → 내부 규약(서경=양수)
+    } else if(!g_session_args.station_name.empty()){
         if(!g_session_args.station_loc_set){
             bewe_log_push(0,"--station-name needs --station-lat and --station-lon.\n");
             return;
@@ -979,6 +1042,12 @@ void run_cli_host(){
     v.station_lon  = lon;
     v.station_location_set = true;
     strncpy(v.host_name, login_get_id(), 31);
+    if(local_mode){
+        bewe_mod_set_my_station(station_str.c_str());  // 평소엔 Central 룸 id — LOCAL 은 기지명 그대로
+        bewe_mod_set_local_only(true);                 // Central 행 모듈 아카이브 push 차단
+        LongWaterfall::set_keep_local(true);           // HIST 로컬본을 지우지 않는다 (Central 사본 없음)
+        Mission::set_local_only(true);                 // 옛 미션 폴더 보존 + missions_LOCAL.json
+    }
 
     // ── Restore saved host state — 재시작 시 직전 상태 그대로 (cf/sr 먼저) ──
     HostState::Snapshot saved_state = HostState::load(station_str);
@@ -1269,7 +1338,9 @@ void run_cli_host(){
     char central_host[128] = {};
     strncpy(central_host, login_get_server(), 127);
     const char* env_central = getenv("BEWE_CENTRAL");
-    if(env_central && env_central[0]){
+    if(local_mode){
+        central_host[0] = '\0';   // Central 블록 전체를 건너뛴다 — 접속 시도 자체가 없다
+    } else if(env_central && env_central[0]){
         strncpy(central_host, env_central, 127);
         central_host[127] = '\0';
         bewe_log_push(0,"[BEWE CLI] Central overridden: BEWE_CENTRAL=%s\n", central_host);
@@ -1282,11 +1353,24 @@ void run_cli_host(){
         static uint8_t next=1;
         idx = next++;
         if(next>MAX_OPERATORS) next=1;
-        std::thread([&v](){
+        if(local_mode) local_relay_on_auth(idx);
+        std::thread([&v, srv, local_mode](){
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             v.mission_broadcast_sync(); // AUTH_ACK 이후 전송 — pre-auth skip 방지
             v.df_broadcast_cfg();       // LAN 직결 JOIN 은 Central conn_open 훅을 안 탄다
             v.df_broadcast_cal();       // 캘리브 요약도 정본이다 (설정과 같은 이유)
+            if(local_mode){
+                // 평소엔 Central 이 캐시를 재생하거나 conn_open 훅이 밀어 주는 것들
+                std::vector<uint8_t> bp_pkt, bc_pkt;
+                { std::lock_guard<std::mutex> lk(HostBandPlan::g_mtx);
+                  bp_pkt = HostBandPlan::g_cached_pkt; }
+                { std::lock_guard<std::mutex> lk(HostBandCategories::g_mtx);
+                  bc_pkt = HostBandCategories::g_cached_pkt; }
+                if(!bc_pkt.empty()) srv->send_direct(bc_pkt.data(), bc_pkt.size(), 0xFFFFFFFFu, false, false);
+                if(!bp_pkt.empty()) srv->send_direct(bp_pkt.data(), bp_pkt.size(), 0xFFFFFFFFu, false, false);
+                bewe_mod_host_announce(v);
+                v.broadcast_sched_list();
+            }
         }).detach();
         bewe_log_push(0,"[CLI] Client authenticated: idx=%d\n", idx);
         return true;
@@ -1421,7 +1505,7 @@ void run_cli_host(){
         std::string sid = v.station_name + "_" + std::string(login_get_id());
         static std::atomic<uint32_t> g_req_id{1000};
         uint32_t req_id_val = g_req_id.fetch_add(1);
-        std::thread([&v,srv,fl,fh,time_start_ms,time_end_ms,samp_start,samp_end,oidx,fname,sid,&central_cli,req_id_val](){
+        std::thread([&v,srv,fl,fh,time_start_ms,time_end_ms,samp_start,samp_end,oidx,fname,sid,&central_cli,req_id_val,local_mode](){
           try {
             uint32_t req_id = req_id_val;
             for(int w=0;w<200&&v.rec_busy_flag.load();w++)
@@ -1479,16 +1563,21 @@ void run_cli_host(){
                 bewe_log_push(0,"[CLI] IQ_CHUNK transfer start: req_id=%u file='%s' size=%.1fMB\n",
                        req_id, fn_only2, fsz/1048576.0);
                 uint32_t rsr=0; { SigMF::Meta m; if(SigMF::read_meta(path,m)) rsr=m.sample_rate; }
+                // LOCAL: 요청한 JOIN 하나에게만, 큐가 차면 버리지 않고 기다린다 (방송은 느린 창 때문에 청크를 잃는다)
+                auto emit = [srv, local_mode, oidx](const std::vector<uint8_t>& pkt){
+                    if(local_mode) srv->send_direct(pkt.data(), pkt.size(), 1u << oidx, false, false, /*block=*/true);
+                    else if(srv->cb.on_relay_broadcast) srv->cb.on_relay_broadcast(pkt.data(), pkt.size(), true);
+                };
                 {
                     PktIqChunkHdr ch{};
                     ch.req_id = req_id; ch.seq = 0;
                     strncpy(ch.filename, fn_only2, 127);
                     ch.filesize = fsz; ch.data_len = 0; ch.sample_rate = rsr;
                     auto bewe = make_packet(PacketType::IQ_CHUNK, &ch, sizeof(ch));
-                    srv->cb.on_relay_broadcast(bewe.data(), bewe.size(), true);
+                    emit(bewe);
                 }
                 auto* central_ptr = &central_cli;
-                std::thread([&v, fname, path, fsz, srv, req_id,
+                std::thread([&v, fname, path, fsz, srv, req_id, emit,
                              fn2 = std::string(fn_only2), central_ptr](){
                     FILE* fp = fopen(path.c_str(), "rb");
                     if(!fp) return;
@@ -1503,8 +1592,7 @@ void run_cli_host(){
                         strncpy(ch->filename, fn2.c_str(), 127);
                         ch->filesize = fsz; ch->data_len = (uint32_t)n;
                         auto bewe = make_packet(PacketType::IQ_CHUNK, buf.data(), (uint32_t)(sizeof(PktIqChunkHdr)+n));
-                        if(srv->cb.on_relay_broadcast)
-                            srv->cb.on_relay_broadcast(bewe.data(), bewe.size(), true);
+                        emit(bewe);
                         sent += n;
                         // pacing: 큐가 2MB 넘으면 sender가 따라잡을 때까지 대기
                         while(central_ptr->queue_bytes() > 2*1024*1024)
@@ -1517,8 +1605,7 @@ void run_cli_host(){
                         strncpy(ch.filename, fn2.c_str(), 127);
                         ch.filesize = fsz; ch.data_len = 0;
                         auto bewe = make_packet(PacketType::IQ_CHUNK, &ch, sizeof(ch));
-                        if(srv->cb.on_relay_broadcast)
-                            srv->cb.on_relay_broadcast(bewe.data(), bewe.size(), true);
+                        emit(bewe);
                     }
                     {
                         PktIqProgress prog{};
@@ -1710,7 +1797,7 @@ void run_cli_host(){
         const char* slash = strrchr(path.c_str(), '/');
         const char* base = slash ? slash+1 : path.c_str();
 
-        bool relay_ok = (srv && srv->cb.on_relay_broadcast) ? true : false;
+        bool relay_ok = (srv && srv->cb.on_relay_broadcast && !local_mode) ? true : false;   // LOCAL: Central 없음
 
         if(relay_ok){
             PktDbSaveMeta meta{};
@@ -1801,8 +1888,8 @@ void run_cli_host(){
     };
 
     srv->cb.on_db_delete = [&](const char* who, const char* filename, const char* operator_name){
-        // Central 연결 시 → Central로 포워드
-        if(srv->cb.on_relay_broadcast){
+        // Central 연결 시 → Central로 포워드 (LOCAL 기지는 Central 이 없다)
+        if(srv->cb.on_relay_broadcast && !local_mode){
             PktDbDeleteReq req{};
             strncpy(req.filename, filename, 127);
             strncpy(req.operator_name, operator_name, 31);
@@ -1820,8 +1907,8 @@ void run_cli_host(){
     };
 
     srv->cb.on_db_download_req = [&](uint8_t op_idx, const char* who, const char* filename, const char* operator_name){
-        // Central 연결 시 → Central로 포워드
-        if(srv->cb.on_relay_broadcast){
+        // Central 연결 시 → Central로 포워드 (LOCAL 기지는 Central 이 없다)
+        if(srv->cb.on_relay_broadcast && !local_mode){
             PktDbDownloadReq req{};
             strncpy(req.filename, filename, 127);
             strncpy(req.operator_name, operator_name, 31);
@@ -1835,7 +1922,7 @@ void run_cli_host(){
 
     // 궤도원소 스냅샷은 Central 이 정본 — JOIN 과 같은 DB_DOWNLOAD_REQ 로 당겨 온다.
     TleCache::set_requester([&, srv](const std::string& fn)->bool{
-        if(!srv->cb.on_relay_broadcast) return false;
+        if(!srv->cb.on_relay_broadcast || local_mode) return false;
         PktDbDownloadReq req{};
         strncpy(req.filename, fn.c_str(), sizeof(req.filename)-1);
         strncpy(req.operator_name, login_get_id(), sizeof(req.operator_name)-1);
@@ -1845,6 +1932,7 @@ void run_cli_host(){
     });
 
     // ── Start server ─────────────────────────────────────────────────────
+    if(local_mode) local_relay_attach(v, srv, station_str.c_str());
     if(!srv->start(0)){
         bewe_log_push(0,"[BEWE CLI] Server start failed\n");
         delete srv; srv=nullptr;
@@ -1854,6 +1942,9 @@ void run_cli_host(){
         v.net_srv = srv;
         srv->set_host_info(login_get_id(), (uint8_t)login_get_tier());
         bewe_log_push(0,"[BEWE CLI] Server started on port %d\n", host_port);
+        if(local_mode)
+            bewe_log_push(0,"[BEWE CLI] LOCAL station: 127.0.0.1:%d  cmd=%s\n",
+                          host_port, LocalStation::path("cmd").c_str());
 
         // Central MUX adapter
         if(central_host[0] != '\0'){
@@ -2435,6 +2526,33 @@ void run_cli_host(){
                 static ByteRateMeter up_meter;
                 v.net_up_kbps.store(
                     (float)up_meter.sample(central_cli.stat_tx_total_bytes.load(std::memory_order_relaxed)));
+                if(local_mode){
+                    // 띄운 쪽이 사라졌으면 내려간다 (kill 0 = 존재 확인만)
+                    if(g_session_args.local_parent > 0
+                       && kill((pid_t)g_session_args.local_parent, 0) != 0 && errno == ESRCH){
+                        bewe_log_push(0,"[BEWE CLI] LOCAL: parent %d gone - shutting down\n",
+                                      g_session_args.local_parent);
+                        g_shutdown.store(true);
+                    }
+                    // 상태 파일 (--local-status / GUI 가 읽는다). 바뀔 때만 다시 쓴다.
+                    LocalStation::Info li;
+                    li.pid     = getpid();
+                    li.port    = v.net_srv ? host_port : 0;
+                    li.clients = v.net_srv ? v.net_srv->client_count() : 0;
+                    li.cf_mhz  = (float)(v.header.center_frequency / 1e6);
+                    li.sr_msps = (float)(v.header.sample_rate / 1e6);
+                    const bool up = !v.rx_stopped.load() && v.is_running;
+                    li.sdr = !up ? "none"
+                           : v.hw.type==HWType::BLADERF ? "BladeRF"
+                           : v.hw.type==HWType::PLUTO   ? "ADALM-Pluto"
+                           : v.hw.type==HWType::KRAKEN  ? "Kraken"
+                           : v.hw.type==HWType::RTLSDR  ? "RTL-SDR" : "none";
+                    static std::string last_sig;
+                    char sig[160];
+                    snprintf(sig, sizeof(sig), "%d|%d|%.6f|%.6f|%s",
+                             li.port, li.clients, li.cf_mhz, li.sr_msps, li.sdr.c_str());
+                    if(last_sig != sig){ last_sig = sig; LocalStation::publish(li); }
+                }
             }
         }
 
@@ -3565,7 +3683,7 @@ void run_cli_host(){
                 char sub[16] = {}; int norad = 0;
                 sscanf(line.c_str() + 4, "%15s %d", sub, &norad);
                 if(strcmp(sub, "update") == 0){
-                    if(!srv || !srv->cb.on_relay_broadcast){
+                    if(!srv || !srv->cb.on_relay_broadcast || local_mode){
                         bewe_log_push(0,"  No Central connection - cannot fetch TLE\n");
                     } else {
                         int n = TleCache::request_recent("leo", 1) + TleCache::request_recent("all", 1);
@@ -3857,6 +3975,7 @@ void run_cli_host(){
     v.eid_cleanup();
 
     bewe_log_push(0,"[BEWE CLI] Stopped.\n");
+    if(local_mode) LocalStation::release();
 
     // /powercycle full — 여기까지 왔으면 host_state 저장·미션 finalize·HIST rename 이
     // 전부 끝났다. 이제서야 재부팅한다. polkit 이 systemctl reboot 을 허용하므로

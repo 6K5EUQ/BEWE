@@ -62,6 +62,9 @@ int FFTViewer::freq_sorted_display_num(int arr_idx) const {
     return rank;
 }
 
+// LOCAL 기지: 로그를 런타임 디렉터리의 log 파일에도 남긴다 (cli_host 가 연다).
+FILE* g_bewe_log_tee = nullptr;
+
 // FFTViewer::log_push - LOG overlay buffer + console
 void FFTViewer::log_push(int col, const char* fmt, ...){
     if(col < 0 || col > 2) col = 0;
@@ -81,6 +84,7 @@ void FFTViewer::log_push(int col, const char* fmt, ...){
     // console
     fprintf(stdout, "%s\n", full);
     fflush(stdout);
+    if(g_bewe_log_tee){ fprintf(g_bewe_log_tee, "%s\n", full); fflush(g_bewe_log_tee); }
 #ifndef BEWE_HEADLESS
     // buffer — LOG 오버레이(GUI) 전용. HEADLESS 는 읽는 곳이 없어 채우지 않는다.
     std::lock_guard<std::mutex> lk(log_mtx);
@@ -99,7 +103,10 @@ void bewe_log_push(int col, const char* fmt, ...){
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if(g_log_viewer) g_log_viewer->log_push(col, "%s", buf);
-    else fputs(buf, stdout);
+    else {
+        fputs(buf, stdout);
+        if(g_bewe_log_tee){ fputs(buf, g_bewe_log_tee); fflush(g_bewe_log_tee); }
+    }
 }
 
 // ── Jet colormap LUT (COLORMAP_LUT_SIZE entry, 한 번만 계산) ────────────

@@ -163,8 +163,14 @@ static bool send_up(const char* id, uint8_t kind, const void* d, size_t n){
     auto b = build_pipe(id, kind, d, n);
     return g_send_up(b.data(), (uint32_t)b.size());
 }
+// LOCAL 기지 (Central 없음): Central 로 가는 아카이브 push 는 보내지 않는다.
+// 보낸 척하면 .pushed 마커가 찍혀 받는 곳도 없는데 올린 것으로 남는다.
+static bool g_local_only = false;
+void bewe_mod_set_local_only(bool on){ g_local_only = on; }
 static bool bcast(const char* id, uint8_t kind, const void* d, size_t n){
     if(!g_broadcast) return false;
+    if(g_local_only && kind >= BEWE_MK_RARCH_META && kind <= BEWE_MK_ARCH_DONE
+       && kind != BEWE_MK_ARCH_ACK) return false;
     auto b = build_pipe(id, kind, d, n);
     return g_broadcast(b.data(), (uint32_t)b.size());
 }
@@ -397,6 +403,7 @@ static void host_arch_push_file(std::string id, std::string path, std::string da
 }
 static void host_arch_push_check(){
     if(!g_broadcast) return;                          // HOST 송신로 없으면 스킵
+    if(g_local_only) return;                          // LOCAL: 받을 Central 이 없다
     static int64_t last=0; int64_t now=mod_now_ms();
     if(now-last < 60000) return; last=now;            // 1분 주기
     if(g_arch_pushing.load()) return;                 // 한 번에 한 파일
@@ -443,7 +450,7 @@ static void host_arch_push_check(){
     }
 }
 
-bool bewe_mod_host_ready(){ return (bool)g_broadcast; }
+bool bewe_mod_host_ready(){ return g_broadcast && !g_local_only; }
 bool bewe_mod_host_send(const char* id, uint8_t kind, const void* d, size_t n){ return bcast(id, kind, d, n); }
 
 void bewe_mod_reconcile(FFTViewer& v){

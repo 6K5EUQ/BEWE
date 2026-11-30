@@ -82,6 +82,7 @@ const std::vector<BeweModule>& bewe_modules();
 // ── 송신 백엔드 (코어가 연결; 인자 = PktModulePipe+payload 완성 버퍼) ──
 void bewe_mod_set_send_up(std::function<bool(const void*, uint32_t)> f);    // JOIN→Central / (LAN 불사용)
 void bewe_mod_set_broadcast(std::function<bool(const void*, uint32_t)> f); // HOST→relay(Central)
+void bewe_mod_set_local_only(bool on);   // LOCAL 기지: Central 행 아카이브 push 차단
 
 // ── 수신 라우팅 (코어 내부) ──
 void bewe_mod_route(FFTViewer& v, bool host_side, const uint8_t* payload, size_t len);
@@ -112,7 +113,7 @@ bool bewe_mod_avail(const char* id, const char* station);             // 조회 
 bool bewe_mod_ch_on(const char* id, const char* station, int ch);
 // HOST → Central: 모듈 패킷 1개 송신 (id=모듈, kind=BEWE_MK_*). 송신로가 없으면(JOIN/미접속) false.
 bool bewe_mod_host_send(const char* id, uint8_t kind, const void* d, size_t n);
-bool bewe_mod_host_ready();   // HOST 송신로가 연결돼 있나
+bool bewe_mod_host_ready();   // HOST 의 Central 송신로가 있나 (LOCAL 기지는 false)
 // 모듈 기지 데이터 로컬 저장 폴더: data_dir/modules/<id>/<기지>/ (없으면 만든다).
 // 기지는 cli_host 가 기지 선택 직후(채널 복원·워커 기동 전) 1회 설정. 미설정 = "LOCAL".
 // 아카이브 push 도 이 폴더만 본다 — 같은 PC 에서 돌았던 다른 기지의 파일은 건드리지 않는다.

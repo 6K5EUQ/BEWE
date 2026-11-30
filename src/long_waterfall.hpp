@@ -111,6 +111,8 @@ void request_rotate();
 // finalize 시점에 dirty 면 로컬본을 남긴다 (/hist check 가 Central 과 대조해 복구).
 // dirty 아니면 Central 이 전 행을 받았음이 증명되므로 로컬본을 지운다.
 void mark_dirty();
+// LOCAL 기지 (Central 없음): finalize 때 로컬 파일을 항상 남긴다.
+void set_keep_local(bool on);
 
 // 보존된(DIRTY) 파일이 finalize 됐을 때 호출될 콜백 — HistCheck 이 물린다.
 // CLEAN(증명됨) 파일은 여기 안 온다 (이미 삭제됨).

@@ -183,6 +183,7 @@ void NetServer::accept_loop(){
         conn->fd = cfd;
         conn->alive.store(true);
         conn->start_send_worker();
+        direct_client_count_.fetch_add(1);
 
         {
             std::lock_guard<std::mutex> lk(clients_mtx_);
@@ -248,10 +249,43 @@ void NetServer::client_loop(std::shared_ptr<ClientConn> c){
     drop_client(c);
 }
 
+// ── LOCAL 직결 송신 ───────────────────────────────────────────────────────
+static thread_local int tl_current_op = -1;
+int NetServer::current_op(){ return tl_current_op; }
+
+void NetServer::send_direct(const uint8_t* pkt, size_t len, uint32_t op_bits,
+                            bool is_fft, bool is_audio, bool block){
+    static thread_local std::vector<std::shared_ptr<ClientConn>> targets;
+    targets.clear();
+    {
+        std::lock_guard<std::mutex> lk(clients_mtx_);
+        for(auto& c : clients_){
+            if(c->is_relay || !c->authed || !c->alive.load()) continue;
+            if(op_bits != 0xFFFFFFFFu && !((op_bits >> c->op_index) & 1u)) continue;
+            if(is_fft && c->fft_paused.load(std::memory_order_relaxed)) continue;
+            targets.push_back(c);
+        }
+    }
+    for(auto& c : targets){
+        if(block){
+            // 시간 제한 없이 기다린다 — 막힌 클라이언트는 send_raw 의 2 s 타임아웃이 alive=false 로 끊는다
+            while(c->alive.load()){
+                { std::lock_guard<std::mutex> lk(c->send_mtx);
+                  if(c->send_queue.size() < ClientConn::SEND_QUEUE_MAX / 2) break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        c->enqueue(std::vector<uint8_t>(pkt, pkt + len), is_fft, is_audio);
+    }
+    targets.clear();
+}
+
 // ── Packet handler ────────────────────────────────────────────────────────
 void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
                                PacketType type,
                                const uint8_t* payload, uint32_t len){
+    tl_current_op = c->authed ? (int)c->op_index : -1;
+    struct OpScope { ~OpScope(){ tl_current_op = -1; } } op_scope;
     switch(type){
 
     case PacketType::AUTH_REQ: {
@@ -331,6 +365,9 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
                 if(cb.on_toggle_recv)
                     cb.on_toggle_recv(cmd->toggle_recv.idx, c->op_index,
                                       cmd->toggle_recv.enable != 0);
+                break;
+            case CmdType::TOGGLE_FFT_RECV:
+                c->fft_paused.store(cmd->toggle_fft_recv.enable == 0, std::memory_order_relaxed);
                 break;
             case CmdType::UPDATE_CH_RANGE:
                 if(cb.on_update_ch_range)
@@ -505,6 +542,7 @@ void NetServer::handle_packet(std::shared_ptr<ClientConn> c,
 // ── drop_client ───────────────────────────────────────────────────────────
 void NetServer::drop_client(std::shared_ptr<ClientConn> c){
     if(c->is_relay) relay_client_count_.fetch_sub(1);
+    else            direct_client_count_.fetch_sub(1);
     bool was_authed = c->authed;
     uint8_t idx = c->op_index;
     char name[32]; strncpy(name, c->name, 31);

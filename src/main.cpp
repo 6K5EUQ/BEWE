@@ -23,6 +23,7 @@ static void install_signal_handlers(){
 
 #ifdef BEWE_HOST_BUILD
 #include "df/df_selftest.hpp"   // --df-selftest
+#include "local_station.hpp"    // --local / --local-status / --local-stop
 #endif
 
 SessionArgs g_session_args;
@@ -55,17 +56,35 @@ static void parse_args(int argc, char** argv){
                 fprintf(stderr, "[BEWE] unknown --sdr '%s' (use bladerf|rtlsdr|pluto|kraken)\n", v.c_str());
             }
             i++;
+        } else if(std::strcmp(a, "--local") == 0){
+            g_session_args.local = true;
+        } else if(starts_with(a, "--local-parent=")){
+            g_session_args.local_parent = std::atoi(a + std::strlen("--local-parent="));
+        } else if(std::strcmp(a, "--local-status") == 0){
+            LocalStation::Info li = LocalStation::query();
+            if(!li.running){ printf("running=0\n"); std::exit(1); }
+            printf("running=1\npid=%d\nport=%d\nsdr=%s\ncf_mhz=%.6f\nsr_msps=%.6f\nclients=%d\n"
+                   "dir=%s\n",
+                   (int)li.pid, li.port, li.sdr.c_str(), li.cf_mhz, li.sr_msps, li.clients,
+                   LocalStation::dir().c_str());
+            std::exit(0);
+        } else if(std::strcmp(a, "--local-stop") == 0){
+            int rc = LocalStation::stop(20000);
+            printf(rc == 0 ? "stopped\n" : "stop timed out\n");
+            std::exit(rc);
         } else if(starts_with(a, "--station-name=")){
 #else
         // GUI 는 JOIN 전용이다. host 세션은 cli_host 가 맡는다.
         if(starts_with(a, "--session-mode=")){
             std::string v = a + std::strlen("--session-mode=");
-            if(v == "join"){
+            if(v == "join" || v == "local"){
                 g_session_args.mode_set = true;
                 g_session_args.mode     = v;
             } else {
-                fprintf(stderr, "[BEWE] unknown --session-mode '%s' (use join)\n", v.c_str());
+                fprintf(stderr, "[BEWE] unknown --session-mode '%s' (use join|local)\n", v.c_str());
             }
+        } else if(starts_with(a, "--local-port=")){
+            g_session_args.local_port = std::atoi(a + std::strlen("--local-port="));
         } else if(starts_with(a, "--station-id=")){
             g_session_args.station_id = a + std::strlen("--station-id=");
         } else if(starts_with(a, "--station-name=")){
@@ -86,8 +105,13 @@ static void parse_args(int argc, char** argv){
                 "  --station-name=<name>        open a temporary station (skips the location menu)\n"
                 "  --station-lat=<deg>          temporary station latitude (North +)\n"
                 "  --station-lon=<deg>          temporary station longitude (East +)\n"
+                "  --local                      local station: this PC only, no login, never contacts Central\n"
+                "                               (optional --station-lat/--station-lon; commands via the cmd FIFO)\n"
+                "  --local-status               print the running local station (pid, port, SDR) and exit\n"
+                "  --local-stop                 stop the running local station and exit\n"
 #else
-                "  --session-mode=join          internal: child-process boot mode\n"
+                "  --session-mode=join|local    internal: child-process boot mode\n"
+                "  --local-port=<port>          internal: local station loopback port\n"
                 "  --station-id=<id>            internal: Central room id\n"
                 "  --station-name=<utf8>        internal: station display name\n"
                 "  --station-lat=<deg>          internal: station latitude\n"

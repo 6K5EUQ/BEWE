@@ -100,6 +100,14 @@ static void cleanup_rm_rf(const std::string& path){
     rmdir(path.c_str());
 }
 
+static std::atomic<bool> g_local_only{false};
+void set_local_only(bool on){ g_local_only.store(on); }
+
+static std::string missions_json_path(){
+    return g_local_only.load() ? BEWEPaths::missions_root() + "/missions_LOCAL.json"
+                               : BEWEPaths::missions_json_path();
+}
+
 // 미션 코드 prefix(월) 기준 두 달 전 prefix 의 HOST 로컬 미션 파일 삭제.
 // 예: G01 시작 시 → 'E*' (5월) 폴더 전부 unlink (IQ/audio/hist 모두).
 // 알파벳 wrap: A→K(전년), B→L(전년). 매 mission_start 마다 멱등 호출.
@@ -110,6 +118,7 @@ static void cleanup_rm_rf(const std::string& path){
 static void cleanup_two_months_ago_missions(FFTViewer* v,
                                              const char* cur_code, int cur_year){
     (void)v;
+    if(g_local_only.load()) return;     // LOCAL: Central archive 없음 — 로컬본이 유일한 사본
     if(!cur_code || !cur_code[0]) return;
     char cur_letter = cur_code[0];
     if(cur_letter < 'A' || cur_letter > 'L') return;
@@ -466,7 +475,7 @@ void FFTViewer::mission_save_meta_to_disk(){
     }
     out += "\n  ]\n}\n";
     mkdir(BEWEPaths::missions_root().c_str(), 0755);
-    FILE* fp = fopen(BEWEPaths::missions_json_path().c_str(), "w");
+    FILE* fp = fopen(Mission::missions_json_path().c_str(), "w");
     if(fp){ fwrite(out.data(), 1, out.size(), fp); fclose(fp); }
     else   bewe_log_push(1, "[MISSION] save missions.json failed errno=%d\n", errno);
 
@@ -518,7 +527,7 @@ static bool mj_parse_str(const char*& p, char* dst, size_t cap){
 }
 
 void FFTViewer::mission_load_history(){
-    FILE* fp = fopen(BEWEPaths::missions_json_path().c_str(), "r");
+    FILE* fp = fopen(Mission::missions_json_path().c_str(), "r");
     if(!fp){
         bewe_log_push(0, "[MISSION] missions.json absent — starting IDLE\n");
         return;

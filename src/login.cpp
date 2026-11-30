@@ -259,18 +259,15 @@ bool draw_login_screen(int win_w, int win_h){
         }
         else {
             // Probe Central server with a 3s non-blocking TCP connect.
+            // 닿지 않아도 로그인은 통과시킨다 — 망이 없어도 LOCAL 기지는 쓸 수 있어야
+            // 한다. 기지 목록은 Central 이 닿을 때까지 비어 있을 뿐이다.
             int fd = CentralClient::tcp_connect(server_buf, CENTRAL_PORT);
-            if(fd < 0){
-                failed=true; fail_timer=3.5f;
-                fail_msg="Cannot reach Central server.";
-            } else {
-                ::close(fd);
-                strncpy(g_login_id,     id_buf,     63);
-                strncpy(g_login_pw,     pw_buf,     63);
-                strncpy(g_login_server, server_buf, 127);
-                g_login_tier=tier;
-                login_done=true;
-            }
+            if(fd >= 0) ::close(fd);
+            strncpy(g_login_id,     id_buf,     63);
+            strncpy(g_login_pw,     pw_buf,     63);
+            strncpy(g_login_server, server_buf, 127);
+            g_login_tier=tier;
+            login_done=true;
         }
     }
 

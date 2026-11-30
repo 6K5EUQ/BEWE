@@ -32,6 +32,8 @@ int                 g_rotate_seen_seq = 0; // worker tracks last seen
 // finalize 시 file push 로 보완. 연결 내내 안정이면 push 생략 (LIVE tap 만으로 충분).
 // open_new_file 마다 false 로 reset. cli_host 의 reconnect 흐름이 mark_dirty() 호출.
 std::atomic<bool>   g_file_dirty{false};
+// LOCAL 기지: Central 사본이 없으므로 finalize 때 로컬본을 절대 지우지 않는다.
+std::atomic<bool>   g_keep_local{false};
 std::thread         g_thr;
 FFTViewer*          g_v = nullptr;
 
@@ -171,7 +173,9 @@ void close_file_locked(){
     // 행수와 대조해 "빠진 만큼만" 올린 뒤 지운다.
     if(!finalized_path.empty()){
         bool was_dirty = g_file_dirty.exchange(false);
-        if(was_dirty){
+        if(g_keep_local.load()){
+            printf("[LongWaterfall] file finalize - keep local: %s\n", finalized_path.c_str());
+        } else if(was_dirty){
             printf("[LongWaterfall] file finalize DIRTY — retain local for /hist check: %s\n",
                    finalized_path.c_str());
             std::function<void(const std::string&)> fn;
@@ -563,6 +567,10 @@ void request_rotate(){
 // finalize 시점에 dirty 면 MissionPush 로 통파일 push (LIVE tap 동안 누락 row 보완).
 void mark_dirty(){
     g_file_dirty.store(true);
+}
+
+void set_keep_local(bool on){
+    g_keep_local.store(on);
 }
 
 void set_on_retained(std::function<void(const std::string&)> fn){

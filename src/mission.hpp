@@ -44,6 +44,10 @@ inline bool parse_code(const std::string& code, int& mon0_11, int& mday){
 void start_utc0_worker(FFTViewer* v);
 void stop_utc0_worker();
 
+// LOCAL 기지 (cli_host --local): Central 사본이 없으므로 옛 미션 폴더를 지우지 않고,
+// 같은 PC 의 공유 기지와 겹치지 않게 missions_LOCAL.json 을 쓴다.
+void set_local_only(bool on);
+
 } // namespace Mission
 
 // ── GUI viewer (mission_view.cpp; headless 빌드 제외) ──────────────────────

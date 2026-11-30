@@ -7,7 +7,7 @@
 // independent JOIN session in a separate OS-level window.
 struct ChildSession {
     pid_t       pid = 0;
-    std::string mode;          // "join"
+    std::string mode;          // "join" | "local"
     std::string station_name;  // display name
     std::string station_id;    // Central room id
 };
@@ -19,7 +19,8 @@ pid_t spawn_session_child(const std::string& mode,
                           const std::string& station_id,
                           const std::string& station_name,
                           float              station_lat,
-                          float              station_lon);
+                          float              station_lon,
+                          int                local_port = 0);   // mode "local": LOCAL 기지 루프백 포트
 
 // Reap any child processes that have exited (non-blocking). Removes them
 // from `sessions`.

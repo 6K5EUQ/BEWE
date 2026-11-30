@@ -24,7 +24,8 @@ pid_t spawn_session_child(const std::string& mode,
                           const std::string& station_id,
                           const std::string& station_name,
                           float              station_lat,
-                          float              station_lon){
+                          float              station_lon,
+                          int                local_port){
     std::string exe = self_exe_path();
     char lat_buf[32], lon_buf[32];
     snprintf(lat_buf, sizeof(lat_buf), "%.6f", station_lat);
@@ -36,6 +37,7 @@ pid_t spawn_session_child(const std::string& mode,
     std::string a_sname = "--station-name=" + station_name;
     std::string a_slat  = "--station-lat="  + std::string(lat_buf);
     std::string a_slon  = "--station-lon="  + std::string(lon_buf);
+    std::string a_lport = "--local-port="   + std::to_string(local_port);
 
     std::vector<char*> argv;
     argv.push_back(const_cast<char*>(exe.c_str()));
@@ -45,6 +47,8 @@ pid_t spawn_session_child(const std::string& mode,
     argv.push_back(const_cast<char*>(a_sname.c_str()));
     argv.push_back(const_cast<char*>(a_slat.c_str()));
     argv.push_back(const_cast<char*>(a_slon.c_str()));
+    if(local_port > 0)
+        argv.push_back(const_cast<char*>(a_lport.c_str()));
     argv.push_back(nullptr);
 
     // Forward login token via env vars (login.cpp reads BEWE_AUTO_*).

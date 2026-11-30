@@ -21,6 +21,7 @@
 #include "sig_lib_view.hpp"
 #include "session_args.hpp"
 #include "session_spawn.hpp"
+#include "local_station.hpp"
 #include "module_api.hpp"
 #include <imgui_internal.h>   // GetCurrentContext()->HoveredWindow (float_win_capturing_mouse)
 #include <imgui_impl_glfw.h>
@@ -2346,7 +2347,9 @@ void run_streaming_viewer(){
     static uint8_t s_connect_tier  = 1;
     // Central Server 설정 (로그인 화면에서 입력한 값으로 초기화)
     static char s_central_host[128] = {};
-    if(s_central_host[0] == '\0')
+    // LOCAL 기지에 붙는 창은 Central 을 아예 쓰지 않는다 (주소를 비워 폴링·접속 전부 생략).
+    const bool local_session = g_session_args.mode_set && g_session_args.mode == "local";
+    if(s_central_host[0] == '\0' && !local_session)
         strncpy(s_central_host, login_get_server(), 127);
     static constexpr int s_central_port = CENTRAL_PORT;
     // Central Server 경유 JOIN 시 station_id 보존 (재연결용)
@@ -2420,6 +2423,16 @@ void run_streaming_viewer(){
     static std::vector<ChildSession> child_sessions;
     static std::string               session_toast_msg;
     static float                     session_toast_timer = 0.f;
+    // LOCAL 기지: 이 GUI 가 띄운 기지 프로세스 (0 = 없음 / CLI 로 따로 띄운 기지에 붙음).
+    // 기지는 SDR 초기화 뒤에야 포트를 여므로, 버튼을 누른 뒤 포트가 나올 때까지 기다린다.
+    static pid_t  local_host_pid   = 0;
+    static bool   local_pending    = false;
+    static double local_deadline   = 0.0;
+    auto local_stop_owned = [&](){
+        if(local_host_pid > 0) kill(local_host_pid, SIGTERM);
+        local_host_pid = 0;
+        local_pending  = false;
+    };
 
     // ── Child-process boot: skip globe / mode-selection entirely if launched
     // with --session-mode=host|join. JOIN takes the existing auto-rejoin path
@@ -2431,6 +2444,9 @@ void run_streaming_viewer(){
             pending_join.station_id   = g_session_args.station_id;
             pending_join.lat          = g_session_args.station_lat;
             pending_join.lon          = g_session_args.station_lon;
+        } else if(local_session){
+            pending_join.name         = "LOCAL";
+            pending_join.station_id   = "LOCAL";
         }
         mode_done = true;
     }
@@ -2590,6 +2606,39 @@ void run_streaming_viewer(){
         glfwPollEvents();
         // Reap any child sessions that have exited (non-blocking).
         reap_finished_children(child_sessions);
+
+        // ── LOCAL 기지 ────────────────────────────────────────────────────
+        {
+            bool local_open = false;
+            for(const auto& cs : child_sessions) if(cs.mode == "local"){ local_open = true; break; }
+            // 이 GUI 가 띄운 기지가 스스로 죽었으면 (위 reap 이 이미 거뒀다) 잊는다
+            if(local_host_pid > 0 && kill(local_host_pid, 0) != 0) local_host_pid = 0;
+            if(local_pending){
+                LocalStation::Info li = LocalStation::query();
+                if(li.running && li.port > 0){
+                    local_pending = false;
+                    pid_t cpid = spawn_session_child("local", "LOCAL", "LOCAL", 0.f, 0.f, li.port);
+                    if(cpid > 0){
+                        ChildSession cs;
+                        cs.pid = cpid; cs.mode = "local";
+                        cs.station_name = "LOCAL"; cs.station_id = "LOCAL";
+                        child_sessions.push_back(cs);
+                    } else {
+                        session_toast_msg   = "spawn failed (LOCAL)";
+                        session_toast_timer = 3.f;
+                        local_stop_owned();
+                    }
+                } else if((!li.running && local_host_pid <= 0) || glfwGetTime() > local_deadline){
+                    // 띄운 기지는 flock 을 쥐기 전까지 running=0 이다 — 프로세스가 살아 있는 동안은 기다린다
+                    session_toast_msg   = "LOCAL start failed";
+                    session_toast_timer = 3.f;
+                    local_stop_owned();
+                }
+            } else if(local_host_pid > 0 && !local_open){
+                // 창이 닫혔다 (X 버튼이든 창 자체를 닫았든) — 띄운 기지도 내린다
+                local_stop_owned();
+            }
+        }
         int fw,fh; glfwGetFramebufferSize(win,&fw,&fh);
         glViewport(0,0,fw,fh);
         glClearColor(0.03f,0.05f,0.10f,1.0f);
@@ -2838,6 +2887,39 @@ void run_streaming_viewer(){
         }
 
 
+        // ── LOCAL 버튼: 이 PC 의 SDR 로 이 PC 전용 기지를 연다 ────────────
+        {
+            ImGui::SetNextWindowPos(ImVec2(20.f, 48.f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0,0));
+            ImGui::Begin("##local_btn", nullptr,
+                ImGuiWindowFlags_NoTitleBar|ImGuiWindowFlags_NoResize|
+                ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoScrollbar|
+                ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_AlwaysAutoResize|
+                ImGuiWindowFlags_NoNav);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f,0.30f,0.60f,1.f));
+            const bool local_busy = local_pending;   // 버튼 안에서 바뀌므로 Begin/End 짝을 고정
+            if(local_busy) ImGui::BeginDisabled();
+            bool local_win_open = false;
+            for(const auto& cs : child_sessions) if(cs.mode == "local"){ local_win_open = true; break; }
+            if(ImGui::Button("LOCAL##lb", ImVec2(110,30)) && !local_win_open){
+                LocalStation::Info li = LocalStation::query();
+                if(!li.running){
+                    std::string err;
+                    pid_t hp = LocalStation::spawn(getpid(), err);
+                    if(hp > 0){ local_host_pid = hp; }
+                    else { session_toast_msg = err; session_toast_timer = 3.f; }
+                }
+                if(li.running || local_host_pid > 0){
+                    local_pending  = true;
+                    local_deadline = glfwGetTime() + 40.0;
+                }
+            }
+            if(local_busy) ImGui::EndDisabled();
+            ImGui::PopStyleColor();
+            ImGui::End();
+            ImGui::PopStyleVar();
+        }
+
         // ── Open Sessions panel (lists JOIN/HOST children spawned from
         // this globe). Rendered only when at least one child is alive. ─
         if(!child_sessions.empty()){
@@ -3012,13 +3094,14 @@ void run_streaming_viewer(){
     // JOIN 자식은 polling 유지 — 그래야 station_geo_cache 가 채워져 AIS/지도에 기지 마커가 뜸.
     // (자식은 globe 루프를 건너뛰므로 여기서 멈추면 LIST_RESP 받기 전 즉사 → cache=0)
     if(!(g_session_args.mode_set && g_session_args.mode == "join"))
-        central_cli.stop_polling();
+        central_cli.stop_polling();   // (LOCAL 창은 애초에 폴링을 시작하지 않았다)
     globe.destroy();
 
     if(glfwWindowShouldClose(win)){
         // Parent globe is shutting down: terminate any spawned session children.
         kill_all_children(child_sessions);
         child_sessions.clear();
+        local_stop_owned();     // 이 GUI 가 띄운 LOCAL 기지도 함께 내린다
         ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext(); glfwDestroyWindow(win); glfwTerminate();
         return;
@@ -3043,6 +3126,19 @@ void run_streaming_viewer(){
             }
         } else {
             join_failed = true;
+        }
+    }
+    // ── LOCAL: Central 없이 이 PC 의 LOCAL 기지에 루프백 TCP 로 직접 접속 ──
+    if(local_session && g_session_args.local_port > 0){
+        int lfd = LocalStation::connect_loopback(g_session_args.local_port);
+        if(lfd >= 0){
+            cli = new NetClient();
+            cli->stat_room_id = "LOCAL";
+            bewe_mod_set_my_station("LOCAL");
+            if(!cli->connect_fd(lfd, connect_id, connect_pw, connect_tier)){
+                close(lfd);
+                delete cli; cli = nullptr;
+            }
         }
     }
     if(!cli) join_failed = true;
@@ -4172,7 +4268,15 @@ void run_streaming_viewer(){
                              c_pw   = std::string(connect_pw),
                              c_tier = connect_tier](){
                     bool ok = false;
-                    if(!station_id.empty()){
+                    if(g_session_args.mode == "local"){
+                        // 기지를 다시 띄우면 포트가 바뀐다 — 매번 info 에서 다시 읽는다
+                        LocalStation::Info li = LocalStation::query();
+                        int lfd = (li.running && li.port > 0) ? LocalStation::connect_loopback(li.port) : -1;
+                        if(lfd >= 0){
+                            ok = cli_ptr->connect_fd(lfd, c_id.c_str(), c_pw.c_str(), c_tier);
+                            if(!ok) close(lfd);
+                        }
+                    } else if(!station_id.empty()){
                         int rfd = central_ptr->join_room(central_host, central_port, station_id);
                         if(rfd >= 0){
                             cli_ptr->stat_room_id = station_id;

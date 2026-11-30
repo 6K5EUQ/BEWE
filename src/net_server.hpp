@@ -14,6 +14,7 @@
 #include <functional>
 #include <chrono>
 #include <netinet/in.h>
+#include <poll.h>
 
 // ── Per-client connection ─────────────────────────────────────────────────
 struct ClientConn {
@@ -23,6 +24,7 @@ struct ClientConn {
     char    name[32] = {};
     bool    authed   = false;
     bool     is_relay  = false;  // 중앙서버 MUX 경유 클라이언트 (inject_fd로 추가됨)
+    std::atomic<bool> fft_paused{false};  // LOCAL 직결 JOIN 의 TOGGLE_FFT_RECV (평소엔 Central 이 처리)
     std::atomic<bool> alive{false};
     std::thread     thr;
 
@@ -58,6 +60,15 @@ struct ClientConn {
             ssize_t r = ::send(fd, pkt.data()+sent, pkt.size()-sent, MSG_NOSIGNAL | MSG_DONTWAIT);
             if(r < 0){
                 if(errno == EAGAIN || errno == EWOULDBLOCK){
+                    if(!is_relay){
+                        // LOCAL 직결(TCP): 패킷 중간에서 버리면 스트림이 어긋난다 — 비워질 때까지 기다린다
+                        struct pollfd pfd{fd, POLLOUT, 0};
+                        if(poll(&pfd, 1, 2000) <= 0){
+                            // 수신 루프도 깨워 양쪽이 바로 끊고 다시 붙게 한다
+                            alive.store(false); ::shutdown(fd, SHUT_RDWR); return;
+                        }
+                        continue;
+                    }
                     stat_drops.fetch_add(1, std::memory_order_relaxed);
                     return;  // 버퍼 가득 → 이 패킷 드롭 (실시간 스트림)
                 }
@@ -217,7 +228,21 @@ public:
     bool is_running() const { return running_.load(); }
     int  client_count() const;
     int  listen_port() const { return listen_port_; }
-    bool has_relay() const { return relay_client_count_.load() > 0; }
+    bool has_relay() const {
+        return relay_client_count_.load() > 0
+            || (local_fanout_ && direct_client_count_.load() > 0);
+    }
+
+    // ── LOCAL 기지 전용 (cli_host --local) ───────────────────────────────
+    // Central 이 없으므로 루프백 TCP 로 직접 붙은 JOIN 에게 HOST 가 직접 내보낸다.
+    // 평소 기지에서는 켜지 않는다 — 방송은 on_relay_broadcast(Central) 한 길뿐이다.
+    void enable_local_fanout(){ local_fanout_ = true; }
+    // op_bits: bit i = op_index i 에게 전송 (0xFFFFFFFF = 인증된 직결 JOIN 전부).
+    // block=true 면 큐가 찰 때 버리지 않고 기다린다 (IQ_CHUNK 처럼 못 버리는 것).
+    void send_direct(const uint8_t* pkt, size_t len, uint32_t op_bits,
+                     bool is_fft, bool is_audio, bool block = false);
+    // 지금 처리 중인 패킷을 보낸 JOIN 의 op_index (콜백 안에서만 유효, 밖에서는 -1).
+    static int current_op();
 
     // relay MUX 모드: socketpair의 local_fd를 새 클라이언트로 inject
     void inject_fd(int fd);
@@ -368,6 +393,8 @@ private:
     int  listen_port_ = 0;
     std::atomic<bool> running_{false};
     std::atomic<int>  relay_client_count_{0};  // inject_fd로 추가된 relay 클라이언트 수
+    std::atomic<int>  direct_client_count_{0}; // accept 로 붙은 직결 클라이언트 수 (LOCAL)
+    bool              local_fanout_ = false;
     std::thread accept_thr_;
 
     mutable std::mutex            clients_mtx_;
