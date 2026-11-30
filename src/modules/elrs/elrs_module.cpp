@@ -36,7 +36,7 @@ std::atomic<size_t>& worker_rp(int ch){ return g_w[ch].rp; }
 bool worker_stop_req(int ch){ return g_w[ch].stop.load(std::memory_order_relaxed); }
 void worker_natural_exit(FFTViewer& v, int ch){
     g_w[ch].on.store(false);
-    bewe_mod_host_mask_clear(v, "elrs", ch);
+    if(!bewe_mod_sdr_down(v)) bewe_mod_host_mask_clear(v, "elrs", ch);
 }
 
 // 이 기지에서 ELRS 수신이 가능한가 = BladeRF 인가. 2.4GHz 광대역이 필요해 다른 SDR 은 불가.

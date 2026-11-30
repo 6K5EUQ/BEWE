@@ -301,6 +301,13 @@ void bewe_mod_host_announce(FFTViewer& v){
     for(auto& m : reg()) if(m.target_modes) host_send_state(m.id);
 }
 
+// 워커가 SDR 때문에 빠졌나 (스트림 사망·RX 정지·SDR 없음) — 운용자 의도가 아니므로
+// 자연 종료에서 mask 를 지우지 않는다. 지우면 저장 상태에서 디코더가 영구히 사라진다.
+// SDR 이 올라오면 bewe_mod_host_resume_all 이 다시 띄운다.
+bool bewe_mod_sdr_down(const FFTViewer& v){
+    return v.sdr_stream_error.load() || !v.is_running || v.header.sample_rate == 0;
+}
+
 void bewe_mod_host_mask_clear(FFTViewer& v, const char* id, int ch){
     { std::lock_guard<std::mutex> lk(g_fw_mtx); fw(id).host_mask &= ~(1ull<<ch); refresh_wants_ring_locked(v); }
     host_send_state(id);
@@ -936,6 +943,27 @@ void bewe_mod_del_ch(FFTViewer& v, const char* station, int ch){
 // HOST: 채널 geometry/SR 변경 → 그 채널서 도는 디코더만 새 band 로 재시작 (mask 유지).
 // 디코더 워커는 시작 시 ch.s/e/bw/SR 을 고정 캡처하므로, 변경 반영엔 워커 재시작이 필요.
 // audio 모드(NONE/AM/FM) 무관 — 디코더는 IQ 직접 탭. 채널에 디코더 없으면 no-op.
+// HOST: SDR 정지 전 — 디코더 워커만 내리고 mask 는 유지 (host_stop 은 mask 를 안 건드린다)
+void bewe_mod_host_suspend_all(FFTViewer& v){
+    for(auto& mm : reg()){
+        if(!mm.target_modes || !mm.host_stop) continue;
+        const uint64_t mk = bewe_mod_host_mask(mm.id);
+        for(int ch=0; ch<MAX_CHANNELS; ch++) if((mk>>ch)&1) mm.host_stop(v, ch);
+    }
+}
+// HOST: SDR 이 (다시) 올라온 뒤 — mask 에 남은 디코더를 새 SR/geometry 로 띄운다 (idempotent)
+void bewe_mod_host_resume_all(FFTViewer& v){
+    for(auto& mm : reg()){
+        if(!mm.target_modes || !mm.host_start) continue;
+        const uint64_t mk = bewe_mod_host_mask(mm.id);
+        for(int ch=0; ch<MAX_CHANNELS; ch++){
+            if(!((mk>>ch)&1) || !v.channels[ch].filter_active) continue;
+            if(mm.host_stop) mm.host_stop(v, ch);   // 죽은 워커 join + 새 SR 로 재시작
+            mm.host_start(v, ch);
+        }
+    }
+}
+
 void bewe_mod_ch_retune(FFTViewer& v, int ch){
     if(ch<0 || ch>=MAX_CHANNELS) return;
     for(auto& mm : reg()){

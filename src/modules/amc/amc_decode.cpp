@@ -256,7 +256,7 @@ void worker(FFTViewer& v, int ch_idx){
             // 표가 쓰레기로 찬다. 실패 원인은 데몬 로그에 남는다.
         }
     }
-    worker_natural_exit(v, ch_idx);
+    if(!worker_stop_req(ch_idx)) worker_natural_exit(v, ch_idx);
 }
 
 } // namespace amc_mod

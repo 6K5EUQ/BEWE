@@ -896,8 +896,15 @@ static bool read_line_nb(std::string& out){
         }
     }
     if(g_stdin_eof) return false;
+    // 한 번에 여러 줄이 들어오면 fgets 가 전부 stdio 버퍼로 읽어 fd 는 비어 보인다 —
+    // poll 만 보면 둘째 줄부터 다음 입력이 올 때까지 밀린다. 버퍼에 남은 게 있으면 바로 읽는다.
+#ifdef __GLIBC__
+    const bool buffered = stdin->_IO_read_ptr < stdin->_IO_read_end;
+#else
+    const bool buffered = false;
+#endif
     struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
-    if(poll(&pfd,1,0)<=0) return false;
+    if(!buffered && poll(&pfd,1,0)<=0) return false;
     char buf[512];
     if(!fgets(buf,sizeof(buf),stdin)){
         if(feof(stdin)) g_stdin_eof = true;   // 파이프 닫힘 — 이후 키보드 입력 없음
@@ -1153,6 +1160,9 @@ void run_cli_host(){
     //
     // HOST 자체(net_srv·Central 룸·채널 필터·미션 상태)는 건드리지 않는다. SDR 만
     // 내려가므로 JOIN 은 접속을 유지한 채 하트비트의 sdr_st 로 상태를 본다.
+    // /rx stop 은 SDR 만 내린다 — 채널의 복조 모드와 디코더는 /rx start 때 되살린다.
+    Channel::DemodMode rx_saved_mode[MAX_CHANNELS];
+    for(auto& m : rx_saved_mode) m = Channel::DM_NONE;
     auto sdr_down = [&](const char* why){
         // 이미 멈춰 있으면 거절하되 조용히 끝내지 않는다 — JOIN 은 명령이 접수만 되고
         // 아무 응답이 없으면 기지가 죽은 것으로 오해한다.
@@ -1167,7 +1177,10 @@ void run_cli_host(){
         if(v.net_srv) v.net_srv->broadcast_chat("SYSTEM", "RX stop");
         if(v.rec_on.load()) v.stop_rec();
         if(v.tm_iq_on.load()){ v.tm_iq_on.store(false); v.tm_iq_close(); }
-        v.stop_all_dem();
+        for(int i=0;i<MAX_CHANNELS;i++)
+            rx_saved_mode[i] = v.channels[i].dem_run.load() ? v.channels[i].mode : Channel::DM_NONE;
+        bewe_mod_host_suspend_all(v);
+        for(int i=0;i<MAX_CHANNELS;i++) v.stop_dem(i, false);
         v.is_running = false;
         if(v.dev_rtl) rtlsdr_cancel_async(v.dev_rtl);
         v.mix_stop.store(true);
@@ -1279,6 +1292,12 @@ void run_cli_host(){
         LongWaterfall::start_worker(&v);      // idempotent
         LongWaterfall::request_rotate();
         Mission::start_utc0_worker(&v);       // idempotent
+        for(int i=0;i<MAX_CHANNELS;i++){
+            if(rx_saved_mode[i] != Channel::DM_NONE && v.channels[i].filter_active)
+                v.start_dem(i, rx_saved_mode[i]);
+            rx_saved_mode[i] = Channel::DM_NONE;
+        }
+        bewe_mod_host_resume_all(v);
         if(v.net_srv) v.net_srv->broadcast_chat("SYSTEM", "RX start");
         bewe_log_push(0,"[CLI] RX started - streaming.\n");
         return true;
@@ -3351,6 +3370,8 @@ void run_cli_host(){
                     // sdr_stream_error 가 true 였을 때 dem_worker loop 가 exit 했지만
                     // dem_run 은 true 그대로 → start_dem 도 무시. 강제 stop+start 사이클 트리거.
                     v.dem_restart_needed.store(true);
+                    // SDR 사망/부재 중 빠진 디코더 워커를 mask 대로 다시 띄운다
+                    bewe_mod_host_resume_all(v);
                     // v4.5.2 — autoscale 즉시 트리거하지 않고 2초 지연. 첫 1초 의 FFT 에는
                     // RTL-SDR 의 DC offset 정리 + USB 버퍼 transient 가 섞여 noise floor
                     // 추정이 +10 dB 가량 biased 됨 → pmin 잘못 잡혀 워터폴 contrast 어색.

@@ -179,6 +179,9 @@ void bewe_mod_del_ch(FFTViewer& v, const char* station, int ch);
 // HOST: 채널 geometry/SR 변경 시 그 채널서 도는 디코더를 새 band 로 재시작 (mask 유지).
 // 디코더는 채널 audio 모드 무관(IQ 직접 탭). 채널 없으면 no-op.
 void bewe_mod_ch_retune(FFTViewer& v, int ch);
+bool bewe_mod_sdr_down(const FFTViewer& v);    // 워커 자연 종료가 SDR 탓인가 (mask 유지 판단)
+void bewe_mod_host_suspend_all(FFTViewer& v);   // SDR 정지 전: 워커만 내림, mask 유지
+void bewe_mod_host_resume_all(FFTViewer& v);    // SDR 재가동 후: mask 의 디코더 재기동
 // 기지 하드웨어 튜닝 변경 (어느 기지든): cf_mhz / sr_msps. 0 = 그 필드 유지.
 // 원격은 Central 경유 해당 HOST 적용, LOCAL/HOST 는 즉시. CF/SR 은 STATE 폴링으로 전 유저 반영.
 void bewe_mod_tune(FFTViewer& v, const char* station, float cf_mhz, float sr_msps);

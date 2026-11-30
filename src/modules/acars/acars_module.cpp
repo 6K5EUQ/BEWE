@@ -37,7 +37,7 @@ bool worker_stop_req(int ch){ return g_w[ch].stop.load(std::memory_order_relaxed
 // 워커 자연 종료(채널 삭제/스트림 에러) — framework mask 정리 + 상태 전파
 void worker_natural_exit(FFTViewer& v, int ch){
     g_w[ch].on.store(false);
-    bewe_mod_host_mask_clear(v, "acars", ch);
+    if(!bewe_mod_sdr_down(v)) bewe_mod_host_mask_clear(v, "acars", ch);
 }
 
 static bool host_start(FFTViewer& v, int ch){

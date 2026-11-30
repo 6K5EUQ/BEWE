@@ -39,7 +39,7 @@ std::atomic<size_t>& worker_rp(int ch){ return g_w[ch].rp; }
 bool worker_stop_req(int ch){ return g_w[ch].stop.load(std::memory_order_relaxed); }
 void worker_natural_exit(FFTViewer& v, int ch){
     g_w[ch].on.store(false);
-    bewe_mod_host_mask_clear(v, "amc", ch);
+    if(!bewe_mod_sdr_down(v)) bewe_mod_host_mask_clear(v, "amc", ch);
 }
 
 static bool host_start(FFTViewer& v, int ch){
