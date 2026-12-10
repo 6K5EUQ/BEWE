@@ -205,6 +205,8 @@ public:
     void flush_pending_band_plan();  // 콜백 등록 직후 호출
     void flush_pending_band_cat();
     std::function<void(const PktWfEvent&)>     on_wf_event;
+    // recv_loop 종료(연결 끊김) 시 1회, recv 스레드에서 호출
+    std::function<void()>                      on_disconnected;
     std::function<void(const std::string& name, uint64_t total)> on_file_meta;
     std::function<void(const std::string& name, uint64_t done, uint64_t total)> on_file_progress;
     std::function<void(const std::string& path,

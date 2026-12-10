@@ -60,8 +60,9 @@ struct ClientConn {
             ssize_t r = ::send(fd, pkt.data()+sent, pkt.size()-sent, MSG_NOSIGNAL | MSG_DONTWAIT);
             if(r < 0){
                 if(errno == EAGAIN || errno == EWOULDBLOCK){
-                    if(!is_relay){
-                        // LOCAL 직결(TCP): 패킷 중간에서 버리면 스트림이 어긋난다 — 비워질 때까지 기다린다
+                    if(!is_relay || sent > 0){
+                        // LOCAL 직결(TCP) 또는 이미 일부 보낸 relay 패킷: 패킷 중간에서 버리면
+                        // 스트림이 어긋난다 — 비워질 때까지 기다린다
                         struct pollfd pfd{fd, POLLOUT, 0};
                         if(poll(&pfd, 1, 2000) <= 0){
                             // 수신 루프도 깨워 양쪽이 바로 끊고 다시 붙게 한다
@@ -224,7 +225,7 @@ public:
     ServerCallbacks cb;
 
     bool start(int port = BEWE_DEFAULT_PORT);
-    void stop();
+    bool stop();   // false = 5초 안에 client_loop 가 다 안 빠짐 → 호출 측은 delete 금지(누수)
     bool is_running() const { return running_.load(); }
     int  client_count() const;
     int  listen_port() const { return listen_port_; }
@@ -399,6 +400,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<int>  relay_client_count_{0};  // inject_fd로 추가된 relay 클라이언트 수
     std::atomic<int>  direct_client_count_{0}; // accept 로 붙은 직결 클라이언트 수 (LOCAL)
+    std::atomic<int>  active_loops_{0};        // 살아있는 (detach 된) client_loop 스레드 수 — stop() 이 0 까지 대기
     bool              local_fanout_ = false;
     std::thread accept_thr_;
 

@@ -42,6 +42,10 @@ std::string tmp_path_for(const std::string& zpath){
 }
 } // namespace
 
+std::unique_lock<std::mutex> commit_lock(){
+    return std::unique_lock<std::mutex>(g_commit_mtx);
+}
+
 bool strip_zst(const std::string& name, std::string& logical){
     if(!ends_with(name, ZST) || name.size() <= 4) return false;
     logical = name.substr(0, name.size() - 4);

@@ -274,6 +274,17 @@ void CentralClient::start_mux_adapter(int central_fd,
     // tcp_connect에서 설정된 3초 SNDTIMEO를 제거해 장기 스트림에 맞게 설정
     timeval tv0{0, 0};
     setsockopt(central_fd, SOL_SOCKET, SO_SNDTIMEO, &tv0, sizeof(tv0));
+    // 무음 경로 단절(LTE IP 변경·NAT 만료) 감지: HB 가 2초마다 나가므로 미확인 데이터가
+    // 30초 넘게 남으면 커널이 연결을 끊는다 (기본 tcp_retries2 ~15분 대기 대신).
+    {
+        int ut = 30000;   // Central enqueue_file 정체(FILE_ENQUEUE_TIMEOUT_SEC=10s)보다 넉넉히
+        setsockopt(central_fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof(ut));
+        int ka = 1, kidle = 5, kintvl = 2, kcnt = 3;
+        setsockopt(central_fd, SOL_SOCKET,  SO_KEEPALIVE,  &ka,     sizeof(ka));
+        setsockopt(central_fd, IPPROTO_TCP, TCP_KEEPIDLE,  &kidle,  sizeof(kidle));
+        setsockopt(central_fd, IPPROTO_TCP, TCP_KEEPINTVL, &kintvl, sizeof(kintvl));
+        setsockopt(central_fd, IPPROTO_TCP, TCP_KEEPCNT,   &kcnt,   sizeof(kcnt));
+    }
 
     // relay_sender 먼저 시작 (pump/HB enqueue 직전)
     central_queue_bytes_ = 0;
@@ -307,7 +318,10 @@ void CentralClient::stop_mux_adapter(){
         if(jp->thr.joinable()) jp->thr.detach();
     }
     mux_joins_.clear();
-    mux_central_fd_ = -1;
+    // central_fd 의 유일한 소유자 — mux/sender 스레드를 join 한 뒤라 쓰는 쪽이 없다.
+    // (전엔 shutdown 만 하고 close 를 안 해 재접속마다 fd 1개씩 샜다.) exchange 로 단 한 번만 close.
+    int cfd = mux_central_fd_.exchange(-1);
+    if(cfd >= 0) close(cfd);
 }
 
 void CentralClient::mux_loop(int central_fd,
@@ -351,12 +365,38 @@ void CentralClient::mux_loop(int central_fd,
         setsockopt(central_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
 
+    // ── 링크 생존 판정 (15초) ──────────────────────────────────────────────
+    // Central 은 무접속 룸의 HOST 에게 주기적으로 보내는 앱 패킷이 없다 (HB 에 응답 없음,
+    // DISK_STAT 은 JOIN 에게만). 대신 HB 가 2초마다 나가므로 Central 커널의 TCP ACK 가
+    // 2초마다 돌아온다 — 그 ACK(또는 어떤 데이터든) 이 15초 끊기면 경로가 죽은 것.
+    // Central 앱이 enqueue_file 로 막혀 읽지 못해도 커널은 ACK(0-window 포함) 를 계속
+    // 보내므로 오검출이 없고, 와이어 무변경이라 구/신 Central 모두 같다.
+    // TCP_USER_TIMEOUT(30s) 는 바깥 한계로 그대로 둔다.
+    constexpr long LINK_SILENT_MS = 15000;
+    auto hb_streak_start = std::chrono::steady_clock::now();   // HB 가 끊김 없이 나가기 시작한 시각
+    auto last_live_chk   = hb_streak_start;
+    auto link_dead = [&]() -> bool {
+        auto now = std::chrono::steady_clock::now();
+        if(now - last_live_chk < std::chrono::seconds(1)) return false;
+        last_live_chk = now;
+        // 이 스레드가 멈춰 HB 를 못 보낸 구간은 "응답 없음" 으로 세지 않는다.
+        if(now - hb_streak_start < std::chrono::milliseconds(LINK_SILENT_MS)) return false;
+        tcp_info ti{}; socklen_t tl = sizeof(ti);
+        if(getsockopt(central_fd, IPPROTO_TCP, TCP_INFO, &ti, &tl) != 0) return false;
+        long silent = (long)std::min(ti.tcpi_last_ack_recv, ti.tcpi_last_data_recv);
+        if(silent < LINK_SILENT_MS) return false;
+        bewe_log_push(1,"[CentralClient] mux_loop: no response from Central for %ld ms (unacked=%u) - closing link\n",
+               silent, ti.tcpi_unacked);
+        return true;
+    };
+
     // 주기 송신 (HB 3s / HOST_STATE 5s) — recv EAGAIN 분기에만 두면 Central→HOST
     // 인바운드 패킷이 3s 미만 간격으로 이어질 때 HB 기아 → Central 워치독(3s) 룸 flap.
     // idle FFT 스트림 게이트(has_relay) 이후 룸 생존이 HB 에만 의존하므로 매 iteration 체크.
     auto maybe_send_periodic = [&](){
         auto now = std::chrono::steady_clock::now();
         if(std::chrono::duration_cast<std::chrono::seconds>(now-last_hb).count() >= 2){
+            if(now - last_hb > std::chrono::seconds(5)) hb_streak_start = now;  // HB 공백 → 판정 재시작
             last_hb = now;
             CentralMuxHdr hb{}; hb.type = 0x00; hb.len = sizeof(CentralHostHb);
             CentralHostHb hbp{}; hbp.user_count = count_fn ? count_fn() : 0;
@@ -396,9 +436,29 @@ void CentralClient::mux_loop(int central_fd,
         }
     };
 
+    // 프레임 중간의 1초 RCVTIMEO 는 끊김이 아니다 — 받은 데까지 이어 받고 그동안 HB 유지.
+    // 진행 없이 30초면 포기 (진짜 단절은 TCP_USER_TIMEOUT/keepalive 가 에러로 알려준다).
+    bool link_lost = false;
+    auto recv_exact = [&](void* dst, size_t need, size_t got) -> bool {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        auto last_prog = std::chrono::steady_clock::now();
+        while(got < need){
+            ssize_t rr = recv(central_fd, p + got, need - got, 0);
+            if(rr > 0){ got += (size_t)rr; last_prog = std::chrono::steady_clock::now(); continue; }
+            if(rr == 0) return false;
+            if(errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+            if(!mux_running_.load()) return false;
+            if(std::chrono::steady_clock::now() - last_prog > std::chrono::seconds(30)) return false;
+            maybe_send_periodic();
+            if(link_dead()){ link_lost = true; return false; }
+        }
+        return true;
+    };
+
     while(mux_running_.load()){
         print_host_stats();
         maybe_send_periodic();
+        if(link_dead()){ link_lost = true; break; }
         CentralMuxHdr mux{};
         ssize_t r = recv(central_fd, &mux, CENTRAL_MUX_HDR_SIZE, MSG_WAITALL);
         if(r <= 0){
@@ -406,16 +466,18 @@ void CentralClient::mux_loop(int central_fd,
                 bewe_log_push(1,"[CentralClient] mux_loop: relay connection closed (EOF)\n");
                 break;
             }
-            if(errno != EAGAIN && errno != EWOULDBLOCK && errno != ETIMEDOUT){
+            if(errno != EAGAIN && errno != EWOULDBLOCK){
                 bewe_log_push(1,"[CentralClient] mux_loop: recv error errno=%d(%s)\n",
                        errno, strerror(errno));
                 break;
             }
-            // EAGAIN/ETIMEDOUT → 주기 송신은 루프 상단에서 처리
+            // EAGAIN → 주기 송신은 루프 상단에서 처리
             continue;
         }
-        if(r != CENTRAL_MUX_HDR_SIZE){
-            bewe_log_push(1,"[CentralClient] mux_loop: short read %zd/%d\n", r, CENTRAL_MUX_HDR_SIZE);
+        if(r != CENTRAL_MUX_HDR_SIZE &&
+           !recv_exact(&mux, CENTRAL_MUX_HDR_SIZE, (size_t)r)){
+            bewe_log_push(1,"[CentralClient] mux_loop: short read %zd/%d errno=%d(%s)\n",
+                   r, CENTRAL_MUX_HDR_SIZE, errno, strerror(errno));
             break;
         }
 
@@ -459,18 +521,21 @@ void CentralClient::mux_loop(int central_fd,
                     return true;
                 };
                 std::vector<uint8_t> pkt;
+                bool desync = false;
                 while(jp->local_fd >= 0 && mux_running_.load()){
                     uint8_t hdr[9];
                     if(!recv_all(hdr, 9)) break;
                     if(memcmp(hdr, "BEWE", 4) != 0){
                         // 비-BEWE 데이터(잘 안 발생). 안전하게 종료.
                         bewe_log_push(0,"[CentralClient] pump bad magic conn_id=%u\n", cid);
+                        desync = true;
                         break;
                     }
                     uint32_t plen;
                     memcpy(&plen, hdr + 5, 4);
                     if(plen > 4*1024*1024){
                         bewe_log_push(0,"[CentralClient] pump oversize conn_id=%u plen=%u\n", cid, plen);
+                        desync = true;
                         break;
                     }
                     pkt.resize(9 + plen);
@@ -488,6 +553,35 @@ void CentralClient::mux_loop(int central_fd,
                     enqueue_central(&mh, CENTRAL_MUX_HDR_SIZE,
                                     pkt.data(), pkt.size(), no_drop);
                 }
+                if(desync){
+                    // 읽는 쪽이 사라진 채 두면 NetServer 측 송신이 버퍼가 차는 순간 영구 블록 —
+                    // remote 를 shutdown 해 client_loop 가 drop_client 하고 JOIN 이 재접속하게 한다.
+                    std::lock_guard<std::mutex> lk(mux_joins_mtx_);
+                    if(jp->remote_fd >= 0) shutdown(jp->remote_fd, SHUT_RDWR);
+                }
+                // HOST 쪽이 먼저 끊은 경우 (drop_client 가 local 을 닫았거나 desync): 아직 맵에
+                // 이 jp 가 남아 있으면 Central 은 모른다 — JOIN 이 방송만 받고 명령은 사라진 채
+                // 재접속도 안 한다. 맵에서 빼고 Central 에 CONN_CLOSE 를 보내 그 JOIN 연결을 닫게 한다.
+                // (Central 발 CONN_CLOSE·stop_mux_adapter 로 끝난 경우엔 이미 맵에 없어 아무것도 안 한다.
+                //  구 Central 은 HOST 발 CONN_CLOSE 를 읽고 버린다 — 와이어 프레임 동일.)
+                bool host_side_close = false;
+                if(mux_running_.load()){
+                    std::lock_guard<std::mutex> lk(mux_joins_mtx_);
+                    auto it = mux_joins_.find(cid);
+                    if(it != mux_joins_.end() && it->second == jp){
+                        mux_joins_.erase(it);
+                        jp->local_fd = -1;   // NetServer 가 소유·close — 번호 재사용 위험이라 건드리지 않는다
+                        if(jp->remote_fd >= 0) shutdown(jp->remote_fd, SHUT_RDWR);   // close 는 ~JoinPair
+                        host_side_close = true;
+                    }
+                }
+                if(host_side_close){
+                    CentralMuxHdr mh{}; mh.conn_id = cid;
+                    mh.type = static_cast<uint8_t>(CentralMuxType::CONN_CLOSE);
+                    mh.len  = 0;
+                    enqueue_central(&mh, CENTRAL_MUX_HDR_SIZE, nullptr, 0, /*no_drop=*/true);
+                    bewe_log_push(1,"[CentralClient] JOIN conn_id=%u dropped by HOST - CONN_CLOSE to Central\n", cid);
+                }
                 bewe_log_push(1,"[CentralClient] pump exit conn_id=%u\n", cid);
             });
             jp->thr.detach();
@@ -500,8 +594,16 @@ void CentralClient::mux_loop(int central_fd,
             if(on_central_conn_open_) on_central_conn_open_(cid);
 
         } else if(mux_type == CentralMuxType::DATA){
+            if(mux.len > 16u*1024*1024){
+                bewe_log_push(1,"[CentralClient] mux_loop: oversized DATA len=%u\n", mux.len);
+                break;
+            }
             if(mux.len > (uint32_t)buf.size()) buf.resize(mux.len);
-            if(mux.len > 0 && !central_recv_all(central_fd, buf.data(), mux.len)) break;
+            if(mux.len > 0 && !recv_exact(buf.data(), mux.len, 0)){
+                bewe_log_push(1,"[CentralClient] mux_loop: recv DATA failed len=%u errno=%d(%s)\n",
+                       mux.len, errno, strerror(errno));
+                break;
+            }
 
             // 릴레이→HOST 방향 broadcast (conn_id=0xFFFF) 처리
             if(cid == 0xFFFF && mux.len >= 9){
@@ -572,12 +674,32 @@ void CentralClient::mux_loop(int central_fd,
                 continue;
             }
 
-            // 특정 JOIN 또는 broadcast → socketpair로 전달
-            std::lock_guard<std::mutex> lk(mux_joins_mtx_);
-            for(auto& [id, jp] : mux_joins_){
-                if(cid != 0xFFFF && id != cid) continue;
-                if(jp->remote_fd >= 0)
-                    send(jp->remote_fd, buf.data(), mux.len, MSG_NOSIGNAL);
+            // 특정 JOIN 또는 broadcast → socketpair로 전달.
+            // 대상은 락 안에서 고르고 send 는 락 밖에서 — socketpair 가 차서 send 가 막히는 동안
+            // mux_joins_mtx_ 를 쥐고 있으면 같은 락을 잡는 pump 스레드와 서로 막힌다.
+            // remote_fd 를 닫는 곳은 이 스레드(CONN_CLOSE)와 이 스레드 join 뒤의 stop_mux_adapter,
+            // 그리고 JoinPair 소멸자뿐이라 shared_ptr 를 쥔 동안 fd 는 유효하다.
+            // 프레임을 끝까지 못 쓰면 그 스트림은 어긋나므로 shutdown 해 끊는다 (반쪽 프레임 금지).
+            std::vector<std::shared_ptr<JoinPair>> tgt;
+            {
+                std::lock_guard<std::mutex> lk(mux_joins_mtx_);
+                for(auto& [id, jp] : mux_joins_){
+                    if(cid != 0xFFFF && id != cid) continue;
+                    if(jp->remote_fd >= 0) tgt.push_back(jp);
+                }
+            }
+            for(auto& jp : tgt){
+                int rfd = jp->remote_fd;
+                if(rfd < 0) continue;
+                const uint8_t* p = buf.data();
+                size_t left = mux.len;
+                while(left > 0){
+                    ssize_t w = send(rfd, p, left, MSG_NOSIGNAL);
+                    if(w < 0 && errno == EINTR) continue;
+                    if(w <= 0) break;
+                    p += w; left -= (size_t)w;
+                }
+                if(left > 0) shutdown(rfd, SHUT_RDWR);
             }
 
         } else if(mux_type == CentralMuxType::CONN_CLOSE){
@@ -594,6 +716,9 @@ void CentralClient::mux_loop(int central_fd,
             }
         }
     }
+    // 생존 판정으로 끊은 경우: 소켓을 닫아 send() 에 막힌 sender 를 깨우고 재전송을 멈춘다.
+    // close 는 stop_mux_adapter(재접속 시) 가 한 번만 한다.
+    if(link_lost) shutdown(central_fd, SHUT_RDWR);
     mux_running_.store(false);
     if(on_central_disconnect_) on_central_disconnect_();
 }
@@ -630,6 +755,18 @@ int CentralClient::join_room(const std::string& central_host, int central_port,
     }
     timeval tv0{0,0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    // 무음 경로 단절 감지 (AUTH 대기·부분 수신 중에도) — 수신 타임아웃은 connect_fd 가 AUTH 뒤에 건다.
+    {
+        int ka = 1, kidle = 5, kintvl = 2, kcnt = 3;
+        setsockopt(fd, SOL_SOCKET,  SO_KEEPALIVE,  &ka,     sizeof(ka));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,  &kidle,  sizeof(kidle));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kintvl, sizeof(kintvl));
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT,   &kcnt,   sizeof(kcnt));
+        // 송신 중 ACK 가 20초 안 오면 커널이 연결을 끊는다 (keepalive 는 미확인 송신 데이터가
+        // 있으면 돌지 않는다 — 경로가 죽은 채 보낼 게 쌓이면 recv 가 에러를 못 받았다).
+        unsigned int ut = 20000;
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof(ut));
+    }
 
     bewe_log_push(1,"[CentralClient] joined room '%s'\n", station_id.c_str());
     return fd;

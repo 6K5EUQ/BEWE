@@ -1241,16 +1241,24 @@ inline bool send_all(int fd, const void* buf, size_t len){
 // On -1, errno is set: real recv() errno on syscall failure, or ECONNRESET on peer-close
 // (r==0). Without this, callers would see stale errno from earlier syscalls (e.g. mkdir
 // EEXIST=17), producing misleading "(File exists)" diagnostics.
+// 부분 수신 뒤 진행 없이 RECV_PARTIAL_STALL_SEC 이 지나면 -1(ETIMEDOUT) — 프레임 중간에서
+// 경로가 죽으면 EAGAIN 을 영원히 재시도해 호출 측 무수신 워치독(15s)이 돌지 못했다.
+static constexpr int RECV_PARTIAL_STALL_SEC = 15;
 inline int recv_all_ex(int fd, void* buf, size_t len, const std::atomic<bool>& alive){
     uint8_t* p = static_cast<uint8_t*>(buf);
     size_t remaining = len;
+    auto last_prog = std::chrono::steady_clock::now();
     while(remaining > 0){
         if(!alive.load(std::memory_order_relaxed)){ errno = ECONNRESET; return -1; }
         ssize_t r = recv(fd, p, remaining, 0);
-        if(r > 0){ p += r; remaining -= r; continue; }
+        if(r > 0){ p += r; remaining -= r; last_prog = std::chrono::steady_clock::now(); continue; }
         if(r == 0){ errno = ECONNRESET; return -1; }  // peer closed
         if(errno == EAGAIN || errno == EWOULDBLOCK){
             if(remaining == len) return 0;             // nothing read yet → timeout
+            if(std::chrono::steady_clock::now() - last_prog >
+               std::chrono::seconds(RECV_PARTIAL_STALL_SEC)){
+                errno = ETIMEDOUT; return -1;          // partial frame, no progress → dead path
+            }
             continue;                                  // partial read → retry
         }
         return -1;                                     // real error (errno already set)

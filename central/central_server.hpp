@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <sys/socket.h>
+#include <unistd.h>
 
 // ── Mission File Archive ─────────────────────────────────────────
 // In-flight HOST → Central file transfer state (per transfer_id).
@@ -55,7 +57,9 @@ struct MissionHistStream {
 
 struct JoinEntry {
     uint16_t          conn_id = 0;
-    int               fd      = -1;
+    // atomic: 여러 스레드(host_mux_loop 종료부·축출·join_loop 종료부)가 정리에 들어온다.
+    // close 는 close_fd() 의 exchange(-1) 로 단 한 번만 — 이중 close 로 재사용된 fd 번호를 닫지 않게.
+    std::atomic<int>  fd{-1};
     std::atomic<bool> alive{true};
     std::thread       thr;      // JOIN→HOST recv 스레드
 
@@ -77,6 +81,9 @@ struct JoinEntry {
     // 진행 중인 file 전송 수 (FILE_META에서 ++, FILE_DATA(is_last=1)에서 --).
     // > 0 이면 dispatch_to_joins가 FFT_FRAME을 이 JOIN에 보내지 않음 (HB는 계속 보냄).
     std::atomic<int> active_file_transfers{0};
+    // 마지막 FILE_META/FILE_DATA 시각 (steady ms). is_last 없이 끝난 전송이 카운터를 남겨도
+    // 10초 넘게 file 트래픽이 없으면 FFT 억제를 풀기 위한 기준.
+    std::atomic<int64_t> last_file_ms{0};
 
     // P 키로 JOIN이 FFT 수신 일시정지 요청. dispatch_to_joins가 FFT_FRAME만 스킵.
     // audio/HB/CMD/STATUS 등 다른 트래픽은 그대로.
@@ -100,12 +107,24 @@ struct JoinEntry {
     // FILE 큐: 한도 초과 시 enqueue가 BLOCK 되어 host_mux_loop을 통해 HOST까지 backpressure 전파.
     // 16MB로 키워 cascade backpressure 빈도 줄이고 다운로드 속도 향상.
     static constexpr size_t FILE_QUEUE_MAX_BYTES  = 16 * 1024 * 1024; // 16MB (~64 chunk × 256KB)
+    // FILE 큐 대기 한도: 이 시간 동안 한 칸도 안 빠지면 그 JOIN 은 죽은 것으로 보고 끊는다
+    // (호출 스레드 = host_mux_loop 를 한 JOIN 이 무한정 붙잡지 않게).
+    static constexpr int    FILE_ENQUEUE_TIMEOUT_SEC = 10;
+    // host_mux_loop 에서 한 패킷을 여러 JOIN 에 넣을 때의 총 대기 한도 (타깃 전체 공유).
+    // 죽은 JOIN 2개를 차례로 10초씩 기다리면 20초 → 룸 워치독(HOST_TIMEOUT_SEC=20)이 룸 전체를 닫는다.
+    static constexpr int    FILE_PKT_BUDGET_SEC = 12;
+    // 공유 한도를 앞 타깃이 다 쓴 뒤에도 각 타깃에 주는 최소 대기 (순간적으로 찬 정상 JOIN 보호).
+    static constexpr int    FILE_ENQUEUE_MIN_MS = 500;
+    // 제어 큐 안전 상한: 정상 운용에선 닿지 않는 값. 넘으면 그 JOIN 은 수신을 못 하고 있는 것.
+    static constexpr size_t CTRL_QUEUE_MAX_BYTES  = 64 * 1024 * 1024;
 
     // 제어 큐 (AUTH_ACK, CMD_ACK, STATUS, OP_LIST, CH_SYNC 등) — 드롭 없음
     std::deque<PktBuf>      ctrl_queue;
+    size_t                  ctrl_queue_bytes = 0;
     // FILE 큐 (FILE_META 0x0E, FILE_DATA 0x0D) — 드롭 없음, 한도 초과 시 enqueue BLOCK
     std::deque<PktBuf>      file_queue;
     size_t                  file_queue_bytes = 0;
+    uint64_t                file_drain_seq   = 0; // file_queue pop 마다 +1 (send_mtx) — enqueue_file 진행 감지
     // FFT 큐
     std::deque<PktBuf>      send_queue;
     size_t                  send_queue_bytes = 0;
@@ -120,15 +139,40 @@ struct JoinEntry {
 
     std::atomic<bool>       send_stop{false};
     std::mutex              fd_write_mtx;  // fd write 직렬화
+    std::mutex              stop_mtx;      // stop_send_worker 직렬화 (동시 join 방지)
+
+    // fd 를 닫지 않고 깨우기만 한다 (recv/send 블록 해제). close 는 소유 스레드가 close_fd 로.
+    // fd_life_mtx: load→shutdown 사이에 close·번호 재사용이 끼면 남의 fd 를 shutdown 한다 —
+    // shutdown 과 close 를 같은 락으로 직렬화. 말단 락 (안에서 다른 락 안 잡음).
+    std::mutex fd_life_mtx;
+    void shutdown_fd(){
+        std::lock_guard<std::mutex> lk(fd_life_mtx);
+        int f = fd.load();
+        if(f >= 0) shutdown(f, SHUT_RDWR);
+    }
+    // 멱등 close: exchange 로 얻은 값만 닫는다.
+    void close_fd(){
+        std::lock_guard<std::mutex> lk(fd_life_mtx);
+        int f = fd.exchange(-1);
+        if(f >= 0){ shutdown(f, SHUT_RDWR); close(f); }
+    }
+    // 죽은 JOIN 으로 판정: 송신 중단 + recv 깨움 (join_loop 가 정리). send_mtx 보유 중 호출 가능.
+    void kill(){
+        alive.store(false);
+        shutdown_fd();
+        file_drain_cv.notify_all();
+        send_cv.notify_all();
+    }
 
     void send_raw(const std::vector<uint8_t>& pkt){
-        if(fd < 0 || !alive.load()) return;
+        int f = fd.load();
+        if(f < 0 || !alive.load()) return;
         std::lock_guard<std::mutex> wlk(fd_write_mtx);
         const uint8_t* p = pkt.data();
         size_t rem = pkt.size();
         uint8_t bewe_t = (pkt.size() >= 5) ? pkt[4] : 0xFF;
         while(rem > 0){
-            ssize_t r = ::send(fd, p, rem, MSG_NOSIGNAL);
+            ssize_t r = ::send(f, p, rem, MSG_NOSIGNAL);
             if(r <= 0){
                 printf("[JoinEntry] send_raw FAIL conn_id=%u bewe_type=0x%02x total=%zu r=%zd errno=%d(%s)\n",
                        conn_id, bewe_t, pkt.size(), r, errno, strerror(errno));
@@ -161,8 +205,11 @@ struct JoinEntry {
                     // → AUTH_ACK가 FFT보다 항상 먼저 JOIN에 도달 보장
                     if(!ctrl_queue.empty()){
                         while(!ctrl_queue.empty()){
+                            size_t sz = ctrl_queue.front()->size();
                             batch.push_back(std::move(ctrl_queue.front()));
                             ctrl_queue.pop_front();
+                            if(ctrl_queue_bytes >= sz) ctrl_queue_bytes -= sz;
+                            else ctrl_queue_bytes = 0;
                         }
                     } else {
                         // 오디오 최우선(1순위): 대역폭이 작아 라운드마다 전부 flush해도
@@ -194,7 +241,7 @@ struct JoinEntry {
                             if(file_queue_bytes >= sz) file_queue_bytes -= sz;
                             else file_queue_bytes = 0;
                         }
-                        if(nf > 0) file_drain_cv.notify_one();
+                        if(nf > 0){ file_drain_seq++; file_drain_cv.notify_one(); }
                     }
                 }
                 for(auto& pkt : batch) send_raw(*pkt);
@@ -202,10 +249,13 @@ struct JoinEntry {
         });
     }
 
+    // 여러 정리 경로에서 동시에 불릴 수 있다 — stop_mtx 로 join 을 한 번만.
+    // 락 순서: (joins_mtx →) stop_mtx. send 스레드는 둘 다 잡지 않는다.
     void stop_send_worker(){
         send_stop.store(true);
         send_cv.notify_all();
         file_drain_cv.notify_all(); // blocked enqueue_file 깨움
+        std::lock_guard<std::mutex> lk(stop_mtx);
         if(send_thr.joinable()) send_thr.join();
     }
 
@@ -217,9 +267,15 @@ struct JoinEntry {
         std::lock_guard<std::mutex> lk(send_mtx);
         if(len >= 5 && (*p)[4] == 0x02)
             printf("[JoinEntry] enqueue_ctrl AUTH_ACK conn_id=%u\n", conn_id);
-        if(len >= 5 && (*p)[4] == 0x20)
-            printf("[JoinEntry] enqueue_ctrl IQ_CHUNK conn_id=%u len=%zu\n", conn_id, len);
+        if(ctrl_queue_bytes + len > CTRL_QUEUE_MAX_BYTES){
+            if(alive.load())
+                printf("[JoinEntry] ctrl_queue over %zuMB conn_id=%u — dropping JOIN\n",
+                       CTRL_QUEUE_MAX_BYTES >> 20, conn_id);
+            kill();
+            return;
+        }
         ctrl_queue.push_back(std::move(p));
+        ctrl_queue_bytes += len;
         send_cv.notify_one();
     }
 
@@ -252,19 +308,50 @@ struct JoinEntry {
         send_cv.notify_one();
     }
 
-    // FILE 큐에 push (드롭 없음, 한도 초과 시 BLOCK).
+    // FILE 큐에 push (드롭 없음, 한도 초과 시 BLOCK — 최대 FILE_ENQUEUE_TIMEOUT_SEC).
     // 호출자: dispatch_to_joins. 블로킹이 host_mux_loop을 막아 HOST send까지 backpressure 전파.
+    // 한도 시간 동안 큐가 안 빠지면 그 JOIN 을 kill() — 한 JOIN 이 룸 릴레이 전체를 멈추지 않게.
     // joins_mtx를 들고 있는 동안 호출하면 안 됨 — 호출 측에서 snapshot 패턴으로 lock 해제 후 호출.
     void enqueue_file(const uint8_t* data, size_t len){ enqueue_file(make_pkt(data, len)); }
-    void enqueue_file(PktBuf p){
+    void enqueue_file(PktBuf p){ enqueue_file(std::move(p), std::chrono::steady_clock::time_point::max()); }
+    // deadline: 호출 측이 여러 타깃에 공유하는 총 대기 한도 (host_mux_loop 팬아웃). 넘으면 이 JOIN 을 끊는다.
+    void enqueue_file(PktBuf p, std::chrono::steady_clock::time_point deadline){
         size_t len = p->size();
         std::unique_lock<std::mutex> lk(send_mtx);
         // 빈 큐일 땐 한도 무관 통과 (단일 chunk가 한도보다 커도 보낼 수 있도록)
-        file_drain_cv.wait(lk, [this, len]{
-            return !alive.load() || send_stop.load() ||
-                   file_queue.empty() ||
-                   file_queue_bytes + len <= FILE_QUEUE_MAX_BYTES;
-        });
+        // 큐가 조금이라도 빠지면(file_drain_seq 변화) 대기 한도를 다시 센다 — 느려도 진행 중인 JOIN 은 유지.
+        // 단, deadline(공유 한도)은 진행과 무관하게 넘지 않는다.
+        const auto min_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(FILE_ENQUEUE_MIN_MS);
+        bool ready = false;
+        bool budget_out = false;
+        while(true){
+            uint64_t seq0 = file_drain_seq;
+            auto until = std::chrono::steady_clock::now() + std::chrono::seconds(FILE_ENQUEUE_TIMEOUT_SEC);
+            bool capped = false;
+            // 최소 대기는 공유 한도 뒤 4초까지만 (죽은 JOIN 이 많아도 룸 워치독 20초 안에 끝나게)
+            if(deadline < until){ until = std::max(deadline, std::min(min_until, deadline + std::chrono::seconds(4))); capped = true; }
+            ready = file_drain_cv.wait_until(lk, until, [this, len, seq0]{
+                return !alive.load() || send_stop.load() ||
+                       file_queue.empty() ||
+                       file_queue_bytes + len <= FILE_QUEUE_MAX_BYTES ||
+                       file_drain_seq != seq0;
+            });
+            if(!ready){ budget_out = capped; break; }
+            if(!alive.load() || send_stop.load() || file_queue.empty() ||
+               file_queue_bytes + len <= FILE_QUEUE_MAX_BYTES) break;
+            // 진행은 있었지만 아직 자리가 없다 — 공유 한도를 넘었으면 더 기다리지 않는다.
+            if(std::chrono::steady_clock::now() >= std::max(deadline, min_until)){ ready = false; budget_out = true; break; }
+        }
+        if(!ready){
+            if(budget_out)
+                printf("[JoinEntry] enqueue_file over packet budget %ds conn_id=%u — dropping JOIN\n",
+                       FILE_PKT_BUDGET_SEC, conn_id);
+            else
+                printf("[JoinEntry] enqueue_file stalled %ds conn_id=%u — dropping JOIN\n",
+                       FILE_ENQUEUE_TIMEOUT_SEC, conn_id);
+            kill();
+            return;
+        }
         if(!alive.load() || send_stop.load()) return;
         file_queue.push_back(std::move(p));
         file_queue_bytes += len;
@@ -275,10 +362,24 @@ struct JoinEntry {
 struct HostRoom {
     std::string               station_id;
     CentralStation              info;
-    int                       fd = -1;       // HOST ctrl+mux 소켓
+    // HOST ctrl+mux 소켓. close 는 host_mux_loop 종료부(close_fd)만 — 워치독/축출은 shutdown_fd 로 깨우기만.
+    std::atomic<int>          fd{-1};
     std::atomic<bool>         alive{true};
     std::atomic<bool>         resetting{false};  // chassis 2 reset: LIST에서 제외
     std::chrono::steady_clock::time_point last_hb;
+
+    // shutdown 과 close 를 같은 말단 락으로 직렬화 (load→shutdown 사이 close·fd 재사용 방지).
+    std::mutex fd_life_mtx;
+    void shutdown_fd(){
+        std::lock_guard<std::mutex> lk(fd_life_mtx);
+        int f = fd.load();
+        if(f >= 0) shutdown(f, SHUT_RDWR);
+    }
+    void close_fd(){
+        std::lock_guard<std::mutex> lk(fd_life_mtx);
+        int f = fd.exchange(-1);
+        if(f >= 0){ shutdown(f, SHUT_RDWR); close(f); }
+    }
 
     mutable std::mutex                    host_send_mtx; // HOST fd write 직렬화
     // HOST fd 송신 큐: join_loop 등이 HOST에 보낼 데이터를 여기에 넣고,
@@ -329,7 +430,8 @@ struct HostRoom {
     // ── Mission File Archive ──────────────────────────────
     // HOST→Central 파일 push 진행 중인 transfer 들 (transfer_id → state).
     // host_mux_loop 단일 스레드만 접근 → mutex 불필요.
-    std::unordered_map<uint8_t, MissionFileTransfer> mission_xfers;
+    // 키 = (보낸 연결 conn_id << 8) | transfer_id — HOST 는 conn 0, JOIN 업로드끼리(둘 다 0x80+) 충돌 방지.
+    std::unordered_map<uint32_t, MissionFileTransfer> mission_xfers;
     std::mutex mission_xfers_mtx;   // HOST mux + JOIN(LOCAL Upload) 스레드 공용
 
     // LWF live stream tap → HIST archive 파일.
@@ -427,6 +529,14 @@ private:
     std::mutex             dedup_mtx_;
     std::vector<DedupEnt>  dedup_pend_;
     std::deque<DedupDone>  dedup_done_;   // 판정 끝난 승자 (늦게 온 같은 건 판정용, 30초)
+    // BEWE_MK_REC_REQ 를 HOST 로 넘긴 JOIN (rec_id → 요청자들). HOST 의 REC_DATA 는 요청자에게만
+    // unicast — 구독자 전원에게 WAV 를 뿌리지 않는다. started = offset 0 청크부터 받은 요청자
+    // (전송 도중 요청한 JOIN 은 다음 전송을 처음부터 받는다). 락: rec_req_mtx_ 단독 (다른 락 안 잡음).
+    struct RecReqEnt { std::weak_ptr<JoinEntry> je; bool started = false;
+                       std::chrono::steady_clock::time_point t; };
+    std::mutex rec_req_mtx_;
+    // 키 = (기지 room station_id, rec_id) — rec_id 는 기지마다 따로 매기는 ms 시각이라 기지 간에 겹칠 수 있다.
+    std::map<std::pair<std::string, uint64_t>, std::vector<RecReqEnt>> rec_req_;
     void dedup_in(const char* mod, const uint8_t* d, uint32_t n);
     void dedup_flush();
     void dedup_send_drop(const std::string& station, const char* mod, uint64_t ref);
@@ -445,7 +555,7 @@ private:
     void ingest_report_to_emitter_db(const char* filename,
                                      const char* reporter,
                                      const char* info_data);
-    // 요청한 JOIN 에게 응답 페이지 송신.
+    // 요청한 JOIN 에게 응답 페이지 송신 (je == nullptr → 인증된 전 JOIN 에 방송).
     void send_emitter_list_page(std::shared_ptr<JoinEntry> je,
                                 uint16_t off, uint16_t lim);
     void send_sighting_list_page(std::shared_ptr<JoinEntry> je,
@@ -488,10 +598,11 @@ private:
     void archive_wipe_mission(const char* station, uint16_t year, const char* code);
 
     // HOST→Central PUSH 처리 (host_mux_loop에서 호출)
+    // src_conn: 보낸 연결 — HOST 자신은 0, JOIN(LOCAL Upload)은 그 conn_id. mission_xfers 키의 상위 16비트.
     void handle_mission_file_push_meta(std::shared_ptr<HostRoom> room,
-                                       const uint8_t* payload, size_t plen);
+                                       const uint8_t* payload, size_t plen, uint16_t src_conn = 0);
     void handle_mission_file_push_data(std::shared_ptr<HostRoom> room,
-                                       const uint8_t* payload, size_t plen);
+                                       const uint8_t* payload, size_t plen, uint16_t src_conn = 0);
     // PUSH 완료 ACK 전송 (HOST에게)
     void send_push_ack(std::shared_ptr<HostRoom> room,
                        const MissionFileKey& key, uint8_t transfer_id,

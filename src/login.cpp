@@ -1,6 +1,5 @@
 #include "login.hpp"
 #include "bewe_paths.hpp"
-#include "central_client.hpp"
 #include "../central/central_proto.hpp"
 #include <unistd.h>
 extern void bewe_log_push(int col, const char* fmt, ...);
@@ -258,11 +257,8 @@ bool draw_login_screen(int win_w, int win_h){
             failed=true; fail_timer=2.5f; fail_msg="Central server cannot be empty.";
         }
         else {
-            // Probe Central server with a 3s non-blocking TCP connect.
-            // 닿지 않아도 로그인은 통과시킨다 — 망이 없어도 LOCAL 기지는 쓸 수 있어야
+            // Central 도달 여부와 무관하게 통과 — 망이 없어도 LOCAL 기지는 쓸 수 있어야
             // 한다. 기지 목록은 Central 이 닿을 때까지 비어 있을 뿐이다.
-            int fd = CentralClient::tcp_connect(server_buf, CENTRAL_PORT);
-            if(fd >= 0) ::close(fd);
             strncpy(g_login_id,     id_buf,     63);
             strncpy(g_login_pw,     pw_buf,     63);
             strncpy(g_login_server, server_buf, 127);

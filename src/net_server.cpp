@@ -38,6 +38,9 @@ static bool fft_zstd_enabled(){   const char* e=getenv("BEWE_FFT_ZSTD"); return 
 static bool fft_u6_enabled(){     const char* e=getenv("BEWE_FFT_U6");   return (e && e[0]=='1'); }
 static bool chsync_zstd_enabled(){const char* e=getenv("BEWE_CHSYNC_ZSTD"); return !(e && e[0]=='0'); }
 
+// 스레드별 zstd 압축 컨텍스트 재사용 — ZSTD_compress 는 호출마다 CCtx 를 만들고 버린다 (출력 동일).
+namespace { struct ZCctx { ZSTD_CCtx* p = ZSTD_createCCtx(); ~ZCctx(){ ZSTD_freeCCtx(p); } }; }
+
 // CHANNEL_SYNC 패킷 빌드. zstd_on 이면 body(ChSyncEntry×50) 를 압축.
 // 수신측 감지 = PktHdr.len(=body 크기): ==sizeof(PktChannelSync) → raw, else → zstd 해제.
 // 빈슬롯(비활성 35개)이 0이라 압축이 "활성만 전송" 효과 + 활성 엔트리도 무손실 압축.
@@ -48,7 +51,8 @@ static std::vector<uint8_t> build_chsync_pkt(const PktChannelSync& sync, bool zs
     static thread_local std::vector<uint8_t> comp;
     if(zstd_on){
         comp.resize(ZSTD_compressBound(raw));
-        size_t z = ZSTD_compress(comp.data(), comp.size(), &sync, raw, 1);
+        static thread_local ZCctx zc;
+        size_t z = ZSTD_compressCCtx(zc.p, comp.data(), comp.size(), &sync, raw, 1);
         if(!ZSTD_isError(z) && z < raw){ body = comp.data(); body_len = (uint32_t)z; }
     }
     std::vector<uint8_t> pkt(PKT_HDR_SIZE + body_len);
@@ -112,24 +116,36 @@ bool NetServer::start(int port){
     return true;
 }
 
-void NetServer::stop(){
+bool NetServer::stop(){
     running_.store(false);
     if(server_fd_ >= 0){ shutdown(server_fd_, SHUT_RDWR); close(server_fd_); server_fd_=-1; }
     if(accept_thr_.joinable()) accept_thr_.join();
 
+    // client_loop 스레드는 detach 돼 있다 — 여기서 fd 를 닫으면 drop_client 와 이중 close 가 되고,
+    // 그대로 반환하면 delete 된 this 를 drop_client 가 만진다. shutdown 으로 깨우기만 하고
+    // 송신 워커 정지·fd close·목록 제거는 각자의 drop_client 에 맡긴 뒤 전부 빠질 때까지 기다린다.
     {
         std::lock_guard<std::mutex> lk(clients_mtx_);
         for(auto& c : clients_){
             c->alive.store(false);
-            c->stop_send_worker();
-            if(c->fd >= 0){ shutdown(c->fd, SHUT_RDWR); close(c->fd); c->fd=-1; }
-            if(c->thr.joinable()) c->thr.join();
+            if(c->fd >= 0) shutdown(c->fd, SHUT_RDWR);
         }
+    }
+    for(int i = 0; i < 500 && active_loops_.load() > 0; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // 5초 안에 다 못 빠졌으면 살아남은 client_loop 가 아직 this 를 쓴다 — 호출 측은
+    // false 를 보면 delete 하지 말고 누수시킨다 (종료 직전이라 무해, UAF 보다 낫다).
+    const int left = active_loops_.load();
+    if(left > 0)
+        bewe_log_push(2, "[NetServer] stop: %d client loop(s) still running after 5s - not safe to delete\n", left);
+    {
+        std::lock_guard<std::mutex> lk(clients_mtx_);
         clients_.clear();
     }
     // 반드시 clients_mtx_ 밖에서 — send_audio(opus) 는 audio_enc_mtx_→clients_mtx_ 순으로
     // 잠그므로, 여기서 clients_mtx_ 잡은 채 audio_enc_mtx_ 를 잡으면 락순서 역전(데드락).
     free_audio_encoders();
+    return left == 0;
 }
 
 // per-ch Opus 인코더 해제.
@@ -189,6 +205,7 @@ void NetServer::accept_loop(){
             std::lock_guard<std::mutex> lk(clients_mtx_);
             clients_.push_back(conn);
         }
+        active_loops_.fetch_add(1);
         conn->thr = std::thread(&NetServer::client_loop, this, conn);
         conn->thr.detach();
     }
@@ -206,6 +223,7 @@ void NetServer::inject_fd(int fd){
         std::lock_guard<std::mutex> lk(clients_mtx_);
         clients_.push_back(conn);
     }
+    active_loops_.fetch_add(1);
     conn->thr = std::thread(&NetServer::client_loop, this, conn);
     conn->thr.detach();
 }
@@ -247,6 +265,7 @@ void NetServer::client_loop(std::shared_ptr<ClientConn> c){
                       payload.data(), len);
     }
     drop_client(c);
+    active_loops_.fetch_sub(1);   // 이 뒤로 this 를 만지지 않는다 (stop() 이 0 을 보고 반환·delete)
 }
 
 // ── LOCAL 직결 송신 ───────────────────────────────────────────────────────
@@ -551,11 +570,17 @@ void NetServer::drop_client(std::shared_ptr<ClientConn> c){
            idx, name, c->fd, (int)was_authed, (int)c->is_relay);
 
     c->alive.store(false);
+    if(c->fd >= 0) shutdown(c->fd, SHUT_RDWR);   // send_to_conn 등 블로킹 송신을 먼저 깨운다
     c->stop_send_worker();
-    if(c->fd >= 0){ shutdown(c->fd, SHUT_RDWR); close(c->fd); c->fd=-1; }
 
     {
+        // fd close 는 여기 한 곳. 락 순서 clients_mtx_ → fd_write_mtx (stop() 은 같은
+        // clients_mtx_ 아래 shutdown 만 하고, 송신측은 fd_write_mtx 만 잡는다).
         std::lock_guard<std::mutex> lk(clients_mtx_);
+        {
+            std::lock_guard<std::mutex> wlk(c->fd_write_mtx);
+            if(c->fd >= 0){ close(c->fd); c->fd=-1; }
+        }
         clients_.erase(std::remove_if(clients_.begin(), clients_.end(),
             [&](const std::shared_ptr<ClientConn>& x){ return x.get()==c.get(); }),
             clients_.end());
@@ -563,7 +588,7 @@ void NetServer::drop_client(std::shared_ptr<ClientConn> c){
 
     if(was_authed){
         bewe_log_push(0, "[NetServer] op %d '%s' disconnected\n", idx, name);
-        broadcast_operator_list();
+        if(running_.load()) broadcast_operator_list();   // stop() 중엔 생략 (Central 쪽은 이미 정지)
     }
 }
 
@@ -616,7 +641,8 @@ void NetServer::broadcast_fft(const float* data, int fft_size,
     uint32_t flags = FFT_FLAG_QUANT_U8 | (u6_on ? FFT_FLAG_QUANT_U6 : 0u);
     uint32_t data_bytes;
     if(zstd_on){
-        size_t z = ZSTD_compress(dst, cap, src, src_len, 1);
+        static thread_local ZCctx zc;
+        size_t z = ZSTD_compressCCtx(zc.p, dst, cap, src, src_len, 1);
         if(!ZSTD_isError(z) && z < src_len){            // 실제로 줄었을 때만 채택
             data_bytes = (uint32_t)z; flags |= FFT_FLAG_ZSTD;
         } else {                                        // 압축 실패/무이득 → 팩본 그대로

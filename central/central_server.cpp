@@ -92,6 +92,8 @@ static const char* db_subdir_for(const char* fn){
     return "iq";
 }
 
+static void emitter_to_wire(const BeweCentral::Emitter& e, PktEmitterEntry& out);   // 아래 정의
+
 static std::string db_base_dir(){
     const char* home = getenv("HOME");
     return home ? std::string(home) + "/BEWE/DataBase"
@@ -211,11 +213,11 @@ void CentralServer::stop(){
     std::lock_guard<std::mutex> lk(rooms_mtx_);
     for(auto& r : rooms_){
         r->alive.store(false);
-        if(r->fd >= 0){ shutdown(r->fd, SHUT_RDWR); close(r->fd); r->fd=-1; }
+        r->close_fd();
         std::lock_guard<std::mutex> jlk(r->joins_mtx);
         for(auto& j : r->joins){
             j->alive.store(false);
-            if(j->fd >= 0){ shutdown(j->fd, SHUT_RDWR); close(j->fd); j->fd=-1; }
+            j->close_fd();
             j->stop_send_worker();
         }
     }
@@ -252,6 +254,16 @@ void CentralServer::accept_loop(){
         setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
         setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
         int nd = 1; setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+        // 무음 경로 단절(Wi-Fi/LTE 끊김, RST 없음) 감지: 기본값이면 send 가 ~15분 막히고
+        // 그동안 그 JOIN 큐가 Central 메모리에 쌓인다. 미확인 데이터 30초 / 유휴 프로브 10+5x3초.
+        {
+            int ut = 30000;
+            setsockopt(cfd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ut, sizeof(ut));
+            int kidle = 10, kintvl = 5, kcnt = 3;
+            setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE,  &kidle,  sizeof(kidle));
+            setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &kintvl, sizeof(kintvl));
+            setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT,   &kcnt,   sizeof(kcnt));
+        }
         std::thread([this, cfd](){ handshake(cfd); }).detach();
     }
 }
@@ -316,13 +328,14 @@ void CentralServer::handshake(int fd){
             }
             for(auto& old : evicted){
                 printf("[Central] evicting stale room '%s' (fd=%d, joins=%zu)\n",
-                       old->station_id.c_str(), old->fd, old->joins.size());
+                       old->station_id.c_str(), old->fd.load(), old->joins.size());
                 old->alive.store(false);
-                if(old->fd >= 0){ shutdown(old->fd, SHUT_RDWR); close(old->fd); old->fd = -1; }
+                // 깨우기만 — fd close 는 각 소유 스레드(host_mux_loop / join_loop 종료부)가 한 번만.
+                old->shutdown_fd();
                 std::lock_guard<std::mutex> jlk(old->joins_mtx);
                 for(auto& je : old->joins){
                     je->alive.store(false);
-                    if(je->fd >= 0){ shutdown(je->fd, SHUT_RDWR); close(je->fd); je->fd = -1; }
+                    je->shutdown_fd();
                     je->stop_send_worker();
                 }
                 old->joins.clear();
@@ -445,10 +458,9 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
     auto next_stat_chk = last_stat;   // joins 수 확인은 3초에 1회만 (패킷마다 lock 방지)
 
     printf("[Central] host_mux_loop started room='%s' fd=%d\n",
-           room->station_id.c_str(), room->fd);
+           room->station_id.c_str(), room->fd.load());
 
-    // HOST 접속 시 DB 목록 초기 전송 (Signal Library는 클라가 Refresh 시점에 요청)
-    broadcast_db_list(room);
+    // HOST 접속 시 DB 목록은 첫 HB 에서 1회 전송 (아래 HB 분기).
 
     // flush 전용 스레드: recv 블로킹과 분리하여 JOIN→HOST 패킷 지연 제거.
     // cv 통지형 — enqueue_host_send 가 깨운다. 200ms 타임아웃은 alive=false 탈출용.
@@ -475,6 +487,13 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
             break;
         }
         recv_bytes += CENTRAL_MUX_HDR_SIZE;
+
+        // 길이 검증은 모든 타입 분기보다 먼저 — HB/HOST_STATE/NET_RESET 도 wire 값으로 할당한다.
+        if(mux.len > 4*1024*1024){
+            printf("[Central] host_mux_loop OVERSIZED mux: type=%s conn_id=%u len=%u room='%s'\n",
+                   mux_type_name(mux.type), mux.conn_id, mux.len, room->station_id.c_str());
+            break;
+        }
 
         // 통계 (구간 값): JOIN 이 있으면 3초마다, 없으면 60초마다 (무접속 로그 도배 방지)
         auto now_s = std::chrono::steady_clock::now();
@@ -564,8 +583,8 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
                 if(!central_recv_all(room->fd, &flag, 1)) break;
                 recv_bytes += 1;
                 if(mux.len > 1){
-                    std::vector<uint8_t> discard(mux.len - 1);
-                    if(!central_recv_all(room->fd, discard.data(), mux.len - 1)) break;
+                    if(buf.size() < mux.len - 1) buf.resize(mux.len - 1);
+                    if(!central_recv_all(room->fd, buf.data(), mux.len - 1)) break;
                     recv_bytes += mux.len - 1;
                 }
                 if(flag == 0){
@@ -581,12 +600,7 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
             continue;
         }
 
-        // ── DATA 검증 ──────────────────────────────────────────────────────
-        if(mux.len > 4*1024*1024){
-            printf("[Central] host_mux_loop OVERSIZED mux: type=%s conn_id=%u len=%u room='%s'\n",
-                   mux_type_name(mux.type), mux.conn_id, mux.len, room->station_id.c_str());
-            break;
-        }
+        // ── DATA 수신 (길이는 위에서 검증) ─────────────────────────────────
         if(buf.size() < mux.len) buf.resize(mux.len);
         if(mux.len > 0 && !central_recv_all(room->fd, buf.data(), mux.len)){
             int e = errno;
@@ -599,6 +613,20 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
         mux_pkts++;
 
         auto mux_type = static_cast<CentralMuxType>(mux.type);
+        // HOST 가 자기 쪽에서 JOIN 을 끊었다 (drop_client) — 그 JOIN 연결을 닫아 재접속하게 한다.
+        // 깨우기만: 정리·HOST 로의 CONN_CLOSE 회신은 그 JOIN 의 join_loop 종료부가 한다
+        // (HOST 는 이미 맵에서 뺐으므로 회신은 무시된다). 구 HOST 는 이 방향으로 보내지 않는다.
+        if(mux_type == CentralMuxType::CONN_CLOSE){
+            std::lock_guard<std::mutex> jlk(room->joins_mtx);
+            for(auto& je : room->joins){
+                if(je->conn_id != mux.conn_id) continue;
+                printf("[Central] HOST closed JOIN conn_id=%u '%s' room='%s'\n",
+                       je->conn_id, je->name, room->station_id.c_str());
+                je->kill();
+                break;
+            }
+            continue;
+        }
         if(mux_type != CentralMuxType::DATA || mux.len == 0) continue;
 
         // BEWE 타입별 카운트
@@ -623,7 +651,7 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
            (double)recv_bytes / (1024.0*1024.0));
 
     room->alive.store(false);
-    if(room->fd >= 0){ shutdown(room->fd, SHUT_RDWR); close(room->fd); room->fd=-1; }
+    room->close_fd();   // flush_thr 는 위에서 join — 이 fd 를 쓰는 스레드는 더 없다
     // 열린 HIST 스트림·미션 push fd 정리 — 축출/워치독 경로도 fd 를 닫아 여기로 온다.
     archive_close_room(room);
     // 진행 중이던 DB 업로드가 있으면 partial 파일 정리
@@ -639,7 +667,7 @@ void CentralServer::host_mux_loop(std::shared_ptr<HostRoom> room){
         std::lock_guard<std::mutex> jlk(room->joins_mtx);
         for(auto& je : room->joins){
             je->alive.store(false);
-            if(je->fd >= 0){ shutdown(je->fd, SHUT_RDWR); close(je->fd); je->fd=-1; }
+            je->shutdown_fd();          // close 는 그 JOIN 의 join_loop 종료부가 한다
             je->stop_send_worker();
         }
         room->joins.clear();
@@ -702,8 +730,31 @@ void CentralServer::join_loop(std::shared_ptr<JoinEntry> je, std::shared_ptr<Hos
            je->conn_id, je->name, disc_reason, (unsigned long long)pkt_count);
 
     je->alive.store(false);
+    je->shutdown_fd();          // send 스레드가 막힌 send 에서 빠져나오게
     je->stop_send_worker();
-    if(je->fd >= 0){ shutdown(je->fd, SHUT_RDWR); close(je->fd); je->fd=-1; }
+    je->close_fd();             // send 스레드 join 후 — 이 fd 를 쓰는 스레드는 이 스레드뿐
+    // 진행 중이던 JOIN DB 업로드가 있으면 partial 파일 정리 (HOST 경로와 동일)
+    if(je->db_fp){
+        fclose(je->db_fp); je->db_fp = nullptr;
+        if(!je->db_path.empty()){
+            unlink(je->db_path.c_str());
+            unlink(SigMF::sidecar_path(je->db_path).c_str());
+            printf("[Central] removed partial DB upload %s on JOIN close\n", je->db_path.c_str());
+            je->db_path.clear();
+        }
+    }
+
+    // 이 JOIN 이 하다 만 LOCAL Upload push 정리 (xfers 키가 conn_id 별이라 재접속 후엔 다시 안 맞는다).
+    // 받은 만큼은 디스크에 남기고 ACK 는 없다 — HOST 연결 종료 경로(archive_close_room)와 같은 규칙.
+    {
+        std::lock_guard<std::mutex> xlk(room->mission_xfers_mtx);
+        for(auto it = room->mission_xfers.begin(); it != room->mission_xfers.end(); ){
+            if((it->first >> 8) == je->conn_id){
+                if(it->second.fp){ fflush(it->second.fp); fclose(it->second.fp); }
+                it = room->mission_xfers.erase(it);
+            } else ++it;
+        }
+    }
 
     // HOST에게 CONN_CLOSE 알림 (큐 경유)
     if(room->alive.load() && room->fd >= 0)
@@ -958,8 +1009,13 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
             uint8_t is_last=payload[1]; uint32_t cb=0; memcpy(&cb,payload+2,4);
             if(plen>=6+cb) fwrite(payload+6,1,cb,room->db_fp);
             if(is_last){fclose(room->db_fp);room->db_fp=nullptr;
-                printf("[Central] DB_SAVE complete(HOST): %s\n",room->db_path.c_str());room->db_path.clear();
-                broadcast_db_list(room); }
+                printf("[Central] DB_SAVE complete(HOST): %s\n",room->db_path.c_str());
+                // DB_LIST 는 iq/audio/hist 만 싣는다 — tle/satframe 저장은 목록을 안 바꾼다.
+                const char* bn = strrchr(room->db_path.c_str(), '/');
+                const char* dsub = db_subdir_for(bn ? bn+1 : room->db_path.c_str());
+                room->db_path.clear();
+                if(strcmp(dsub, "tle") != 0 && strcmp(dsub, "satframe") != 0)
+                    broadcast_db_list(room); }
         }
         return; // JOIN에 포워드 안 함
     }
@@ -1085,12 +1141,14 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
     // 미션 활성이면 FFT 스트림을 그대로 .bewehist 로 기록한다. relay 는 그대로
     // 이어진다 — JOIN 은 FFT 를 받는다.
     if(is_fft) archive_hist_on_fft(room, bewe_pkt, bewe_len);
-    // FILE_DATA(0x0D)/FILE_META(0x0E)는 별도 file_queue로 분리해 backpressure 유발
-    bool is_file = (bewe_type == 0x0D || bewe_type == 0x0E);
+    // FILE_DATA(0x0D)/FILE_META(0x0E)는 별도 file_queue로 분리해 backpressure 유발.
+    // IQ_CHUNK(영역 IQ 파일, 64KB 청크)도 같은 대용량 경로 — ctrl 큐(무제한·최우선)에 실으면
+    // 느린 JOIN 앞에서 Central 메모리에 수백 MB 가 쌓이고 그 JOIN 의 오디오/FFT/HB 가 밀린다.
+    bool is_iq_chunk = (bewe_type == BEWE_TYPE_IQ_CHUNK);
+    bool is_file = (bewe_type == 0x0D || bewe_type == 0x0E || is_iq_chunk);
     bool is_ctrl = (bewe_type == BEWE_TYPE_HEARTBEAT || bewe_type == BEWE_TYPE_STATUS ||
                     bewe_type == BEWE_TYPE_CMD || bewe_type == BEWE_TYPE_OP_LIST ||
                     bewe_type == BEWE_TYPE_AUTH_ACK ||
-                    bewe_type == BEWE_TYPE_IQ_CHUNK ||   // 드롭 불가
                     bewe_type == BEWE_TYPE_SCHED_SYNC || // 예약 리스트 동기화
                     bewe_type == 0x31 ||                 // BAND_PLAN_SYNC (드롭 불가, 큰 패킷)
                     bewe_type == 0x35 ||                 // BAND_CAT_SYNC
@@ -1122,18 +1180,30 @@ void CentralServer::dispatch_to_joins(std::shared_ptr<HostRoom> room,
     // 페이로드 1회 생성 — 전 타깃 큐가 같은 버퍼 공유 (JOIN 수만큼 딥카피 제거)
     JoinEntry::PktBuf shared_pkt;
     if(!targets.empty()) shared_pkt = JoinEntry::make_pkt(bewe_pkt, bewe_len);
+    // 파일 패킷의 전 타깃 공유 대기 한도 — 죽은 JOIN 여럿이 차례로 막아 룸 워치독을 넘기지 않게.
+    const auto file_deadline = std::chrono::steady_clock::now()
+                             + std::chrono::seconds(JoinEntry::FILE_PKT_BUDGET_SEC);
+    int64_t now_ms = 0;
+    if(is_fft || (is_file && !is_iq_chunk))
+        now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now().time_since_epoch()).count();
     for(auto& je : targets){
         // 다운로드 중 JOIN에는 FFT 보내지 않음 (HB는 ctrl_queue로 계속 감 → LINK 유지)
-        if(is_fft && je->active_file_transfers.load(std::memory_order_relaxed) > 0)
-            continue;
+        // is_last 없이 끝난 전송(0바이트 파일·중도 단축)이 카운터를 남기면 10초 뒤 해제.
+        if(is_fft && je->active_file_transfers.load(std::memory_order_relaxed) > 0){
+            if(now_ms - je->last_file_ms.load(std::memory_order_relaxed) <= 10000)
+                continue;
+            je->active_file_transfers.store(0, std::memory_order_relaxed);
+        }
         // P 키로 일시정지 요청한 JOIN에는 FFT 스킵 (audio/HB 등은 그대로 흐름)
         if(is_fft && je->fft_paused.load(std::memory_order_relaxed))
             continue;
 
         if(is_file){
+            if(!is_iq_chunk) je->last_file_ms.store(now_ms, std::memory_order_relaxed);
             if(is_file_meta)
                 je->active_file_transfers.fetch_add(1, std::memory_order_relaxed);
-            je->enqueue_file(shared_pkt);   // 한도 초과 시 BLOCK → HOST까지 backpressure
+            je->enqueue_file(shared_pkt, file_deadline);   // 한도 초과 시 BLOCK → HOST까지 backpressure
             if(is_file_last){
                 int prev = je->active_file_transfers.fetch_sub(1, std::memory_order_relaxed);
                 if(prev <= 0) je->active_file_transfers.store(0, std::memory_order_relaxed); // saturate
@@ -1520,6 +1590,14 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             emitter_db_.upsert_emitter(e);
             printf("[Central] EMITTER_UPSERT: '%s' by '%s'\n",
                    e.emitter_uid.c_str(), ed);
+            // 전 JOIN 캐시에 단건 반영 (upsert 후 e = 저장된 전체 행)
+            std::vector<uint8_t> pl(sizeof(PktEmitterList) + sizeof(PktEmitterEntry), 0);
+            auto* lh = reinterpret_cast<PktEmitterList*>(pl.data());
+            lh->total_count = (uint16_t)std::min<size_t>(UINT16_MAX, emitter_db_.emitter_count());
+            lh->count = 1;
+            emitter_to_wire(e, *reinterpret_cast<PktEmitterEntry*>(pl.data() + sizeof(PktEmitterList)));
+            auto bewe = make_bewe_packet(BEWE_TYPE_EMITTER_LIST, pl.data(), (uint32_t)pl.size());
+            broadcast_module_pkt_all(bewe.data(), bewe.size(), nullptr);
         }
         return true;
     }
@@ -1532,6 +1610,15 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             std::string uid = tmp;
             if(emitter_db_.delete_emitter(uid)){
                 printf("[Central] EMITTER_DELETE: '%s'\n", uid.c_str());
+                // 삭제 신호 = uid 만 있고 나머지 0 인 단건 EMITTER_LIST (JOIN merge_emitter_into_cache)
+                std::vector<uint8_t> pl(sizeof(PktEmitterList) + sizeof(PktEmitterEntry), 0);
+                auto* lh = reinterpret_cast<PktEmitterList*>(pl.data());
+                lh->total_count = (uint16_t)std::min<size_t>(UINT16_MAX, emitter_db_.emitter_count());
+                lh->count = 1;
+                auto* we = reinterpret_cast<PktEmitterEntry*>(pl.data() + sizeof(PktEmitterList));
+                memcpy(we->emitter_uid, dp->emitter_uid, EMITTER_UID_LEN);
+                auto bewe = make_bewe_packet(BEWE_TYPE_EMITTER_LIST, pl.data(), (uint32_t)pl.size());
+                broadcast_module_pkt_all(bewe.data(), bewe.size(), nullptr);
             }
         }
         return true;
@@ -1546,6 +1633,10 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
             if(emitter_db_.link_sighting(sid, tuid, lk->action)){
                 printf("[Central] SIGHTING_LINK: %s action=%u target=%s\n",
                        sid, (unsigned)lk->action, tuid);
+                // 어느 emitter 행(카운트·신규 split)이 바뀌었는지 모르므로 전 페이지를 전 JOIN 에.
+                size_t n = emitter_db_.emitter_count();
+                for(size_t off = 0; off < n && off < UINT16_MAX; off += MAX_EMITTERS_PER_PKT)
+                    send_emitter_list_page(nullptr, (uint16_t)off, MAX_EMITTERS_PER_PKT);
             }
         }
         return true;
@@ -1606,16 +1697,15 @@ bool CentralServer::intercept_join_cmd(std::shared_ptr<JoinEntry> je,
     }
     // JOIN → Central: PUSH_META/PUSH_DATA (LOCAL 우클릭 Upload).
     // HOST 측 push worker 와 transfer_id 풀이 다르도록 (HOST=1..127, JOIN=128..255) 클라가 alloc.
-    // Central 측 mission_xfers 는 room 단위라 HOST/JOIN 두 발신자 모두 동일 map 에 들어가지만
-    // transfer_id 충돌 없으면 안전.
+    // Central 측 mission_xfers 는 room 단위지만 키에 보낸 연결(conn_id)을 넣어 JOIN 끼리도 안 섞인다.
     if(bewe_type == BEWE_TYPE_MISSION_FILE_PUSH_META){
         handle_mission_file_push_meta(room,
-                                      bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
+                                      bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE, je->conn_id);
         return true;
     }
     if(bewe_type == BEWE_TYPE_MISSION_FILE_PUSH_DATA){
         handle_mission_file_push_data(room,
-                                      bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE);
+                                      bewe_pkt + BEWE_HDR_SIZE, bewe_len - BEWE_HDR_SIZE, je->conn_id);
         return true;
     }
 
@@ -2012,6 +2102,26 @@ static void send_arch_ack(std::shared_ptr<HostRoom>& room, const char* mod, cons
     enqueue_host_send(room, 0xFFFF, CentralMuxType::DATA, pkt.data(), (uint32_t)pkt.size());
 }
 
+// 일 단위 .dat 에 레코드 1건 append. 레코드마다 mkdir 체인 + open/close 하지 않도록
+// (모듈, KST 날짜)별 FILE* 를 캐시하고 날짜가 바뀌면 다시 연다. fflush 는 매 레코드 —
+// RECV 히스토리(module_read_today)가 방금 방송된 레코드를 빠뜨리지 않게.
+// 호출 스레드: host_mux_loop(BEWE_MK_DATA) + watchdog(dedup_flush) → 뮤텍스.
+static void module_store_append(const char* mod, const void* rec, uint32_t rl){
+    struct Ent { long day = -1; FILE* f = nullptr; };
+    static std::mutex mtx;
+    static std::map<std::string, Ent> ents;
+    const long day = (long)((time(nullptr) + 9*3600) / 86400);   // KST 일
+    std::lock_guard<std::mutex> lk(mtx);
+    Ent& e = ents[mod];
+    if(!e.f || e.day != day){
+        if(e.f) fclose(e.f);
+        e.f = fopen(module_store_today(mod).c_str(), "ab");
+        e.day = day;
+        if(!e.f) return;
+    }
+    fwrite(&rl, 4, 1, e.f); fwrite(rec, 1, rl, e.f); fflush(e.f);
+}
+
 // 오늘 .dat 전체를 out 으로 읽기
 static bool module_read_today(const char* mod, std::string& out){
     return cold::read_all(module_store_today(mod), out);
@@ -2093,6 +2203,7 @@ std::string ais_build_vessel(const std::string& body, uint32_t key){
 
 void CentralServer::broadcast_module_pkt_all(const uint8_t* bewe_pkt, size_t bewe_len,
                                              const char* sub_mod){
+    JoinEntry::PktBuf bp;   // 첫 대상에서 1회 생성 — 전 구독자 큐가 공유 (구독자당 딥카피 제거)
     std::lock_guard<std::mutex> rlk(rooms_mtx_);
     for(auto& r : rooms_){
         if(!r->alive.load()) continue;
@@ -2103,7 +2214,8 @@ void CentralServer::broadcast_module_pkt_all(const uint8_t* bewe_pkt, size_t bew
                 std::lock_guard<std::mutex> mlk(je->mod_recv_mtx);
                 if(!je->mod_recv.count(sub_mod)) continue;
             }
-            je->enqueue_ctrl(bewe_pkt, bewe_len);
+            if(!bp) bp = JoinEntry::make_pkt(bewe_pkt, bewe_len);
+            je->enqueue_ctrl(bp);
         }
     }
 }
@@ -2177,8 +2289,7 @@ void CentralServer::dedup_flush(){
         while(!dedup_done_.empty() && dedup_done_.front().until <= now) dedup_done_.pop_front();
     }
     for(auto& e : out){                         // 승자 → 종전 DATA 와 똑같이 저장 + 구독자 팬아웃
-        FILE* f = fopen(module_store_today(e.mod.c_str()).c_str(), "ab");
-        if(f){ uint32_t rl = (uint32_t)e.body.size(); fwrite(&rl,4,1,f); fwrite(e.body.data(),1,rl,f); fclose(f); }
+        module_store_append(e.mod.c_str(), e.body.data(), (uint32_t)e.body.size());
         std::vector<uint8_t> body(sizeof(PktModulePipe)+e.body.size());
         auto* mh = reinterpret_cast<PktModulePipe*>(body.data());
         memset(mh, 0, sizeof(*mh)); strncpy(mh->mod_id, e.mod.c_str(), 8);
@@ -2205,8 +2316,7 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         return;
     }
     if(h->kind == BEWE_MK_DATA && h->data_len >= sizeof(MpData)){
-        FILE* f = fopen(module_store_today(mod).c_str(), "ab");
-        if(f){ uint32_t rl = h->data_len; fwrite(&rl,4,1,f); fwrite(d,1,rl,f); fclose(f); }
+        module_store_append(mod, d, h->data_len);
         broadcast_module_pkt_all(bewe_pkt, bewe_len, mod);       // 데이터는 구독자만
         return;
     }
@@ -2214,8 +2324,33 @@ void CentralServer::handle_host_module_pipe(std::shared_ptr<HostRoom> room,
         dedup_in(mod, d, h->data_len);
         return;
     }
-    if(h->kind == BEWE_MK_REC_DATA){                              // 녹음 WAV 청크 → 구독 JOIN (저장 안 함)
-        broadcast_module_pkt_all(bewe_pkt, bewe_len, mod);
+    if(h->kind == BEWE_MK_REC_DATA){                              // 녹음 WAV 청크 → 요청한 JOIN 에게만 (저장 안 함)
+        if(h->data_len < sizeof(MpRecData)) return;
+        auto* rd = reinterpret_cast<const MpRecData*>(d);
+        const bool first = (rd->offset == 0);
+        const bool last  = (rd->total == 0 || (uint64_t)rd->offset + rd->n >= rd->total);
+        std::vector<std::shared_ptr<JoinEntry>> to;
+        {
+            std::lock_guard<std::mutex> lk(rec_req_mtx_);
+            auto it = rec_req_.find({room->station_id, rd->rec_id});
+            if(it == rec_req_.end()) return;
+            auto& ents = it->second;
+            for(auto& e : ents){
+                if(first) e.started = true;
+                if(!e.started) continue;
+                if(auto j = e.je.lock()) to.push_back(std::move(j));
+            }
+            if(last){
+                ents.erase(std::remove_if(ents.begin(), ents.end(),
+                               [](const RecReqEnt& e){ return e.started; }), ents.end());
+                if(ents.empty()) rec_req_.erase(it);
+            }
+        }
+        if(to.empty()) return;
+        auto bp = JoinEntry::make_pkt(bewe_pkt, bewe_len);
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(JoinEntry::FILE_PKT_BUDGET_SEC);
+        for(auto& j : to)                                         // joins_mtx 밖 — enqueue_file 은 BLOCK 가능
+            if(j->authed && j->alive.load()) j->enqueue_file(bp, dl);   // 전 타깃 공유 한도
         return;
     }
     // ── HOST 전일 JSONL 아카이브 push (00시 롤오버) → 기지별/날짜별 파일 저장 ──
@@ -2349,17 +2484,19 @@ void CentralServer::handle_join_module_pipe(std::shared_ptr<JoinEntry> je,
                 z.resize(bound); wire.swap(z); raw_bytes = (uint32_t)body.size();
             }
         }
+        // 대용량 스트림은 file 큐로 (한도 있음·오디오/FFT 뒤). META/CHUNK/DONE 셋 다 같은 큐라
+        // 순서 유지. 이 JOIN 의 join_loop 스레드에서 돌아 BLOCK 돼도 다른 JOIN·HOST 무관.
         MpHistMeta meta{ (uint32_t)wire.size(), raw_bytes, stream_kind, req_id };
         auto mp = make_mp(BEWE_MK_HIST_META, &meta, sizeof(meta));
-        je->enqueue_ctrl(mp.data(), mp.size());
+        je->enqueue_file(mp.data(), mp.size());
         constexpr size_t CHUNK = 8192;
-        for(size_t off=0; off<wire.size(); off+=CHUNK){
+        for(size_t off=0; off<wire.size() && je->alive.load(); off+=CHUNK){
             size_t len = std::min(CHUNK, wire.size()-off);
             auto cp = make_mp(BEWE_MK_HIST_CHUNK, wire.data()+off, len);
-            je->enqueue_ctrl(cp.data(), cp.size());
+            je->enqueue_file(cp.data(), cp.size());
         }
         auto dp = make_mp(BEWE_MK_HIST_DONE, nullptr, 0);
-        je->enqueue_ctrl(dp.data(), dp.size());
+        je->enqueue_file(dp.data(), dp.size());
     };
 
     if(h->kind == BEWE_MK_VHIST_REQ && h->data_len >= sizeof(MpVHistReq)){
@@ -2586,11 +2723,24 @@ void CentralServer::handle_join_module_pipe(std::shared_ptr<JoinEntry> je,
                         rd->rec_id = rq->rec_id; rd->total = (uint32_t)bytes.size(); rd->offset = (uint32_t)off; rd->n = (uint32_t)len;
                         memcpy(body.data()+sizeof(MpRecData), bytes.data()+off, len);
                         auto cp = make_mp(BEWE_MK_REC_DATA, body.data(), body.size());
-                        je->enqueue_ctrl(cp.data(), cp.size());
+                        je->enqueue_file(cp.data(), cp.size());   // 대용량 → file 큐 (join_loop 스레드)
+                        if(!je->alive.load()) break;
                     }
                     return;
                 }
             }
+        }
+        {   // HOST 응답(REC_DATA)을 이 JOIN 에게만 돌려주기 위한 요청자 기록 (HOST 로 넘기기 전에)
+            auto now = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lk(rec_req_mtx_);
+            for(auto it = rec_req_.begin(); it != rec_req_.end(); ){   // 응답 없는 요청 정리 (5분)
+                auto& ents = it->second;
+                ents.erase(std::remove_if(ents.begin(), ents.end(), [&](const RecReqEnt& e){
+                    return e.je.expired() || now - e.t > std::chrono::minutes(5); }), ents.end());
+                if(ents.empty()) it = rec_req_.erase(it); else ++it;
+            }
+            RecReqEnt ent; ent.je = je; ent.t = now;
+            rec_req_[{stn, rq->rec_id}].push_back(ent);
         }
         bool routed = false;
         {
@@ -2603,7 +2753,17 @@ void CentralServer::handle_join_module_pipe(std::shared_ptr<JoinEntry> je,
                 break;
             }
         }
-        if(!routed){   // Central 에도 없고 그 기지도 없음(꺼짐/과거 조회의 표시명) → 파일없음 회신 (JOIN 무한 대기 방지)
+        if(!routed){
+            {
+                std::lock_guard<std::mutex> lk(rec_req_mtx_);
+                auto it = rec_req_.find({stn, rq->rec_id});
+                if(it != rec_req_.end()){
+                    auto& ents = it->second;
+                    ents.erase(std::remove_if(ents.begin(), ents.end(), [&](const RecReqEnt& e){
+                        return e.je.lock() == je; }), ents.end());
+                    if(ents.empty()) rec_req_.erase(it);
+                }
+            }   // Central 에도 없고 그 기지도 없음(꺼짐/과거 조회의 표시명) → 파일없음 회신 (JOIN 무한 대기 방지)
             MpRecData nf{}; nf.rec_id = rq->rec_id;
             auto cp = make_mp(BEWE_MK_REC_DATA, &nf, sizeof(nf));
             je->enqueue_ctrl(cp.data(), cp.size());
@@ -2918,8 +3078,15 @@ void CentralServer::watchdog_loop(){
                 if(age > HOST_TIMEOUT_SEC && r->fd >= 0){
                     printf("[Central] WATCHDOG timeout: room='%s' age=%llds (limit=%ds) — closing\n",
                            r->station_id.c_str(), (long long)age, HOST_TIMEOUT_SEC);
-                    shutdown(r->fd, SHUT_RDWR); close(r->fd); r->fd=-1;
+                    // 깨우기만 — close 는 host_mux_loop 종료부가 (flush 스레드 join 후) 한다.
                     r->alive.store(false);
+                    r->shutdown_fd();
+                    // enqueue_file 에 막힌 host_mux_loop 도 즉시 깨운다 (예측식이 je->alive 를 본다).
+                    std::lock_guard<std::mutex> jlk(r->joins_mtx);
+                    for(auto& je : r->joins){
+                        je->alive.store(false);
+                        je->file_drain_cv.notify_all();
+                    }
                 }
             }
         }
@@ -2968,7 +3135,7 @@ void CentralServer::broadcast_room_chat(HostRoom* room, JoinEntry* skip_join,
     }
     JoinEntry::PktBuf cp;
     if(!joins.empty()) cp = JoinEntry::make_pkt(bewe_pkt, bewe_len);
-    for(auto& je : joins) je->enqueue_data(cp);
+    for(auto& je : joins) je->enqueue_ctrl(cp);   // 채팅·명령 응답은 드롭 불가 (FFT 큐는 drop-oldest)
 }
 
 void CentralServer::broadcast_global_chat(const uint8_t* bewe_pkt, size_t bewe_len,
@@ -3003,7 +3170,7 @@ void CentralServer::broadcast_global_chat(const uint8_t* bewe_pkt, size_t bewe_l
         }
         for(auto& je : t.joins){
             if(!gp) gp = JoinEntry::make_pkt(bewe_pkt, bewe_len);
-            je->enqueue_data(gp);
+            je->enqueue_ctrl(gp);   // 채팅은 드롭 불가 (FFT 큐는 drop-oldest)
         }
     }
 }
@@ -3083,6 +3250,21 @@ static void mission_entry_to_json(std::string& out, const MissionSyncEntry& e){
     out += "\"}";
 }
 
+// tmp + fsync + rename — 쓰는 도중 전원 차단·kill 로 JSON 이 잘려 이력이 날아가지 않게.
+static bool json_write_atomic(const std::string& path, const std::string& content){
+    std::string tmp = path + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if(!f) return false;
+    if(fwrite(content.data(), 1, content.size(), f) != content.size()){
+        fclose(f); unlink(tmp.c_str()); return false;
+    }
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    if(rename(tmp.c_str(), path.c_str()) != 0){ unlink(tmp.c_str()); return false; }
+    return true;
+}
+
 void CentralServer::save_missions_to_json(){
     std::lock_guard<std::mutex> lk(missions_json_mtx_);
     std::string out = "{\n  \"stations\": [\n";
@@ -3114,10 +3296,9 @@ void CentralServer::save_missions_to_json(){
         out += "]}";
     }
     out += "\n  ]\n}\n";
-    FILE* fp = fopen(missions_json_path_.c_str(), "w");
-    if(fp){ fwrite(out.data(), 1, out.size(), fp); fclose(fp); }
-    else printf("[Central] save_missions_to_json: cannot open %s errno=%d\n",
-                missions_json_path_.c_str(), errno);
+    if(!json_write_atomic(missions_json_path_, out))
+        printf("[Central] save_missions_to_json: cannot write %s errno=%d\n",
+               missions_json_path_.c_str(), errno);
 }
 
 // 간단 JSON 파서 (schedule 패턴 미러).
@@ -3299,10 +3480,9 @@ void CentralServer::save_schedules_to_json(){
         out += "]}";
     }
     out += "\n  ]\n}\n";
-    FILE* fp = fopen(schedules_json_path_.c_str(), "w");
-    if(fp){ fwrite(out.data(), 1, out.size(), fp); fclose(fp); }
-    else printf("[Central] save_schedules_to_json: cannot open %s errno=%d\n",
-                schedules_json_path_.c_str(), errno);
+    if(!json_write_atomic(schedules_json_path_, out))
+        printf("[Central] save_schedules_to_json: cannot write %s errno=%d\n",
+               schedules_json_path_.c_str(), errno);
 }
 
 void CentralServer::load_schedules_from_json(){
@@ -3491,7 +3671,7 @@ void CentralServer::ingest_report_to_emitter_db(const char* filename,
            (unsigned)mr.status, mr.score);
 }
 
-// 한 conn에 emitter 페이지 전송 (sender == je: JOIN으로 / je == nullptr + room: HOST에).
+// emitter 페이지 전송 (je: 그 JOIN 에 / je == nullptr: 인증된 전 JOIN 에 방송).
 void CentralServer::send_emitter_list_page(std::shared_ptr<JoinEntry> je,
                                            uint16_t off, uint16_t lim){
     std::vector<BeweCentral::Emitter> rows;
@@ -3507,7 +3687,9 @@ void CentralServer::send_emitter_list_page(std::shared_ptr<JoinEntry> je,
     for(size_t i=0;i<rows.size();i++) emitter_to_wire(rows[i], arr[i]);
 
     auto bewe = make_bewe_packet(BEWE_TYPE_EMITTER_LIST, payload.data(), (uint32_t)payload_sz);
-    if(je && je->fd >= 0 && je->authed)
+    if(!je)                                   // 편집 반영: 전 JOIN 에 방송
+        broadcast_module_pkt_all(bewe.data(), bewe.size(), nullptr);
+    else if(je->fd >= 0 && je->authed)
         je->enqueue_ctrl(bewe.data(), bewe.size());
 }
 

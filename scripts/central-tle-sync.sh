@@ -73,9 +73,16 @@ print('%02d%03d.5'%(d.year%100,(d-datetime.date(d.year,1,1)).days+1))" "$1"; }
 
 fetch_today(){
   log "Celestrak GROUP=active ..."
-  if ! curl --max-time 90 -fsS -A "$UA" \
-       'https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle' \
-       -o "$TMP/raw"; then log "celestrak fetch failed"; return 1; fi
+  # 하루 한 번뿐이라 일시 실패면 그날 파일이 통째로 빠진다 — 간격을 늘려 3회까지.
+  local try ok=0
+  for try in 1 2 3; do
+    if curl --max-time 90 -fsS -A "$UA" \
+         'https://celestrak.org/NORAD/elements/gp.php?GROUP=active&FORMAT=tle' \
+         -o "$TMP/raw"; then ok=1; break; fi
+    log "celestrak fetch failed (try $try/3)"
+    [ "$try" -lt 3 ] && sleep $(( try * 120 ))
+  done
+  [ "$ok" -eq 1 ] || return 1
   # gp.php 는 2줄 앞에 이름 줄이 오는 3줄 포맷 (0 접두어 없음) — 그대로 먹인다.
   # med(중앙값 epoch) 는 filter_dedup 의 "위성별 가장 가까운 TLE 고르기" 기준으로만
   # 쓴다. 파일명은 이걸로 역산하지 않는다 — Celestrak 위성별 epoch 가 제각각이라
@@ -157,11 +164,12 @@ if [ $# -eq 0 ]; then
 elif [ $# -eq 1 ]; then
   st_login && fetch_past "$1"
 else
+  # ISO 날짜는 문자열 비교 = 날짜 비교. 거꾸로 준 구간·잘못된 날짜로 무한 루프 돌며
+  # space-track 을 계속 두드리지 않게 cur <= end 동안만 돈다.
+  if [[ "$1" > "$2" ]]; then log "range start $1 is after end $2"; exit 1; fi
   st_login || exit 1
   cur="$1"
-  while [ "$cur" != "$(python3 -c "
-import datetime,sys
-print((datetime.date.fromisoformat(sys.argv[1])+datetime.timedelta(days=1)).isoformat())" "$2")" ]; do
+  while [ -n "$cur" ] && [[ ! "$cur" > "$2" ]]; do
     fetch_past "$cur"
     cur="$(python3 -c "
 import datetime,sys

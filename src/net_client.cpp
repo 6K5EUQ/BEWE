@@ -30,9 +30,19 @@ extern void bewe_log_push(int col, const char* fmt, ...);
 size_t NetAudioRing::JITTER_FILL = 2400;
 size_t NetAudioRing::JITTER_MAX  = 7200;
 
+// recv 스레드별 zstd 해제 컨텍스트 재사용 — ZSTD_decompress 는 호출마다 DCtx 를 만들고 버린다.
+namespace { struct ZDctx { ZSTD_DCtx* p = ZSTD_createDCtx(); ~ZDctx(){ ZSTD_freeDCtx(p); } }; }
+
 // ── relay 모드: 이미 연결된 fd로 AUTH만 수행 ─────────────────────────────
 bool NetClient::connect_fd(int fd, const char* id, const char* pw, uint8_t tier){
-    fd_ = fd;
+    // 자동 재접속: 이전 세션 recv 스레드는 fd_ 를 계속 읽으므로 먼저 거두고,
+    // 끊긴 세션의 옛 fd 는 여기서 닫는다 (안 닫으면 재접속마다 fd 누수 + Central 유령 세션).
+    if(recv_thr_.joinable()) recv_thr_.join();
+    {
+        std::lock_guard<std::mutex> lk(send_mtx_);
+        if(fd_ >= 0 && fd_ != fd){ shutdown(fd_, SHUT_RDWR); close(fd_); }
+        fd_ = fd;
+    }
 
     // socketpair는 로컬 IPC — 타임아웃 불필요 (타임아웃 설정 시 EAGAIN으로 오작동)
 
@@ -58,6 +68,9 @@ bool NetClient::connect_fd(int fd, const char* id, const char* pw, uint8_t tier)
 
     bewe_log_push(2,"[NetClient] connect_fd: sent AUTH_REQ id='%s' tier=%u fd=%d\n", id_buf, tier, fd);
 
+    // AUTH 대기 상한: 반쯤 죽은 링크에서 recv(MSG_WAITALL) 이 영원히 블록하면
+    // 재접속 스레드가 reconn_busy 인 채 멈춘다. AUTH 뒤에 아래에서 1초로 다시 건다.
+    { timeval atv{10, 0}; setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &atv, sizeof(atv)); }
     // AUTH_ACK가 올 때까지 앞에 도착한 다른 패킷은 드레인 (최대 32개)
     bewe_log_push(2,"[NetClient] connect_fd: waiting for AUTH_ACK...\n");
     PktHdr hdr{};
@@ -136,7 +149,10 @@ bool NetClient::connect_fd(int fd, const char* id, const char* pw, uint8_t tier)
     bewe_log_push(2,"[NetClient] relay connected as op %d '%s' (Tier%d) fd=%d\n",
            my_op_index, my_name, my_tier, fd_);
 
-    if(recv_thr_.joinable()) recv_thr_.join();
+    // recv_loop 의 무응답 워치독(RX_IDLE_TIMEOUT_SEC)은 recv 타임아웃(rc==0)이 있어야 돈다.
+    // join_room 은 AUTH 대기용으로 타임아웃을 풀어두므로 AUTH 뒤에 1초로 건다.
+    timeval rtv{1, 0};
+    setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     recv_thr_ = std::thread(&NetClient::recv_loop, this);
     bewe_log_push(2,"[NetClient] connect_fd: recv_thr started\n");
     return true;
@@ -165,10 +181,14 @@ void NetClient::free_audio_decoders(){
 // ── disconnect ────────────────────────────────────────────────────────────
 void NetClient::disconnect(){
     connected_.store(false);
-    if(fd_ >= 0){
-        send_packet(fd_, PacketType::DISCONNECT, nullptr, 0);
-        shutdown(fd_, SHUT_RDWR);
-        close(fd_); fd_=-1;
+    {
+        // raw_send(업로드 워커 등)와 같은 fd 에 프레임이 섞이거나 닫힌 fd 에 쓰지 않도록
+        std::lock_guard<std::mutex> lk(send_mtx_);
+        if(fd_ >= 0){
+            send_packet(fd_, PacketType::DISCONNECT, nullptr, 0);
+            shutdown(fd_, SHUT_RDWR);
+            close(fd_); fd_=-1;
+        }
     }
     if(recv_thr_.joinable()) recv_thr_.join();
     free_audio_decoders();   // recv 스레드 정지 후 → 안전. 재연결 시 fresh 생성.
@@ -270,19 +290,19 @@ void NetClient::recv_loop(){
         }
         payload.resize(len);
         if(len > 0){
-            int rc2 = recv_all_ex(fd_, payload.data(), len, connected_);
+            // 헤더는 이미 소비했으므로 페이로드 타임아웃에서 continue 하면 스트림이
+            // 어긋난다 — 같은 워치독 한도 안에서 페이로드를 계속 기다린다.
+            int rc2;
+            double idle = 0.0;
+            while((rc2 = recv_all_ex(fd_, payload.data(), len, connected_)) == 0){
+                idle = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - last_rx).count();
+                if(idle > RX_IDLE_TIMEOUT_SEC) break;
+            }
             if(rc2 == 0){
-                // 헤더는 왔는데 페이로드가 안 오는 경우도 같은 워치독을 적용한다.
-                // (여기서 continue 만 하면 헤더를 이미 소비했으므로 스트림이
-                //  어긋나지만, 그 동작은 기존과 동일하게 두고 무한 대기만 막는다.)
-                double idle = std::chrono::duration<double>(
-                                  std::chrono::steady_clock::now() - last_rx).count();
-                if(idle > RX_IDLE_TIMEOUT_SEC){
-                    bewe_log_push(2,"[NetClient] payload rx idle %.1fs — disconnect\n", idle);
-                    disc_reason = "rx_idle_timeout";
-                    break;
-                }
-                continue;
+                bewe_log_push(2,"[NetClient] payload rx idle %.1fs — disconnect\n", idle);
+                disc_reason = "rx_idle_timeout";
+                break;
             }
             last_rx = std::chrono::steady_clock::now();
             if(rc2 < 0){
@@ -326,6 +346,7 @@ void NetClient::recv_loop(){
         }
         file_recv_list.clear();
     }
+    if(on_disconnected) on_disconnected();
     bewe_log_push(2,"[NetClient] disconnected: reason=%s total_pkts=%llu fd=%d\n",
            disc_reason, (unsigned long long)pkt_count, fd_);
 }
@@ -356,6 +377,7 @@ void NetClient::handle_packet(PacketType type,
         bool zstd_c    = (fh->fft_size & FFT_FLAG_ZSTD) != 0;
         bool u6_c      = (fh->fft_size & FFT_FLAG_QUANT_U6) != 0;
         uint32_t real_fft_size = fh->fft_size & FFT_FFT_SIZE_MASK;
+        if(real_fft_size > (1u << 22)) break;   // 깨진 헤더 — 거대 할당(bad_alloc) 전에 거부
         uint32_t data_bytes = len - (uint32_t)sizeof(PktFftFrame);
         const size_t hsz = sizeof(PktFftFrame);
         // 레이어 순서(송신): uint8 양자화 → [6bit 팩] → [zstd]. 수신은 역순으로 벗긴다.
@@ -368,7 +390,8 @@ void NetClient::handle_packet(PacketType type,
         if(zstd_c){
             if(!quantized) break;                        // zstd 는 항상 quantized 위에만
             zdec.resize(inner);
-            size_t d = ZSTD_decompress(zdec.data(), inner, payload + hsz, data_bytes);
+            static thread_local ZDctx zd;
+            size_t d = ZSTD_decompressDCtx(zd.p, zdec.data(), inner, payload + hsz, data_bytes);
             if(ZSTD_isError(d) || d != inner) break;
             packed = zdec.data();
         } else if(quantized){
@@ -471,7 +494,8 @@ void NetClient::handle_packet(PacketType type,
         static thread_local std::vector<uint8_t> dec;
         if(len != sizeof(PktChannelSync)){
             dec.resize(sizeof(PktChannelSync));
-            size_t d = ZSTD_decompress(dec.data(), dec.size(), payload, len);
+            static thread_local ZDctx zd;
+            size_t d = ZSTD_decompressDCtx(zd.p, dec.data(), dec.size(), payload, len);
             if(ZSTD_isError(d) || d != sizeof(PktChannelSync)) break;
             body = dec.data();
         }
@@ -753,6 +777,7 @@ void NetClient::handle_packet(PacketType type,
     case PacketType::DB_DOWNLOAD_DATA: {
         if(len < sizeof(PktDbDownloadData)) break;
         auto* d = reinterpret_cast<const PktDbDownloadData*>(payload);
+        if(len < sizeof(PktDbDownloadData) + (size_t)d->chunk_bytes) break;
         const uint8_t* data = payload + sizeof(PktDbDownloadData);
         uint32_t data_len = (len > sizeof(PktDbDownloadData)) ? d->chunk_bytes : 0;
         if(on_db_download_data) on_db_download_data(d, data, data_len);
@@ -837,6 +862,11 @@ bool NetClient::raw_send(PacketType type, const void* payload, uint32_t len){
     std::lock_guard<std::mutex> lk(send_mtx_);
     bool ok = send_packet(fd_, type, payload, len);
     if(ok) stat_tx_bytes.fetch_add(PKT_HDR_SIZE + len, std::memory_order_relaxed);
+    else if(fd_ >= 0){
+        // SNDTIMEO 부분 송신이면 스트림이 이미 어긋났다 — 세션을 끊어 자동 재접속을 태운다.
+        connected_.store(false);
+        shutdown(fd_, SHUT_RDWR);
+    }
     return ok;
 }
 
@@ -1184,7 +1214,7 @@ bool NetClient::cmd_db_save(const char* filepath, const char* operator_name){
     meta.transfer_id = 1;
     strncpy(meta.operator_name, operator_name, 31);
     strncpy(meta.info_data, info_data, 511);
-    raw_send(PacketType::DB_SAVE_META, &meta, sizeof(meta));
+    if(!raw_send(PacketType::DB_SAVE_META, &meta, sizeof(meta))){ fclose(fp); return false; }
     stat_tx_db_bytes.fetch_add(PKT_HDR_SIZE + sizeof(meta), std::memory_order_relaxed);
     if(on_db_upload_progress) on_db_upload_progress(fname_str, 0, fsz);
     // send data chunks
@@ -1201,7 +1231,12 @@ bool NetClient::cmd_db_save(const char* filepath, const char* operator_name){
         d->is_last = (sent + n >= fsz) ? 1 : 0;
         d->chunk_bytes = (uint32_t)n;
         size_t pkt_total = sizeof(PktDbSaveData) + n;
-        raw_send(PacketType::DB_SAVE_DATA, buf.data(), (uint32_t)pkt_total);
+        if(!raw_send(PacketType::DB_SAVE_DATA, buf.data(), (uint32_t)pkt_total)){
+            fclose(fp);
+            bewe_log_push(2,"[NetClient] db upload failed: %s at %llu/%llu\n", fname_str.c_str(),
+                          (unsigned long long)sent, (unsigned long long)fsz);
+            return false;
+        }
         stat_tx_db_bytes.fetch_add(PKT_HDR_SIZE + pkt_total, std::memory_order_relaxed);
         sent += n;
         if(on_db_upload_progress) on_db_upload_progress(fname_str, sent, fsz);

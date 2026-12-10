@@ -150,7 +150,7 @@ private:
     // MUX 어댑터
     std::thread       mux_thr_;
     std::atomic<bool> mux_running_{false};
-    int               mux_central_fd_ = -1;
+    std::atomic<int>  mux_central_fd_{-1};   // stop_mux_adapter 가 exchange 로 단 한 번 close
 
     // central_fd 전용 송신 큐 + 스레드
     // 펌프/HB 모두 여기 enqueue → central_sender_thr_ 가 직렬로 write
@@ -177,6 +177,9 @@ private:
         int local_fd  = -1;  // NetServer 쪽 (accept로 받음)
         int remote_fd = -1;  // relay로 보내는 쪽 (socketpair)
         std::thread thr;     // local→relay pump
+        // pump 가 HOST 측 끊김으로 맵에서 뺀 경우 remote_fd 는 shutdown 만 돼 있다 —
+        // 마지막 참조(pump·mux_loop 송신 스냅샷)가 놓일 때 여기서 한 번 닫는다.
+        ~JoinPair(){ if(remote_fd >= 0) ::close(remote_fd); }
     };
     std::mutex mux_joins_mtx_;
     std::unordered_map<uint16_t, std::shared_ptr<JoinPair>> mux_joins_;

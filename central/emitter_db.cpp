@@ -185,7 +185,7 @@ std::string emitter_to_jsonl(const Emitter& e){
         if(!first) s += ",";
         first = false;
         s += "\""; s += k; s += "\":";
-        char buf[32]; snprintf(buf, sizeof(buf), "%.6g", v);
+        char buf[32]; snprintf(buf, sizeof(buf), "%.9g", v);
         s += buf;
     };
     auto add_int = [&](const char* k, int64_t v){
@@ -287,7 +287,7 @@ std::string sighting_to_jsonl(const Sighting& s){
         if(!first) out += ",";
         first = false;
         out += "\""; out += k; out += "\":";
-        char buf[32]; snprintf(buf, sizeof(buf), "%.6g", v);
+        char buf[32]; snprintf(buf, sizeof(buf), "%.9g", v);
         out += buf;
     };
     auto add_int = [&](const char* k, int64_t v){

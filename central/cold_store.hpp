@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,8 @@ int  remove(const std::string& p);
 bool restore(const std::string& p);
 // restore 후 "ab" 로 연다 (압축기 커밋과 원자적). 실패 시 nullptr.
 FILE* open_append(const std::string& p);
+// 커밋 락 (remove/restore/open_append 와 직렬화). 잡은 채 위 함수 호출 금지 (비재귀).
+std::unique_lock<std::mutex> commit_lock();
 
 // 평문/압축본 투명 순차 리더.
 class Reader {

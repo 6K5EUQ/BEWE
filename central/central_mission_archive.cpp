@@ -27,6 +27,9 @@
 #include <deque>
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <sys/resource.h>       // setpriority (HIST 워커 저우선)
+#include <sys/syscall.h>        // gettid / ioprio_set
 
 namespace {
 // stale -LIVE 판정: mtime 이 이 시간만큼 안 변하면 host stream 이 끊긴 것으로 본다.
@@ -100,7 +103,9 @@ namespace {
 
 std::mutex               g_hc_mtx;
 std::condition_variable  g_hc_cv;
-std::deque<std::string>  g_hc_q;      // 압축 대상 파일 절대경로
+// 작업 = 압축(파일 1개) 또는 HIST 세그먼트 병합. 한 스레드에서 직렬 처리 → 병합과 압축이
+// 같은 파일을 동시에 만지지 않는다 (병합 중 압축 rename-over 로 옛 파일이 되살아나는 경합 제거).
+std::deque<std::function<void()>> g_hc_q;
 std::thread              g_hc_thr;
 std::atomic<bool>        g_hc_running{false};
 
@@ -167,6 +172,8 @@ static bool decompress_hist_file(const std::string& src, const std::string& dst)
 bool compress_hist_file(const std::string& path){
     FILE* in = fopen(path.c_str(), "rb");
     if(!in) return false;
+    struct stat st0{};   // rename 직전 원본이 그대로인지 대조 (삭제·교체된 파일을 되살리지 않게)
+    if(fstat(fileno(in), &st0) != 0){ fclose(in); return false; }
     LongWaterfall::FileHeader h{};
     if(fread(&h, 1, sizeof(h), in) != sizeof(h) ||
        memcmp(h.magic, "BWWF", 4) != 0 ||
@@ -265,12 +272,25 @@ bool compress_hist_file(const std::string& path){
                 path.c_str());
         return false;
     }
+    // 대조~rename 을 cold::remove 와 직렬화 (그 사이 삭제된 파일을 되살리지 않게).
+    auto clk = cold::commit_lock();
+    {   // 압축 중 원본이 삭제(JOIN 삭제)·교체(병합/재기록)됐으면 결과를 버린다.
+        struct stat st1{};
+        if(stat(path.c_str(), &st1) != 0 || st1.st_ino != st0.st_ino || st1.st_dev != st0.st_dev ||
+           st1.st_size != st0.st_size ||
+           st1.st_mtim.tv_sec != st0.st_mtim.tv_sec || st1.st_mtim.tv_nsec != st0.st_mtim.tv_nsec){
+            unlink(tmp.c_str());
+            printf("[Central][Archive] HIST compress drop %s — source changed or removed\n", path.c_str());
+            return false;
+        }
+    }
     if(rename(tmp.c_str(), path.c_str()) != 0){
         unlink(tmp.c_str());
         fprintf(stderr, "[Central][Archive] HIST compress rename FAIL %s errno=%d — keep raw v3\n",
                 path.c_str(), errno);
         return false;
     }
+    clk.unlock();
     const uint64_t raw_sz = sizeof(h) + body_bytes;
     const uint64_t new_sz = index_off + (uint64_t)index.size() * sizeof(LongWaterfall::HistBlockIndex);
     printf("[Central][Archive] HIST compress OK %s: %.1f→%.1f MB (%.2fx, %llu rows, %u blocks, L%d)\n",
@@ -281,8 +301,13 @@ bool compress_hist_file(const std::string& path){
 }
 
 void hist_compress_loop(){
+    // 릴레이 recv 와 CPU/디스크를 다투지 않게 최저 우선순위 (cold::compaction_thread 와 동일).
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
+#ifdef SYS_ioprio_set
+    syscall(SYS_ioprio_set, 1 /*IOPRIO_WHO_PROCESS*/, 0, (3 << 13) /*IOPRIO_CLASS_IDLE*/);
+#endif
     while(g_hc_running.load()){
-        std::string job;
+        std::function<void()> job;
         {
             std::unique_lock<std::mutex> lk(g_hc_mtx);
             g_hc_cv.wait_for(lk, std::chrono::seconds(2), []{
@@ -293,19 +318,24 @@ void hist_compress_loop(){
             job = std::move(g_hc_q.front());
             g_hc_q.pop_front();
         }
-        compress_hist_file(job);
+        job();
     }
 }
 
-// finalize 훅에서 호출. 최초 호출 시 프로세스 수명 워커를 lazy-start.
-void hist_compress_enqueue(const std::string& path){
+// 워커에 작업 1개 추가. 최초 호출 시 프로세스 수명 워커를 lazy-start.
+void hist_job_enqueue(std::function<void()> fn){
     std::lock_guard<std::mutex> lk(g_hc_mtx);
     if(!g_hc_running.exchange(true)){
         g_hc_thr = std::thread(hist_compress_loop);
         g_hc_thr.detach();   // Central 프로세스 수명동안 상주
     }
-    g_hc_q.push_back(path);
+    g_hc_q.push_back(std::move(fn));
     g_hc_cv.notify_all();
+}
+
+// finalize 훅에서 호출.
+void hist_compress_enqueue(const std::string& path){
+    hist_job_enqueue([path]{ compress_hist_file(path); });
 }
 
 } // anonymous namespace (HIST 압축 워커)
@@ -341,7 +371,8 @@ void CentralServer::archive_wipe_mission(const char* station, uint16_t year,
 
 // ── HOST → Central: PUSH_META ────────────────────────────────────────────
 void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room,
-                                                   const uint8_t* payload, size_t plen){
+                                                   const uint8_t* payload, size_t plen,
+                                                   uint16_t src_conn){
     if(plen < sizeof(PktMissionFilePushMeta)){
         printf("[Central][Archive] PUSH_META short payload=%zu < %zu\n",
                plen, sizeof(PktMissionFilePushMeta));
@@ -375,7 +406,8 @@ void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room
     // HOST(mux) 와 JOIN(LOCAL Upload) 스레드가 같은 map 을 쓴다
     std::lock_guard<std::mutex> xlk(room->mission_xfers_mtx);
     // 기존 transfer 있으면 닫음 (id 충돌 → 이전 transfer 폐기)
-    auto it = room->mission_xfers.find(m->transfer_id);
+    const uint32_t xkey = ((uint32_t)src_conn << 8) | m->transfer_id;
+    auto it = room->mission_xfers.find(xkey);
     if(it != room->mission_xfers.end() && it->second.fp){
         fclose(it->second.fp);
         room->mission_xfers.erase(it);
@@ -404,7 +436,7 @@ void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room
     xf.written_bytes = 0;
     xf.archive_path = fullpath;
     xf.info_data.assign(m->info_data, strnlen(m->info_data, sizeof(m->info_data)));
-    auto ins = room->mission_xfers.emplace(m->transfer_id, std::move(xf));
+    auto ins = room->mission_xfers.emplace(xkey, std::move(xf));
 
     // info sidecar 즉시 작성 (있으면)
     if(!ins.first->second.info_data.empty()){
@@ -422,7 +454,8 @@ void CentralServer::handle_mission_file_push_meta(std::shared_ptr<HostRoom> room
 
 // ── HOST → Central: PUSH_DATA ────────────────────────────────────────────
 void CentralServer::handle_mission_file_push_data(std::shared_ptr<HostRoom> room,
-                                                   const uint8_t* payload, size_t plen){
+                                                   const uint8_t* payload, size_t plen,
+                                                   uint16_t src_conn){
     if(plen < sizeof(PktMissionFilePushData)) return;
     const auto* d = reinterpret_cast<const PktMissionFilePushData*>(payload);
     const uint8_t* raw = payload + sizeof(PktMissionFilePushData);
@@ -434,7 +467,7 @@ void CentralServer::handle_mission_file_push_data(std::shared_ptr<HostRoom> room
     }
 
     std::unique_lock<std::mutex> xlk(room->mission_xfers_mtx);
-    auto it = room->mission_xfers.find(d->transfer_id);
+    auto it = room->mission_xfers.find(((uint32_t)src_conn << 8) | d->transfer_id);
     if(it == room->mission_xfers.end() || !it->second.fp){
         printf("[Central][Archive] PUSH_DATA unknown xfer=%u (no META)\n", d->transfer_id);
         return;
@@ -479,7 +512,9 @@ void CentralServer::handle_mission_file_push_data(std::shared_ptr<HostRoom> room
         const std::string merged_src = xf.archive_path;
         room->mission_xfers.erase(it);
         xlk.unlock();
-        if(is_hist && !merged_src.empty()) merge_hist_segment(merged_src);
+        // 병합(최대 시간당 파일 전체 해제·복사)은 HIST 워커에서 — host_mux_loop 를 막지 않는다.
+        if(is_hist && !merged_src.empty())
+            hist_job_enqueue([this, merged_src]{ merge_hist_segment(merged_src); });
         return;
     }
 }
@@ -1322,8 +1357,8 @@ void CentralServer::archive_close_room(std::shared_ptr<HostRoom> room){
         fflush(kv.second.fp);
         fclose(kv.second.fp);
         kv.second.fp = nullptr;
-        printf("[Central][Archive] PUSH aborted on room close xfer=%u %s (%lu bytes)\n",
-               kv.first, kv.second.archive_path.c_str(), (unsigned long)kv.second.written_bytes);
+        printf("[Central][Archive] PUSH aborted on room close xfer=%u conn=%u %s (%lu bytes)\n",
+               kv.first & 0xFFu, kv.first >> 8, kv.second.archive_path.c_str(), (unsigned long)kv.second.written_bytes);
     }
     room->mission_xfers.clear();
 }
