@@ -69,7 +69,7 @@ void draw_content(FFTViewer& v, bool just_opened){
             char ts[12]; hms(m.t_ms,ts);
             char line[256];
             snprintf(line,sizeof(line),"%s\t%.3f\t%s\t%d\t%s\t%.0f\t%d / %uM\n",
-                ts,m.freq,m.ssid[0]?m.ssid:"(capturing)",m.wch,m.sec,m.peak_dbfs,m.burst_count,m.out_sr/1000000);
+                ts,m.freq,m.bssid[0]?m.ssid:"(capturing)",m.wch,m.sec,m.peak_dbfs,m.burst_count,m.out_sr/1000000);
             out+=line;
         }
         if(!out.empty()) ImGui::SetClipboardText(out.c_str());
@@ -119,7 +119,7 @@ void draw_content(FFTViewer& v, bool just_opened){
             char b[24];
             ImGui::TableSetColumnIndex(1); snprintf(b,sizeof(b),"%.3f",m.freq); modview::cell(b);
             ImGui::TableSetColumnIndex(2);
-            if(m.ssid[0]) modview::cell(m.ssid); else modview::cell("(capturing)", ImVec4(0.5f,0.5f,0.5f,1.f));
+            if(m.bssid[0]) modview::cell(m.ssid); else modview::cell("(capturing)", ImVec4(0.5f,0.5f,0.5f,1.f));
             ImGui::TableSetColumnIndex(3); if(m.wch){ snprintf(b,sizeof(b),"%d",m.wch); modview::cell(b); }
             ImGui::TableSetColumnIndex(4); if(m.sec[0]) modview::cell(m.sec);
             ImGui::TableSetColumnIndex(5); snprintf(b,sizeof(b),"%.0f dB",m.peak_dbfs); modview::cell(b);
@@ -137,7 +137,7 @@ void draw_content(FFTViewer& v, bool just_opened){
         ImVec4 V(0.85f,0.85f,0.9f,1.f);
         ImGui::Text("Time:"); ImGui::SameLine(); ImGui::TextColored(V,"%s",tsd);
         { char fq[16]; snprintf(fq,sizeof(fq),"%.3f",focus.freq); modview::kv("Freq:", fq, V); }
-        modview::kv("SSID:", focus.ssid[0]?focus.ssid:"(capturing)", ImVec4(0.5f,0.8f,1.f,1.f));
+        modview::kv("SSID:", focus.bssid[0]?focus.ssid:"(capturing)", ImVec4(0.5f,0.8f,1.f,1.f));
         modview::kv("BSSID:", focus.bssid, V);
         if(focus.wch){ char c[8]; snprintf(c,sizeof(c),"%d",focus.wch); modview::kv("Ch:", c, V); }
         modview::kv("Sec:", focus.sec, V);

@@ -110,7 +110,7 @@ void worker(FFTViewer& v, int ch_idx){
           float cs = ch.s, ce = ch.e;
           if(cur != prev_cf || cs != prev_s || ce != prev_e){
               off_hz=(((cs+ce)/2.0f)-(float)(cur/1e6f))*1e6f;
-              osc.set_freq((double)off_hz,(double)msr);
+              osc.retune((double)off_hz,(double)msr);   // 위상 유지 — 버스트 중 재튜닝 시 판별기 스파이크 방지
               prev_cf=cur; prev_s=cs; prev_e=ce;
 
               float nbw = fabsf(ce-cs)*1e6f;
@@ -172,12 +172,12 @@ void worker(FFTViewer& v, int ch_idx){
         my_rp.store((rp+avail)&IQ_RING_MASK,std::memory_order_release);
 
         int64_t t=now_ms();
-        if(t-last_diag>=10000){                              // 10초마다 진단 (콘솔만)
-            // 단계별 버스트 산출 (10초 델타): pre=프리앰블후보 gate=페이로드진입(버스트확정)
+        if(t-last_diag>=300000){                             // 5분마다 진단 (콘솔만)
+            // 단계별 버스트 산출 (5분 델타): pre=프리앰블후보 gate=페이로드진입(버스트확정)
             // crctry=CRC검사 crcok=통과. gate>>crcok 면 복조 병목, gate 자체 낮으면 비트동기 실패.
             long dpre=dec.dg_pre-lp, dgate=dec.dg_gate-lg, dtry=dec.dg_crctry-lt, dok=dec.dg_crcok-lo;
             lp=dec.dg_pre; lg=dec.dg_gate; lt=dec.dg_crctry; lo=dec.dg_crcok;
-            bewe_log_push(0,"AIS[%d] diag: bits/10s=%ld frames=%ld | pre=%ld gate=%ld crctry=%ld crcok=%ld\n",
+            bewe_log_push(0,"AIS[%d] diag: bits/5min=%ld frames=%ld | pre=%ld gate=%ld crctry=%ld crcok=%ld\n",
                           ch_idx, diag_bits, frames, dpre, dgate, dtry, dok);
             last_diag=t; diag_bits=0;
         }

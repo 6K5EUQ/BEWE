@@ -99,10 +99,12 @@ private:
         }
     }
     int signCorr(const float* w){     // 최대 일치수(정상/반전)
+        // 창 평균 제거: 주파수 오프셋(판별기 DC)이 부호를 한쪽으로 미는 것 방지 (sync 패턴은 부호 12:12 균형)
+        float mean=0; for(int k=0;k<dmr::SYNC_SYMS;k++) mean+=w[k]; mean/=dmr::SYNC_SYMS;
         int best=-1;
         for(int p=0;p<dmr::N_SYNC;p++){
             int m0=0,m1=0;
-            for(int k=0;k<dmr::SYNC_SYMS;k++){ int s=(w[k]<0)?-1:1;
+            for(int k=0;k<dmr::SYNC_SYMS;k++){ int s=(w[k]-mean<0)?-1:1;
                 if(s==patSgn_[p][k]) m0++; else m1++; }
             if(m0>best)best=m0; if(m1>best)best=m1;
         }

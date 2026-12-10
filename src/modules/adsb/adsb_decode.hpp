@@ -35,7 +35,7 @@ public:
         sr  = sample_rate>1.0 ? sample_rate : 2400000.0;
         spb = sr/1e6;                 // samples per µs (= per bit)
         ch  = ch_idx;
-        buf.clear(); samp_base=0; cpr.clear(); roster.clear();
+        buf.clear(); samp_base=0; cpr.clear(); roster.clear(); prune_t=0;
         build_syndrome();
         // 0.5µs 격자 오프셋 사전계산 — win() 이 샘플당 수십 회 불리므로 llround 를
         // 매번 계산하지 않는다 (동일 정수). 인덱스 h = µs*2, 최대 120µs.
@@ -81,9 +81,23 @@ private:
         double even_lat=0, even_lon=0, odd_lat=0, odd_lon=0;
         double even_t=-1e9, odd_t=-1e9;        // 초 단위 (sample clock)
         double ref_lat=0, ref_lon=0; bool has_ref=false;
+        double ref_t=-1e9;                     // 기준점 갱신 시각 — 60초 넘으면 로컬 디코드 금지
     };
     std::unordered_map<uint32_t, CprState> cpr;
-    std::unordered_map<uint32_t, char>     roster;   // DF17/11 로 확인된 ICAO 집합
+    std::unordered_map<uint32_t, double>   roster;   // DF17/11 로 확인된 ICAO → 마지막 수신 시각(초)
+    double prune_t=0;                                 // cpr/roster 정리 주기 기준
+
+    // 10분 넘게 안 들린 항공기 정리 (sample clock 기준 1분마다)
+    void prune(double tnow){
+        if(tnow - prune_t < 60.0) return;
+        prune_t = tnow;
+        for(auto it=cpr.begin(); it!=cpr.end(); ){
+            if(tnow - std::fmax(it->second.even_t, it->second.odd_t) > 600.0) it=cpr.erase(it); else ++it;
+        }
+        for(auto it=roster.begin(); it!=roster.end(); ){
+            if(tnow - it->second > 600.0) it=roster.erase(it); else ++it;
+        }
+    }
 
     // ── 단일비트 오류 정정용 잔차→비트위치 표 (메시지 길이별) ──
     std::unordered_map<uint32_t,int> synd112, synd56;
@@ -165,13 +179,14 @@ private:
         }
         if(!ok) return 0;
 
-        if(df==17||df==18||df==11) roster[icao]=1;
+        double tnow = (samp_base + (double)j)/sr;
+        if(df==17||df==18||df==11) roster[icao]=tnow;
+        prune(tnow);
 
         AdsbRecord m{};
         m.crc_ok = true;
         m.df = df;
         m.icao = icao;
-        double tnow = (samp_base + (double)j)/sr;
 
         if(df==17 || df==18){
             int tc = getbits(msg,32,5);
@@ -275,8 +290,14 @@ private:
         if(s.even_t>-1e8 && s.odd_t>-1e8 && std::fabs(s.even_t-s.odd_t)<10.0){
             double lat, lon;
             if(cpr_global(s, (f==0), lat, lon)){
+                // 범위 밖 / 기준점과 500 km 넘게 어긋남 → 이번 해·기준점·짝 프레임 모두 폐기.
+                // 어느 프레임이 틀렸는지 모르므로 even/odd 둘 다 버린다 — 남겨두면 다음 반대 짝과
+                // 다시 짝지어 가짜 위치 1개가 나가고 그게 새 기준점이 된다. 새 짝 두 개로만 재시드.
+                if(!(std::fabs(lat)<=90.0) || !(std::fabs(lon)<=180.0) || !pos_sane(s, lat, lon)){
+                    s.has_ref=false; s.even_t=-1e9; s.odd_t=-1e9; return;
+                }
                 m.lat=lat; m.lon=lon; m.has_pos=true;
-                s.ref_lat=lat; s.ref_lon=lon; s.has_ref=true;
+                s.ref_lat=lat; s.ref_lon=lon; s.has_ref=true; s.ref_t=tnow;
                 return;
             }
         }
@@ -284,9 +305,20 @@ private:
         if(s.has_ref){
             double lat, lon;
             cpr_local(s.ref_lat, s.ref_lon, f, cl, co, lat, lon);
+            if(!pos_sane(s, lat, lon)) return;
             m.lat=lat; m.lon=lon; m.has_pos=true;
-            s.ref_lat=lat; s.ref_lon=lon;
+            s.ref_lat=lat; s.ref_lon=lon; s.ref_t=tnow;
         }
+    }
+
+    // 위경도 범위 + 유효 기준점 대비 500 km 이내인가
+    static bool pos_sane(const CprState& s, double lat, double lon){
+        if(!(std::fabs(lat)<=90.0) || !(std::fabs(lon)<=180.0)) return false;
+        if(!s.has_ref) return true;
+        double dlon = std::fabs(lon - s.ref_lon); if(dlon>180.0) dlon = 360.0-dlon;
+        double dy = (lat - s.ref_lat)*111.2;
+        double dx = dlon*111.2*std::cos(s.ref_lat*M_PI/180.0);
+        return dx*dx + dy*dy <= 500.0*500.0;
     }
 
     static double cpr_mod(double a, double b){ double r=std::fmod(a,b); return r<0?r+b:r; }

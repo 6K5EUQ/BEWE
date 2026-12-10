@@ -490,6 +490,8 @@ void draw_content(FFTViewer& v, bool just_opened){
     ImGui::EndGroup();
 
     // ── 페치한 WAV 도착 시 자동재생 ──
+    { static uint32_t link_gen=dmr_rec_link_gen();     // 연결 끊김 → 대기 중 요청은 응답이 안 온다
+      uint32_t g=dmr_rec_link_gen(); if(g!=link_gen){ link_gen=g; rec_play_pending=0; } }
     if(rec_play_pending){
         std::string pp; int s=dmr_rec_state(rec_play_pending, pp);
         if(s==2){ if(!pp.empty()){ if(!v.audio_player) v.audio_player=std::make_unique<AudioPlayback>();

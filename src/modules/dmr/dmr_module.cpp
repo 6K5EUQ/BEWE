@@ -348,6 +348,8 @@ static void rec_on_req(FFTViewer& v, int ch, uint64_t rec_id){
 static std::mutex g_rec_mtx;
 static std::map<uint64_t,std::vector<uint8_t>> g_rec_acc;
 static std::map<uint64_t,uint32_t> g_rec_got;
+static std::map<uint64_t,std::set<uint32_t>> g_rec_offs;   // 받은 청크 off (중복 청크 이중 집계 방지)
+static std::map<uint64_t,int64_t> g_rec_t;                  // 마지막 청크 수신 시각 (미완 누적 정리용)
 static std::map<uint64_t,std::string> g_rec_ready;   // rec_id → temp path ("" = 파일없음)
 static std::vector<std::string> g_rec_tmp_files;
 
@@ -355,10 +357,20 @@ static void rec_on_data(FFTViewer& v, uint64_t rec_id, uint32_t total, uint32_t 
     (void)v;
     std::lock_guard<std::mutex> lk(g_rec_mtx);
     if(total==0){ g_rec_ready[rec_id]=""; return; }      // 파일없음
+    // 30초 넘게 청크가 안 온 미완 누적은 버린다 (기지 끊김·청크 유실·도중 구독)
+    int64_t now=(int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+    for(auto it=g_rec_t.begin(); it!=g_rec_t.end(); ){
+        if(it->first!=rec_id && now-it->second>30000){
+            g_rec_acc.erase(it->first); g_rec_got.erase(it->first); g_rec_offs.erase(it->first); it=g_rec_t.erase(it);
+        } else ++it;
+    }
+    g_rec_t[rec_id]=now;
     auto& acc=g_rec_acc[rec_id];
-    if(acc.size()!=total){ acc.assign(total,0); g_rec_got[rec_id]=0; }
-    if((uint64_t)off+n<=total){ memcpy(acc.data()+off,b,n); g_rec_got[rec_id]+=n; }
+    if(acc.size()!=total){ acc.assign(total,0); g_rec_got[rec_id]=0; g_rec_offs[rec_id].clear(); }
+    if((uint64_t)off+n<=total && g_rec_offs[rec_id].insert(off).second){ memcpy(acc.data()+off,b,n); g_rec_got[rec_id]+=n; }
     if(g_rec_got[rec_id]>=total){
+        g_rec_offs.erase(rec_id); g_rec_t.erase(rec_id);
         mkdir((BEWEPaths::data_dir()+"/tmp").c_str(),0755); mkdir(rec_tmp_dir().c_str(),0755);
         char fn[176]; snprintf(fn,sizeof(fn),"%s/dmr_%llu.wav", rec_tmp_dir().c_str(),(unsigned long long)rec_id);
         // Central 보관본은 Opus 컨테이너(BDO1) — 기존 플레이어가 읽도록 WAV 로 풀어 쓴다. 기지가 보낸 WAV 는 그대로.
@@ -381,11 +393,23 @@ int dmr_rec_state(uint64_t rec_id, std::string& path){
     if(it->second.empty()) return 3;
     path=it->second; return 2;
 }
+// JOIN 연결 끊김 (net 스레드): 미완 청크 누적은 다시 안 온다 → 버리고, 뷰의 대기 중 재생요청 해제 신호.
+// 완성된 임시 WAV(g_rec_ready)는 유지.
+static std::atomic<uint32_t> g_rec_link_gen{0};
+uint32_t dmr_rec_link_gen(){ return g_rec_link_gen.load(std::memory_order_acquire); }
+static void rec_on_link_lost(FFTViewer& v){
+    (void)v;
+    {
+        std::lock_guard<std::mutex> lk(g_rec_mtx);
+        g_rec_acc.clear(); g_rec_got.clear(); g_rec_offs.clear(); g_rec_t.clear();
+    }
+    g_rec_link_gen.fetch_add(1, std::memory_order_acq_rel);
+}
 // bewe 종료 시 임시 WAV 전부 제거 (atexit 등록).
 void dmr_rec_cleanup(){
     std::lock_guard<std::mutex> lk(g_rec_mtx);
     for(auto& p : g_rec_tmp_files) ::remove(p.c_str());
-    g_rec_tmp_files.clear(); g_rec_ready.clear(); g_rec_acc.clear(); g_rec_got.clear();
+    g_rec_tmp_files.clear(); g_rec_ready.clear(); g_rec_acc.clear(); g_rec_got.clear(); g_rec_offs.clear(); g_rec_t.clear();
 }
 
 // ── 일 단위 Central 업로드 (HOST) ───────────────────────────────────────────────
@@ -604,6 +628,7 @@ static bool s_registered = [](){
     m.on_data    = &on_data;
     m.on_rec_req  = &rec_on_req;    // HOST: WAV 요청 수신
     m.on_rec_data = &rec_on_data;   // JOIN: WAV 청크 수신
+    m.on_link_lost = &rec_on_link_lost;   // JOIN: 연결 끊김 → 미완 청크 정리
     m.log_stash    = &log_stash;
     m.log_restore  = &log_restore;
     m.on_hist_file = &on_hist_file;

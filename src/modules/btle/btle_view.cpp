@@ -140,9 +140,14 @@ void draw_content(FFTViewer& v, bool just_opened){
     {
         std::lock_guard<std::mutex> lk(mtx);
         static size_t c_n=(size_t)-1; static int64_t c_last=-1; static char c_filter[64]={'\xff'};
-        static int c_sc=-99; static bool c_asc=false;
+        static int c_sc=-99; static bool c_asc=false; static double c_time=-1e9;
         size_t n_now=log.size(); int64_t last_t=n_now?log.back().t_ms:0;
-        if(n_now!=c_n||last_t!=c_last||strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=gsort_col||c_asc!=gsort_asc){
+        // 로그 증가만으로는 0.5초에 1번만 재집계 (전체 로그 순회+정렬을 패킷마다 mtx 잡고 돌리지 않게).
+        // 필터·정렬 변경은 즉시.
+        bool cfg_chg = strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=gsort_col||c_asc!=gsort_asc;
+        bool data_chg = n_now!=c_n||last_t!=c_last;
+        if(cfg_chg || (data_chg && ImGui::GetTime()-c_time>=0.5)){
+            c_time=ImGui::GetTime();
             std::vector<Grp> g; g.reserve(256);
             std::unordered_map<uint64_t,int> idx; idx.reserve(512);
             for(size_t i=0;i<n_now;i++){
@@ -233,11 +238,15 @@ void draw_content(FFTViewer& v, bool just_opened){
         // (개수·양끝 t_ms·선택 MAC) 시그니처 게이트 — 로그 불변 프레임엔 전체 스캔 생략
         static std::vector<int> rvis;
         static size_t  c_rn=(size_t)-1; static int64_t c_rt0=0, c_rt1=0;
-        static uint8_t c_rmac[6]={}; static bool c_rsel=false;
+        static uint8_t c_rmac[6]={}; static bool c_rsel=false; static double c_rtime=-1e9;
         bool sig_ok = c_rsel==has_sel && log.size()==c_rn &&
                       (log.empty() || (log.front().t_ms==c_rt0 && log.back().t_ms==c_rt1)) &&
                       memcmp(c_rmac, sel_mac, 6)==0;
+        // 뒤에 붙기만 한 경우(앞 t·선택 MAC 동일, 개수 증가)는 기존 인덱스가 그대로 유효 → 0.5초에 1번만 재스캔
+        if(!sig_ok && c_rsel==has_sel && memcmp(c_rmac, sel_mac, 6)==0 && c_rn!=(size_t)-1 && log.size()>c_rn &&
+           log.front().t_ms==c_rt0 && ImGui::GetTime()-c_rtime<0.5) sig_ok=true;
         if(!sig_ok){
+            c_rtime=ImGui::GetTime();
             c_rsel=has_sel; c_rn=log.size();
             c_rt0=log.empty()?0:log.front().t_ms; c_rt1=log.empty()?0:log.back().t_ms;
             memcpy(c_rmac, sel_mac, 6);

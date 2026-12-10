@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cctype>
 #include <ctime>
 #include <sys/stat.h>
 
@@ -87,12 +88,24 @@ static std::string store_path(int64_t t_ms){
     char d[16]; strftime(d,sizeof(d),"%Y%m%d",&tmv);
     return store_dir() + "/wifi_" + d + ".jsonl";
 }
+// SSID 는 공중에서 온 임의 바이트 — '"' '\\' 개행이 JSONL 줄을 깨지 않게 이스케이프 (btle 과 같은 규칙)
+static void json_escape(const char* s, char* out, size_t cap){
+    size_t o=0;
+    for(const char* p=s; *p && o+6<cap; ++p){
+        unsigned char c=(unsigned char)*p;
+        if(c=='"'||c=='\\'){ out[o++]='\\'; out[o++]=(char)c; }
+        else if(c<0x20){ o+=snprintf(out+o,cap-o,"\\u%04x",c); }
+        else out[o++]=(char)c;
+    }
+    out[o]=0;
+}
 void store_append(const WifiRecord& m){
+    char es[sizeof(m.ssid)*6+1]; json_escape(m.ssid,es,sizeof(es));
     FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
     fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"bssid\":\"%s\",\"ssid\":\"%s\","
               "\"wch\":%d,\"rssi\":%d,\"phy\":\"%s\",\"sec\":\"%s\",\"bi\":%d,"
               "\"peak\":%.1f,\"br\":%d,\"osr\":%u}\n",
-        (long long)m.t_ms,m.ch,m.freq,m.bssid,m.ssid,m.wch,m.rssi,m.phy,m.sec,
+        (long long)m.t_ms,m.ch,m.freq,m.bssid,es,m.wch,m.rssi,m.phy,m.sec,
         m.beacon_ms,m.peak_dbfs,m.burst_count,m.out_sr);
     fclose(f);
 }
@@ -106,7 +119,17 @@ bool store_read_today(std::string& out){
 }
 static bool jstr(const char* l,const char* k,char* o,size_t cap){
     const char* p=strstr(l,k); if(!p) return false; p+=strlen(k);
-    size_t i=0; while(*p&&*p!='"'&&i+1<cap) o[i++]=*p++; o[i]=0; return true;
+    size_t i=0;
+    while(*p&&*p!='"'&&i+1<cap){
+        if(*p=='\\'){ ++p;
+            if(*p=='u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])
+                       && isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])){
+                char hx[5]={p[1],p[2],p[3],p[4],0}; o[i++]=(char)strtol(hx,nullptr,16); p+=5; continue; }
+            if(*p) o[i++]=*p++;
+            continue; }
+        o[i++]=*p++;
+    }
+    o[i]=0; return true;
 }
 static long long jll(const char* l,const char* k){ const char* p=strstr(l,k); return p?atoll(p+strlen(k)):0; }
 static double    jf (const char* l,const char* k){ const char* p=strstr(l,k); return p?atof (p+strlen(k)):0.0; }

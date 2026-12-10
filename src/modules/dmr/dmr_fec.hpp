@@ -8,6 +8,7 @@
 // 손으로 옮긴 syndrome-위치 테이블의 오타 위험 제거. (코드워드 작아 비용 무시가능)
 //
 // ⚠ VALIDATE 표시: 생성다항식/행렬이 출처마다 달라 실신호로 적합성 확정 필요한 항목.
+#include <array>
 #include <cstdint>
 #include <cstring>
 
@@ -114,9 +115,10 @@ inline uint32_t golay20_8_encode(uint8_t v){
 }
 // 최근접 디코드 → data8, 반환=비트오류수(>3 이면 신뢰불가)
 inline int golay20_8_decode(uint32_t cw20, uint8_t& out){
+    static const auto T=[]{ std::array<uint32_t,256> t{}; for(int i=0;i<256;i++) t[i]=golay20_8_encode((uint8_t)i); return t; }();
     int best=99; out=0;
     for(int d=0; d<256; d++){
-        uint32_t c=golay20_8_encode((uint8_t)d);
+        uint32_t c=T[d];
         int dist=__builtin_popcount((c^cw20)&0xFFFFF);
         if(dist<best){ best=dist; out=(uint8_t)d; }
     }

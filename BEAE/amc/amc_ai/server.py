@@ -6,6 +6,7 @@ import os
 import selectors
 import socket
 import struct
+import threading
 import time
 
 import numpy as np
@@ -21,15 +22,21 @@ class Stats:
     def __init__(self):
         self.lat_ms = collections.deque(maxlen=2048)
         self.counts = collections.deque(maxlen=100000)   # (t, cls)
+        # note() runs on the 'uds' thread, snapshot() on the main thread:
+        # iterating a deque while it is appended raises RuntimeError.
+        self._lock = threading.Lock()
 
     def note(self, ms: float, cls: int):
-        self.lat_ms.append(ms)
-        self.counts.append((time.time(), cls))
+        with self._lock:
+            self.lat_ms.append(ms)
+            self.counts.append((time.time(), cls))
 
     def snapshot(self):
-        lats = sorted(self.lat_ms)
+        with self._lock:
+            lats = sorted(self.lat_ms)
+            counts = list(self.counts)
         cut = time.time() - 3600
-        recent = [c for t, c in self.counts if t >= cut]
+        recent = [c for t, c in counts if t >= cut]
         n = len(recent)
         hist = {}
         for c in recent:

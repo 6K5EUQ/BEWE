@@ -160,9 +160,10 @@ void worker(FFTViewer& v, int ch_idx){
             wbuf.erase(wbuf.begin(), wbuf.end()-keep);
         }
 
-        // 1초마다 진단 레코드 (end-to-end 파이프 검증 + 측정)
+        // 60초마다 진단 레코드 (end-to-end 파이프 검증 + 측정). 저장·Central 아카이브·JOIN 로그에 같이 쌓이므로
+        // 1초 주기면 하루 8.6만 행이 비콘을 밀어낸다.
         int64_t t=now_ms();
-        if(t-last_emit>=1000){
+        if(t-last_emit>=60000){
             last_emit=t;
             WifiRecord r=dec.snapshot();
             r.t_ms=t; r.ch=ch_idx; r.freq=(ch.s+ch.e)/2.0f;

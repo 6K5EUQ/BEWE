@@ -40,6 +40,7 @@ std::string rec_day_dir_ms(int64_t t_ms);     // 만들고 반환 (녹음 시작
 // 온디맨드 녹음 WAV 페치 (dmr_module.cpp) — 뷰에서 폴링/정리
 int  dmr_rec_state(uint64_t rec_id, std::string& path);   // 0=대기, 2=ready(path), 3=파일없음
 void dmr_rec_cleanup();                                   // bewe 종료 시 임시파일 제거
+uint32_t dmr_rec_link_gen();                              // 연결 끊김마다 +1 — 뷰가 대기 중 재생요청 해제
 
 #ifndef BEWE_HEADLESS
 void draw_content(FFTViewer& v, bool just_opened);

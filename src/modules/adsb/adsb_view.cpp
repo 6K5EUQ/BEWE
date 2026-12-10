@@ -3,7 +3,7 @@
 // 지도는 ICAO 별로 최신 필드를 병합한 항적으로 그린다.
 #include "adsb_module.hpp"
 #include "../modview.hpp"
-#include "../common/modview_map.hpp"
+#include "../../modview_map.hpp"
 #include "module_api.hpp"
 #include "fft_viewer.hpp"
 #include "kst_time.hpp"
@@ -215,8 +215,13 @@ void draw_content(FFTViewer& v, bool just_opened){
         static std::vector<int> vis;
         static size_t c_n=(size_t)-1; static int64_t c_last=-1;
         static char c_filter[64]={'\xff'}; static int c_sc=-99; static bool c_asc=false;
+        static int64_t c_ms=0; int64_t vnow=(int64_t)(ImGui::GetTime()*1000);
         size_t n_now=log.size(); int64_t last_t=n_now?log.back().t_ms:0;
-        if(n_now!=c_n||last_t!=c_last||strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=sort_col||c_asc!=sort_asc){
+        // 데이터만 바뀐 경우 250 ms 스로틀 (전체 log 재필터/정렬 비용). UI 변경·log 축소는 즉시.
+        bool uichg = strncmp(c_filter,filter,sizeof(c_filter))||c_sc!=sort_col||c_asc!=sort_asc||n_now<c_n;
+        bool datachg = n_now!=c_n||last_t!=c_last;
+        if(uichg || (datachg && vnow-c_ms>=250)){
+            c_ms=vnow;
             vis.clear(); for(int i=0;i<(int)n_now;i++) if(match(log[i],filter)) vis.push_back(i);
             modview::sort_vis(vis, sort_col, sort_asc, [&](int c,int a,int b){ return col_cmp(c,log[a],log[b]); });
             c_n=n_now; c_last=last_t; strncpy(c_filter,filter,sizeof(c_filter)-1); c_filter[sizeof(c_filter)-1]=0; c_sc=sort_col; c_asc=sort_asc;

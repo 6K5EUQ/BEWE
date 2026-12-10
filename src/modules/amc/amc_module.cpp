@@ -122,7 +122,7 @@ void append_log(const AmcRecord& m){
     int n=(int)log.size();
     // 히스토리/라이브 경계 중복 방어 (같은 시각·채널·클래스면 같은 건으로 본다)
     for(int i=n-1;i>=0 && i>=n-64;i--)
-        if(log[i].t_ms==m.t_ms && log[i].ch==m.ch && log[i].cls==m.cls) return;
+        if(log[i].t_ms==m.t_ms && log[i].ch==m.ch && log[i].cls==m.cls && !strcmp(log[i].station,m.station)) return;
     if(n>=LOG_MAX) log.erase(log.begin());
     log.push_back(m);
 #endif
@@ -242,6 +242,9 @@ static void on_hist_file(const char* station, const char* data, size_t n){
         station_disp(station, m.station, sizeof(m.station));
         log.push_back(m);
     }
+    // 기지별로 불리므로 시각순 정렬 + 상한 (wifi/btle 와 같게)
+    std::stable_sort(log.begin(), log.end(), [](const AmcRecord& a, const AmcRecord& b){ return a.t_ms < b.t_ms; });
+    if((int)log.size() > LOG_MAX) log.erase(log.begin(), log.end()-LOG_MAX);
 }
 
 // ── 등록 ──────────────────────────────────────────────────────────────────

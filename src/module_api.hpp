@@ -74,6 +74,9 @@ struct BeweModule {
     void (*on_arch_ack)(const MpArchAck& a);
     // HOST: bewe_mod_emit_dedup 로 보낸 건이 다른 기지에 져서 버려졌다 → 로컬 사본(기록·파일) 삭제. nullptr = 미사용.
     void (*on_drop)(FFTViewer& v, uint64_t ref);
+    // JOIN: 이 연결이 끊겼다 (NetClient recv 스레드에서 1회) → 연결별 진행 상태(청크 누적 등) 정리.
+    // 프로세스 내부 API — 와이어 무관. nullptr = 미사용.
+    void (*on_link_lost)(FFTViewer& v);
 };
 
 void bewe_register_module(const BeweModule& m);
@@ -187,3 +190,5 @@ void bewe_mod_host_resume_all(FFTViewer& v);    // SDR 재가동 후: mask 의 �
 void bewe_mod_tune(FFTViewer& v, const char* station, float cf_mhz, float sr_msps);
 const char* bewe_mod_my_station();                               // 자기 station_id ("" = LOCAL)
 void bewe_mod_set_my_station(const char* station_id);            // 코어가 접속 시 설정
+// 코어가 JOIN 연결 끊김 시 호출 (recv 스레드): 구독/이력 전송 등 연결별 상태 해제 + 모듈 on_link_lost
+void bewe_modules_link_lost(FFTViewer& v);

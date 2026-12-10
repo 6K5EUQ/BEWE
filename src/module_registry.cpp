@@ -139,6 +139,7 @@ void bewe_mod_set_my_station(const char* s){
             kv.second.hist_mode=false; kv.second.hist_date[0]=0;
             kv.second.hist2_fetching=false; kv.second.hist2_active=false; kv.second.hist2_buf.clear(); kv.second.hist2_raw=0;
             kv.second.hlist_loading=false; kv.second.hlist.clear(); kv.second.hist_resub_skip=false;
+            kv.second.vhist_active=false; kv.second.vhist_buf.clear(); kv.second.vhist_raw=0;
         }
     }
     // Hist 모드에서 재접속/기지전환 → 대피(stash)된 라이브 log 복원 (안 하면 과거 데이터가 라이브로 오인 + 버퍼 유실)
@@ -146,6 +147,25 @@ void bewe_mod_set_my_station(const char* s){
         const BeweModule* m = find_mod(id.c_str());
         if(m && m->log_restore) m->log_restore();
     }
+}
+
+// JOIN 연결 끊김: Central 쪽 구독(conn 단위)·진행 중 이력 스트림은 같이 사라진다. 플래그를 남겨두면
+// loading 표시가 영구히 걸리고 Recv 가 켜진 것처럼 보인다 → 해제. Hist 모드(대피된 라이브 log)와
+// 타깃/마스크 미러는 다음 접속의 bewe_mod_set_my_station 이 정리한다.
+void bewe_modules_link_lost(FFTViewer& v){
+    {
+        std::lock_guard<std::mutex> lk(g_fw_mtx);
+        for(auto& kv : g_fw){
+            ModFw& f = kv.second;
+            f.recv=false; f.hist_loading=false; f.hist_started=false;
+            f.hist_buf.clear(); f.hist_total=0; f.hist_raw=0; f.live_pending.clear();
+            f.pending.clear();
+            f.vhist_active=false; f.vhist_buf.clear(); f.vhist_raw=0;
+            ++f.hist2_gen; f.hist2_fetching=false; f.hist2_active=false; f.hist2_buf.clear(); f.hist2_raw=0;
+            f.hlist_loading=false;
+        }
+    }
+    for(auto& m : reg()) if(m.on_link_lost) m.on_link_lost(v);
 }
 
 static std::vector<uint8_t> build_pipe(const char* mod_id, uint8_t kind, const void* d, size_t n){
@@ -308,15 +328,21 @@ bool bewe_mod_sdr_down(const FFTViewer& v){
     return v.sdr_stream_error.load() || !v.is_running || v.header.sample_rate == 0;
 }
 
+// ── 운용자별 소유권 (AMC 처럼 각자 다른 채널을 보는 모듈) ───────────────────
+// HOST 만 쓴다. key = (mod_id, ch) → 켠 운용자 id 집합. 집합이 빌 때만 워커를 내린다.
+static std::map<std::pair<std::string,int>, std::set<std::string>> g_owners;  // g_fw_mtx 보호
+
 void bewe_mod_host_mask_clear(FFTViewer& v, const char* id, int ch){
-    { std::lock_guard<std::mutex> lk(g_fw_mtx); fw(id).host_mask &= ~(1ull<<ch); refresh_wants_ring_locked(v); }
+    {
+        std::lock_guard<std::mutex> lk(g_fw_mtx);
+        fw(id).host_mask &= ~(1ull<<ch); refresh_wants_ring_locked(v);
+        // 워커 자연 종료 → 그 (모듈, ch) 소유자도 해제. 남으면 다음 운용자가 끌 수 없다.
+        g_owners.erase({std::string(id), ch});
+    }
     host_send_state(id);
 }
 
 // HOST 가 SET 적용 (Central 라우팅 수신 / LOCAL 직접)
-// ── 운용자별 소유권 (AMC 처럼 각자 다른 채널을 보는 모듈) ───────────────────
-// HOST 만 쓴다. key = (mod_id, ch) → 켠 운용자 id 집합. 집합이 빌 때만 워커를 내린다.
-static std::map<std::pair<std::string,int>, std::set<std::string>> g_owners;  // g_fw_mtx 보호
 
 // 소유자 집합을 갱신하고, 0→1 일 때만 켜고 1→0 일 때만 끈다.
 static void host_apply_set(FFTViewer& v, const BeweModule& m, int ch, bool on);
@@ -384,15 +410,17 @@ static void host_arch_push_file(std::string id, std::string path, std::string da
     { FILE* f=fopen(path.c_str(),"rb"); if(!f){ g_arch_pushing=false; return; }
       char b[8192]; size_t n; while((n=fread(b,1,sizeof(b),f))>0) body.append(b,n); fclose(f); }
     // zlib 압축 (JSONL 반복 텍스트 — 5~10× 흔함). 실패/팽창 시 비압축(raw=0).
-    std::string wire = body; uint32_t raw = 0;
+    std::string z; uint32_t raw = 0;
     if(!body.empty()){
         uLongf bound = compressBound((uLong)body.size());
-        std::string z; z.resize(bound);
+        z.resize(bound);
         if(compress2((Bytef*)z.data(), &bound, (const Bytef*)body.data(),
                      (uLong)body.size(), Z_BEST_SPEED)==Z_OK && bound < body.size()){
-            z.resize(bound); wire.swap(z); raw=(uint32_t)body.size();
-        }
+            z.resize(bound); raw=(uint32_t)body.size();
+            std::string().swap(body);          // 원문 해제 — 피크 메모리 ~2x
+        } else std::string().swap(z);
     }
+    const std::string& wire = raw ? z : body;
     MpArchMeta meta{}; memcpy(meta.date, date8.c_str(), 8);
     meta.total_bytes=(uint32_t)wire.size(); meta.raw_bytes=raw;
     strncpy(meta.station, g_store_station, sizeof(meta.station)-1);
@@ -484,6 +512,9 @@ void bewe_mod_want_clear_ch(int ch){
     if(ch<0 || ch>=MAX_CHANNELS) return;
     std::lock_guard<std::mutex> lk(g_fw_mtx);
     for(auto& kv : g_fw) kv.second.want_mask &= ~(1ull<<ch);
+    // 운용자 소유권도 해제 — 남으면 슬롯 재사용 시 옛 소유자 때문에 끌 수 없다
+    for(auto it=g_owners.begin(); it!=g_owners.end(); )
+        if(it->first.second==ch) it=g_owners.erase(it); else ++it;
 }
 
 // ── 온디맨드 녹음(WAV) 페치 ──────────────────────────────────────────────────
@@ -520,6 +551,9 @@ static void apply_ch_edit_local(FFTViewer& v, int ch, int mode, float lo, float 
     for(auto& mm : reg())
         if(mm.target_modes && ((bewe_mod_host_mask(mm.id)>>ch)&1)) wasrun.push_back(&mm);
     for(auto* mm : wasrun) host_apply_set(v, *mm, ch, false);   // 디코더 정지 (mask off)
+    std::map<std::pair<std::string,int>, std::set<std::string>> own;   // stop_dem 이 지우는 소유권 보존
+    { std::lock_guard<std::mutex> lk(g_fw_mtx);
+      for(auto& kv : g_owners) if(kv.first.second==ch) own.insert(kv); }
     v.channels[ch].s = lo; v.channels[ch].e = hi;
     if(mode>=0 && mode<=2){
         auto dm=(Channel::DemodMode)mode;
@@ -531,6 +565,7 @@ static void apply_ch_edit_local(FFTViewer& v, int ch, int mode, float lo, float 
         Channel::DemodMode md=v.channels[ch].mode; v.stop_dem(ch); v.start_dem(ch, md);
     }
     v.update_dem_by_freq(v.header.center_frequency/1e6f);
+    { std::lock_guard<std::mutex> lk(g_fw_mtx); for(auto& kv : own) g_owners[kv.first] = kv.second; }
     if(v.net_srv) v.net_srv->broadcast_channel_sync(v.channels, MAX_CHANNELS);
     for(auto* mm : wasrun) host_apply_set(v, *mm, ch, true);    // 새 band 로 재시작
 }

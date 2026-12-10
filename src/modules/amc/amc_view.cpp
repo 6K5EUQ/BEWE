@@ -59,6 +59,11 @@ void draw_panel(FFTViewer& v){
     };
     Agg agg[MAX_CHANNELS];
     bool has[MAX_CHANNELS] = {};
+    // 슬롯 번호는 기지마다 따로다 — 다른 기지 레코드가 같은 슬롯에 섞이지 않게 내 기지 것만 모은다.
+    // (표시명 규칙은 amc_module.cpp station_disp 와 같다: '_' 앞까지, 빈 값 = LOCAL)
+    char me[sizeof(AmcRecord::station)] = {};
+    { size_t o=0; for(const char* p=stn; p && *p && *p!='_' && o+1<sizeof(me); ++p) me[o++]=*p;
+      if(o==0) strncpy(me,"LOCAL",sizeof(me)-1); }
     {
         std::lock_guard<std::mutex> lk(mtx);
         // 최근 것부터 거슬러 올라가되, 채널당 상한을 둔다 — log 가 10만 건까지
@@ -68,6 +73,7 @@ void draw_panel(FFTViewer& v){
         for(int i=(int)log.size()-1; i>=0 && scanned<4000; i--, scanned++){
             const AmcRecord& m = log[i];
             if(m.ch < 0 || m.ch >= MAX_CHANNELS) continue;
+            if(strncmp(m.station, me, sizeof(me)) != 0) continue;
             // AMC 를 켠 시점 이후 것만 — 껐다 켜면 평균이 리셋된다.
             const int64_t since = local_on_since(m.ch);
             if(since && m.t_ms < since) continue;

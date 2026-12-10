@@ -541,6 +541,8 @@ void worker(FFTViewer& v, int ch_idx){
     // 역표 하나로 패킷마다 init=(UID4<<8|UID5)^(OTA_VER<<8)^nonce 를 정확히 역산한다 → SYNC 없이 UID4,5.
     std::vector<uint16_t> crc_inv(65536);
     { uint8_t z[16]={0}; for(int i=0;i<65536;i++) crc_inv[crc.calc(z,11,(uint16_t)i)]=(uint16_t)i; }
+    std::vector<uint16_t> crc_inv6(65536);   // OTA4(6B) 용 같은 역표
+    { uint8_t z[16]={0}; for(int i=0;i<65536;i++) crc_inv6[crc.calc(z,6,(uint16_t)i)]=(uint16_t)i; }
 
     // 채널라이저 파라미터 (레이트 무관 — sr 만)
     long L=1; while(L<sr*0.002) L<<=1; if(L<1024) L=1024;
@@ -653,13 +655,14 @@ void worker(FFTViewer& v, int ch_idx){
                 // 비-SYNC 는 UID 가 payload 에 없다 → CRC 초기값(UID4,5 ^ nonce)으로 소속을 가린다.
                 // 1순위: 이 (홉,채널)을 예측하는 락 링크 → 락 링크 → SYNC 로 UID4,5 만 본 미락 링크.
                 // 미락 링크까지 받아야 블라인드 락용 홉이 모인다 (연결 중엔 SYNC 가 수 초에 1개뿐).
-                auto try_uid=[&](int cu4,int cu5)->bool{ int INIT=((cu4<<8)|cu5)^(OTA_VER<<8),hits=0,hn=-1;
-                    for(int n=0;n<256;n++) if(crc.calc(payload,R.ota-2,(uint16_t)(INIT^n))==rx){ hits++; hn=n; }
-                    if(hits==1){ nonce=hn; return true; } return false; };
+                // init 은 패킷당 1회 역산 (전단사 → 후보마다 nonce=init^INIT 가 <256 인지만 보면 된다)
+                const int pinit=(R.ota==13?crc_inv:crc_inv6)[rx^crc.calc(payload,R.ota-2,0)];
+                auto try_uid=[&](int cu4,int cu5)->bool{ int INIT=((cu4<<8)|cu5)^(OTA_VER<<8), n=pinit^INIT;
+                    if(n<256){ nonce=n; return true; } return false; };
                 for(const auto& L : snap) if(link_uses_channel(L,p.t,slot,p.ch) && try_uid(L.u4,L.u5)){ crc_ok=true; u4=L.u4; u5=L.u5; break; }
                 if(!crc_ok) for(const auto& L : snap) if(try_uid(L.u4,L.u5)){ crc_ok=true; u4=L.u4; u5=L.u5; break; }
                 if(!crc_ok) for(const auto& c : cands) if(try_uid(c.u4,c.u5)){ crc_ok=true; u4=c.u4; u5=c.u5; break; }
-                if(!crc_ok && R.ota==13){ int init=crc_inv[rx^crc.calc(payload,R.ota-2,0)];
+                if(!crc_ok && R.ota==13){ int init=pinit;
                     boot.push_back({p.t,((init>>8)^OTA_VER)&0xFF,init&0xFF}); }
             }
             if(!u4 && !u5) continue;

@@ -1,6 +1,6 @@
 #pragma once
 // ── WiFi 비콘 레코드 + wire 포맷 ──────────────────────────────────────────
-// ssid 비어있음 = 진단 레코드, 채워짐 = beacon IE.
+// bssid 비어있음 = 진단 레코드, 채워짐 = beacon (숨김 SSID 비콘은 ssid 가 빈다).
 #include <cstdint>
 #include <cstring>
 
@@ -10,13 +10,13 @@ struct WifiRecord {
     int     ch   = 0;       // 채널필터 인덱스
     // ── beacon ──
     char    bssid[20] = {};   // "aa:bb:cc:dd:ee:ff"
-    char    ssid[33]  = {};   // SSID (빈 문자열 = 진단)
+    char    ssid[33]  = {};   // SSID (빈 문자열 = 진단 또는 숨김 SSID — 구분은 bssid)
     int     wch       = 0;    // DS Param 채널번호
     int     rssi      = 0;    // 상대 전력 (dBFS 근사)
     char    phy[8]    = {};   // "11b/g/n/ac/ax"
     char    sec[12]   = {};   // "Open/WPA2/WPA3"
     int     beacon_ms = 0;    // beacon interval
-    // ── 진단 (ssid 비었을 때 표시) ──
+    // ── 진단 (bssid 비었을 때 표시) ──
     float    peak_dbfs   = 0.f;
     int      burst_count = 0;
     uint32_t out_sr      = 0;  // DDC 출력 샘플레이트

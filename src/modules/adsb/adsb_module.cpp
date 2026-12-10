@@ -11,6 +11,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <ctime>
+#include <mutex>
 #include <thread>
 #include <sys/stat.h>
 
@@ -105,8 +106,19 @@ static void json_escape(const char* s, char* out, size_t cap){
     }
     out[o]=0;
 }
+// 파일 핸들은 경로(날짜·기지 폴더)가 바뀔 때만 다시 연다 — 레코드마다 fopen/fclose 하지 않는다.
+// 여러 채널 워커가 동시에 부르므로 g_store_mtx 로 보호 (다른 락 안 잡음).
+static std::mutex  g_store_mtx;
+static FILE*       g_store_f = nullptr;
+static std::string g_store_p;
 void store_append(const AdsbRecord& m){
-    FILE* f=fopen(store_path(m.t_ms).c_str(),"ab"); if(!f) return;
+    std::string path = store_path(m.t_ms);
+    std::lock_guard<std::mutex> lk(g_store_mtx);
+    if(!g_store_f || path != g_store_p){
+        if(g_store_f) fclose(g_store_f);
+        g_store_f = fopen(path.c_str(),"ab"); g_store_p = path;
+    }
+    FILE* f=g_store_f; if(!f) return;
     char cs[24]; json_escape(m.callsign,cs,sizeof(cs));
     fprintf(f,"{\"t\":%lld,\"ch\":%d,\"f\":%.4f,\"crc\":%d,\"df\":%d,\"icao\":%u,\"tc\":%d,"
               "\"cs\":\"%s\",\"cat\":%d,\"ha\":%d,\"alt\":%d,\"hp\":%d,\"lat\":%.6f,\"lon\":%.6f,"
@@ -114,7 +126,7 @@ void store_append(const AdsbRecord& m){
         (long long)m.t_ms,m.ch,m.freq,m.crc_ok?1:0,m.df,m.icao,m.tc,
         cs,m.category,m.has_alt?1:0,m.altitude,m.has_pos?1:0,m.lat,m.lon,
         m.has_vel?1:0,m.speed,m.track,m.has_vr?1:0,m.vert_rate);
-    fclose(f);
+    fflush(f);   // 줄 단위 완결 — 오늘치 읽기/아카이브가 완전한 줄만 보게
 }
 bool store_read_today(std::string& out){
     int64_t now=(int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
