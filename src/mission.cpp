@@ -448,11 +448,32 @@ static void mj_entry_write(std::string& out, int year, const char* code,
     out += "\"}";
 }
 
+// tmp 에 쓰고 fsync 후 rename — 쓰는 도중 크래시/정전이어도 기존 파일이 남는다.
+static bool mj_write_atomic(const std::string& path, const std::string& data){
+    std::string tmp = path + ".tmp";
+    FILE* fp = fopen(tmp.c_str(), "w");
+    if(!fp) return false;
+    bool ok = fwrite(data.data(), 1, data.size(), fp) == data.size();
+    ok = (fflush(fp) == 0) && ok;
+    ok = (fsync(fileno(fp)) == 0) && ok;
+    ok = (fclose(fp) == 0) && ok;
+    if(!ok || rename(tmp.c_str(), path.c_str()) != 0){ unlink(tmp.c_str()); return false; }
+    return true;
+}
+
 void FFTViewer::mission_save_meta_to_disk(){
+    // 락 순서: save_io_mtx -> mission_mtx. mission_mtx 는 스냅샷 구간만 잡고
+    // 파일 IO 는 그 밖에서 한다 (녹음 워커의 active_*_dir 를 막지 않게).
+    // save_io_mtx 는 동시 저장 시 옛 스냅샷이 나중에 rename 되는 역전을 막는다.
+    static std::mutex save_io_mtx;
+    std::lock_guard<std::mutex> io_lk(save_io_mtx);
+
+    std::string out, info, ipath;
+    {
     std::lock_guard<std::mutex> lk(mission_mtx);
 
     // missions.json
-    std::string out = "{\n  \"version\": 1,\n  \"missions\": [\n";
+    out = "{\n  \"version\": 1,\n  \"missions\": [\n";
     bool first = true;
     if(mission_state == Mission::State::ACTIVE && mission_code[0]){
         if(!first) out += ",\n";
@@ -474,20 +495,15 @@ void FFTViewer::mission_save_meta_to_disk(){
         first = false;
     }
     out += "\n  ]\n}\n";
-    mkdir(BEWEPaths::missions_root().c_str(), 0755);
-    FILE* fp = fopen(Mission::missions_json_path().c_str(), "w");
-    if(fp){ fwrite(out.data(), 1, out.size(), fp); fclose(fp); }
-    else   bewe_log_push(1, "[MISSION] save missions.json failed errno=%d\n", errno);
 
     // mission.info (활성 미션만)
     if(mission_state == Mission::State::ACTIVE && mission_code[0]){
         std::string st = mission_station_name[0] ? mission_station_name : "_unknown_";
-        std::string ipath = BEWEPaths::mission_info_path(st, mission_year, mission_code);
-        FILE* ifp = fopen(ipath.c_str(), "w");
-        if(ifp){
-            time_t st = mission_start_utc;
-            struct tm tu; KST::to_tm(st, tu);
-            fprintf(ifp,
+        ipath = BEWEPaths::mission_info_path(st, mission_year, mission_code);
+        time_t st_utc = mission_start_utc;
+        struct tm tu; KST::to_tm(st_utc, tu);
+        char ibuf[1024];
+        int n = snprintf(ibuf, sizeof(ibuf),
                 "Mission Code: %04d/%s\n"
                 "Started By: %s\n"
                 "Start: %04d-%02d-%02d %02d:%02d:%02d\n"
@@ -506,9 +522,14 @@ void FFTViewer::mission_save_meta_to_disk(){
                 (double)mission_lat, (double)mission_lon,
                 mission_sdr_kind, mission_antenna,
                 (unsigned)mission_op_index);
-            fclose(ifp);
-        }
+        if(n > 0) info.assign(ibuf, (size_t)n < sizeof(ibuf) ? (size_t)n : sizeof(ibuf) - 1);
     }
+    }
+
+    mkdir(BEWEPaths::missions_root().c_str(), 0755);
+    if(!mj_write_atomic(Mission::missions_json_path(), out))
+        bewe_log_push(1, "[MISSION] save missions.json failed errno=%d\n", errno);
+    if(!ipath.empty()) mj_write_atomic(ipath, info);
 }
 
 static bool mj_parse_str(const char*& p, char* dst, size_t cap){
@@ -684,13 +705,23 @@ bool FFTViewer::mission_delete(int year, const char* code){
     // 안전: code에 슬래시 금지
     if(strchr(code, '/')) return false;
 
-    // 활성 미션 삭제 시 먼저 mission_end()
+    // station 은 history 를 지우기 전에, 같은 mission_mtx 구간에서 확정한다.
+    // (지운 뒤 lookup 하면 항상 _unknown_ 이 되어 실제 dir 가 남았다.)
+    std::string station;
+    bool was_active = false;
     {
         std::lock_guard<std::mutex> lk(mission_mtx);
         if(mission_state == Mission::State::ACTIVE &&
            mission_year == year && strcmp(mission_code, code) == 0){
-            // 락 풀고 mission_end 호출 (mission_end가 자체 lock 잡음)
+            was_active = true;
+            station = mission_station_name;
         } else {
+            for(auto& h : mission_history){
+                if(h.year == year && strcmp(h.code, code) == 0){
+                    station = h.station_name;
+                    break;
+                }
+            }
             // history에서만 제거 (활성 미션 아님)
             for(auto it = mission_history.begin(); it != mission_history.end(); ){
                 if(it->year == year && strcmp(it->code, code) == 0){
@@ -701,9 +732,8 @@ bool FFTViewer::mission_delete(int year, const char* code){
             }
         }
     }
-    // 활성 미션이었으면 종료 (락 풀린 후)
-    if(mission_state == Mission::State::ACTIVE &&
-       mission_year == year && strncmp(mission_code, code, 8) == 0){
+    // 활성 미션이었으면 종료 (락 풀린 후 — mission_end가 자체 lock 잡음)
+    if(was_active){
         mission_end();
         // history에 들어갔으니 다시 제거
         std::lock_guard<std::mutex> lk(mission_mtx);
@@ -716,17 +746,7 @@ bool FFTViewer::mission_delete(int year, const char* code){
         }
     }
 
-    // 디스크 디렉토리 통째 삭제 — station 은 history 에서 lookup. 못 찾으면 _unknown_.
-    std::string station;
-    {
-        std::lock_guard<std::mutex> lk(mission_mtx);
-        for(auto& h : mission_history){
-            if(h.year == year && strcmp(h.code, code) == 0){
-                if(h.station_name[0]) station = h.station_name;
-                break;
-            }
-        }
-    }
+    // 디스크 디렉토리 통째 삭제. station 미상이면 _unknown_.
     if(station.empty()) station = "_unknown_";
     std::string dir = BEWEPaths::mission_dir(station, year, code);
     rm_rf_dir(dir);

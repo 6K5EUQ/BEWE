@@ -38,6 +38,7 @@ struct QueueItem {
 struct AckEntry {
     bool                 received = false;
     PktMissionFilePushAck ack{};
+    MissionFileKey       key{};   // 보낸 META 의 key — 같은 tid 의 남의 ACK 를 거른다
 };
 
 FFTViewer*     g_v   = nullptr;
@@ -93,10 +94,9 @@ bool parse_mission_path(const std::string& full, uint8_t subdir,
 }
 
 uint8_t alloc_transfer_id(){
-    // 1..255 순환 (0은 예약)
-    for(int i = 0; i < 256; i++){
-        uint8_t id = next_transfer_id.fetch_add(1, std::memory_order_relaxed);
-        if(id == 0) id = next_transfer_id.fetch_add(1, std::memory_order_relaxed);
+    // HOST 는 1..127 순환 (0은 예약, 0x80..0xFF 는 JOIN 업로드 — Central 은 룸별 tid 하나의 map)
+    for(int i = 0; i < 128; i++){
+        uint8_t id = (uint8_t)(next_transfer_id.fetch_add(1, std::memory_order_relaxed) % 127 + 1);
         std::lock_guard<std::mutex> lk(ack_mtx);
         if(ack_map.find(id) == ack_map.end()) return id;
     }
@@ -116,6 +116,8 @@ std::vector<uint8_t> make_bewe(uint8_t bewe_type, const void* payload, uint32_t 
 // 한 파일 push 시도. 성공 시 true(+ unlink), 실패 시 false(+ 파일 유지).
 bool push_one(const QueueItem& it){
     if(!g_cli) return false;
+    // Central 미연결이면 enqueue 가 조용히 버려진다 — 파일을 읽지 말고 재큐잉.
+    if(!g_cli->is_central_connected()) return false;
     FILE* fp = fopen(it.path.c_str(), "rb");
     if(!fp){
         fprintf(stderr, "[MissionPush] fopen FAIL %s errno=%d\n",
@@ -166,7 +168,9 @@ bool push_one(const QueueItem& it){
 
     {
         std::lock_guard<std::mutex> lk(ack_mtx);
-        ack_map[tid] = AckEntry{};
+        AckEntry e{};
+        e.key = meta.key;
+        ack_map[tid] = e;
     }
 
     auto meta_pkt = make_bewe(0x4E /*MISSION_FILE_PUSH_META*/, &meta, sizeof(meta));
@@ -176,17 +180,21 @@ bool push_one(const QueueItem& it){
             tid, it.path.c_str(), (unsigned long)total,
             station.c_str(), it.year, it.code.c_str(), it.filename.c_str());
 
-    // DATA chunks
+    // DATA chunks — BEWE 헤더 + PktMissionFilePushData + raw 를 한 버퍼에 두고
+    // raw 는 그 자리에 바로 fread (chunk 마다 추가 할당·복사 없음).
     constexpr uint32_t CHUNK = 256 * 1024;
-    std::vector<uint8_t> chunk(CHUNK);
+    constexpr size_t HDR = 9 + sizeof(PktMissionFilePushData);
+    std::vector<uint8_t> pkt(HDR + CHUNK);
+    pkt[0]='B'; pkt[1]='E'; pkt[2]='W'; pkt[3]='E';
+    pkt[4] = 0x4F; /*MISSION_FILE_PUSH_DATA*/
     uint64_t off = 0;
     bool ok = true;
     bool sent_any = false;
     while(off < total || !sent_any){
-        if(!running.load()){ ok = false; break; }
+        if(!running.load() || !g_cli->is_central_connected()){ ok = false; break; }
         uint32_t want = (uint32_t)std::min((uint64_t)CHUNK, total - off);
         if(want > 0){
-            size_t got = fread(chunk.data(), 1, want, fp);
+            size_t got = fread(pkt.data() + HDR, 1, want, fp);
             if(got != want){
                 fprintf(stderr, "[MissionPush] read short tid=%u want=%u got=%zu\n",
                         tid, want, got);
@@ -199,12 +207,10 @@ bool push_one(const QueueItem& it){
         hd.is_last = (off + want >= total) ? 1 : 0;
         hd.offset = off;
         hd.chunk_bytes = want;
-        std::vector<uint8_t> bewe_payload(sizeof(hd) + want);
-        memcpy(bewe_payload.data(), &hd, sizeof(hd));
-        if(want > 0) memcpy(bewe_payload.data() + sizeof(hd), chunk.data(), want);
-        auto pkt = make_bewe(0x4F /*MISSION_FILE_PUSH_DATA*/,
-                              bewe_payload.data(), (uint32_t)bewe_payload.size());
-        g_cli->enqueue_relay_broadcast(pkt.data(), pkt.size(), /*no_drop=*/true);
+        uint32_t plen = (uint32_t)(sizeof(hd) + want);
+        memcpy(pkt.data() + 5, &plen, 4);
+        memcpy(pkt.data() + 9, &hd, sizeof(hd));
+        g_cli->enqueue_relay_broadcast(pkt.data(), HDR + want, /*no_drop=*/true);
         // backpressure: 업링크 속도에 맞춰 enqueue — 큐 상한 2MB.
         // (파일 전체 RAM 상주 방지 + 4MB cap 아래 유지로 FFT/audio 드롭 방지)
         // running 가드 필수: stop() 이 worker join 하므로 대기 중 탈출 가능해야 함.
@@ -229,11 +235,16 @@ bool push_one(const QueueItem& it){
     bool ack_ok = false;
     PktMissionFilePushAck ack{};
     {
-        std::unique_lock<std::mutex> lk(ack_mtx);
-        ack_cv.wait_for(lk, std::chrono::seconds(timeout_sec), [&]{
+        // 연결 끊김은 ack_cv 를 깨우지 않으므로 1초 단위로 나눠 기다리며 확인한다.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
+        auto done = [&]{
             auto it2 = ack_map.find(tid);
             return it2 == ack_map.end() || it2->second.received || !running.load();
-        });
+        };
+        std::unique_lock<std::mutex> lk(ack_mtx);
+        while(!done() && g_cli->is_central_connected() &&
+              std::chrono::steady_clock::now() < deadline)
+            ack_cv.wait_for(lk, std::chrono::seconds(1), done);
         auto it2 = ack_map.find(tid);
         if(it2 != ack_map.end() && it2->second.received){
             ack = it2->second.ack;
@@ -272,6 +283,12 @@ void worker_loop(){
         }
         bool ok = push_one(it);
         if(!ok && running.load()){
+            // 큐에 있는 동안 지워진 파일(정리/삭제)은 재시도하지 않고 버린다.
+            struct stat st{};
+            if(stat(it.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)){
+                fprintf(stderr, "[MissionPush] drop missing %s\n", it.path.c_str());
+                continue;
+            }
             // 실패 시 후미에 재추가 + 짧은 백오프
             std::this_thread::sleep_for(std::chrono::seconds(5));
             std::lock_guard<std::mutex> lk(q_mtx);
@@ -296,7 +313,13 @@ void start(FFTViewer* v, CentralClient* cli){
             {
                 std::lock_guard<std::mutex> lk(ack_mtx);
                 auto it = ack_map.find(a->transfer_id);
-                if(it != ack_map.end()){
+                // tid 만 같고 key 가 다르면 다른 송신자(JOIN 업로드)의 ACK — 무시.
+                if(it != ack_map.end() &&
+                   it->second.key.year == a->key.year &&
+                   it->second.key.subdir == a->key.subdir &&
+                   strncmp(it->second.key.station,  a->key.station,  sizeof(a->key.station))  == 0 &&
+                   strncmp(it->second.key.code,     a->key.code,     sizeof(a->key.code))     == 0 &&
+                   strncmp(it->second.key.filename, a->key.filename, sizeof(a->key.filename)) == 0){
                     it->second.received = true;
                     it->second.ack = *a;
                     ack_cv.notify_all();
@@ -307,12 +330,15 @@ void start(FFTViewer* v, CentralClient* cli){
             // Central 측은 실제로 성공이므로, 같은 path 가 큐에 retry 로 들어가
             // 있으면 제거 + 로컬 unlink. 무한 retry loop 방지.
             if(a->status != 0) return;
+            // 기지·서브폴더까지 맞아야 같은 파일 — 다른 기지/iq·audio 의 같은 이름을 지우지 않게.
             std::string fn(a->key.filename, strnlen(a->key.filename, sizeof(a->key.filename)));
             std::string code(a->key.code,   strnlen(a->key.code,   sizeof(a->key.code)));
+            std::string stn(a->key.station, strnlen(a->key.station, sizeof(a->key.station)));
             int year = (int)a->key.year;
             std::lock_guard<std::mutex> lk(q_mtx);
             for(auto it = q.begin(); it != q.end(); ){
-                if(it->year == year && it->code == code && it->filename == fn){
+                if(it->year == year && it->subdir == a->key.subdir && it->station == stn &&
+                   it->code == code && it->filename == fn){
                     fprintf(stderr, "[MissionPush] late ACK tid=%u — drop dup queued %s + unlink\n",
                             a->transfer_id, it->path.c_str());
                     unlink(it->path.c_str());

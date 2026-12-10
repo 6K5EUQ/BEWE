@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -36,6 +37,9 @@ bool lwf_open_file(const std::string& path);
 // fft_viewer.cpp 의 글로벌 (namespace 밖) 정의 — DB 탭에서 사용.
 extern std::vector<DbFileEntry> g_db_list;
 extern std::mutex               g_db_list_mtx;
+
+// ui.cpp 소유 — Save DB / Upload 워커 수 (종료 시 net_cli delete 전 대기)
+extern std::atomic<int> g_db_save_busy;
 
 namespace MissionView {
 
@@ -257,7 +261,7 @@ static bool                           g_cf_last_page = true;
 static int                            g_cf_req_year  = 0;
 static std::string                    g_cf_req_code;
 static char                           g_cf_req_station[64] = {};
-static double                         g_cf_last_req_time = 0.0;
+static std::atomic<double>            g_cf_last_req_time{0.0};  // 업로드 워커도 0 으로 씀
 // LIST_REQ 가 in-flight 면 다음 refresh skip. 큰 다운로드 중 응답이 큐에
 // 쌓였다 한꺼번에 도착해 같은 파일이 여러 번 append 되는 문제 방지.
 // 안전 타임아웃 12초 — 응답이 영영 안 와도 갱신 복귀.
@@ -282,11 +286,15 @@ static std::string  g_dl_local_path;
 static std::string  g_dl_filename;  // basename 비교용 — Central row 매칭
 static uint64_t     g_dl_total = 0;
 static uint64_t     g_dl_written = 0;
-static bool         g_dl_active = false;
+// recv 스레드가 쓰고(g_dl_mtx 하) poll_dl_speed 가 잠금 없이 읽는다 → atomic.
+static std::atomic<bool> g_dl_active{false};
 static double       g_dl_started_at = 0.0;
 static double       g_dl_last_sample_t = 0.0;
 static uint64_t     g_dl_last_sample_bytes = 0;
 static double       g_dl_speed_bps = 0.0;   // EWMA bytes/sec
+// 마지막으로 바이트가 늘어난 시각 (UI 스레드 전용) — 응답이 끊기면 다운로드를 정리한다.
+static double       g_dl_last_progress_t = 0.0;
+static uint64_t     g_dl_last_progress_bytes = 0;
 // 현재 다운로드 중일 때 더 누른 파일 — 대기열. g_dl_mtx 로 보호.
 // 완료되면 poll_dl_speed() (UI 스레드) 가 하나씩 꺼내 이어서 시작한다.
 static std::deque<CentralFileRow> g_dl_queue;
@@ -882,9 +890,32 @@ static void poll_dl_speed(NetClient* cli){
     double dt = now - g_dl_last_sample_t;
     if(dt < 0.2) return;
     uint64_t bytes_now;
+    bool stalled = false;
     {
         std::lock_guard<std::mutex> lk(g_dl_mtx);
+        if(!g_dl_active) return;
         bytes_now = g_dl_written;
+        if(bytes_now != g_dl_last_progress_bytes){
+            g_dl_last_progress_bytes = bytes_now;
+            g_dl_last_progress_t = now;
+        }
+        // 30초간 진척 없음 또는 연결 끊김 → 정리 (부분 파일은 resume 용으로 남김).
+        // 첫 청크 전(g_dl_total==0)은 120초 — 큰 .zst resume 은 Central 의 skip 이 오래 걸린다.
+        const double stall_s = (g_dl_total == 0) ? 120.0 : 30.0;
+        if(now - g_dl_last_progress_t > stall_s || (cli && !cli->is_connected())){
+            if(g_dl_fp){ fflush(g_dl_fp); fclose(g_dl_fp); g_dl_fp = nullptr; }
+            g_dl_active = false;
+            g_dl_filename.clear();
+            g_dl_local_path.clear();
+            g_dl_total = 0;
+            g_dl_written = 0;
+            stalled = true;
+        }
+    }
+    if(stalled){
+        g_local_fs_gen.fetch_add(1, std::memory_order_relaxed);
+        MissionView::show_toast("Download stalled");
+        return;
     }
     double inst = dt > 0 ? (double)(bytes_now - g_dl_last_sample_bytes) / dt : 0.0;
     // EWMA (반응성 + 평활)
@@ -1046,6 +1077,8 @@ static bool start_download(NetClient* cli, const CentralFileRow& row){
     g_dl_started_at      = ImGui::GetTime();
     g_dl_last_sample_t   = g_dl_started_at;
     g_dl_last_sample_bytes = start;
+    g_dl_last_progress_t   = g_dl_started_at;
+    g_dl_last_progress_bytes = start;
     g_dl_speed_bps       = 0.0;
     MissionFileKey k{};
     strncpy(k.station,  row.station, sizeof(k.station) - 1);
@@ -1164,7 +1197,6 @@ static void open_local_in_viewer(FFTViewer& v, const std::string& path){
         // (.sigmf-data / .wav 모두 SigMF::open_source 가 처리 — STATUS 창 뷰어와 동일 동작)
         v.sa_temp_path = path;
         v.eid_panel_open = true;
-        v.eid_view_mode = 1;       // Amp 기본
         v.audio_play_stop();
         v.eid_audio_cursor_sample = 0;
         v.eid_cleanup();
@@ -1255,23 +1287,28 @@ static void start_upload(NetClient* cli, FFTViewer& v,
     }
 
     // 워커 스레드 — UI freeze 없이 청크 전송 + 진행률 갱신.
+    g_db_save_busy.fetch_add(1);   // 종료 시 net_cli delete 전 대기 (ui.cpp)
     std::thread([cli, fp, k, total, info_data_str](){
         uint8_t xid = alloc_upload_xfer_id();
-        cli->send_mission_file_push_meta(k, total, xid, /*mode=*/0, info_data_str.c_str());
+        bool sent = cli->send_mission_file_push_meta(k, total, xid, /*mode=*/0, info_data_str.c_str());
 
         constexpr uint32_t CHUNK = 256 * 1024;
         std::vector<uint8_t> buf(CHUNK);
         uint64_t off = 0;
         bool ok = true;
-        if(total == 0){
-            cli->send_mission_file_push_data(xid, 0, nullptr, 0, /*is_last=*/true);
+        if(!sent){
+            ok = false;
+        } else if(total == 0){
+            sent = cli->send_mission_file_push_data(xid, 0, nullptr, 0, /*is_last=*/true);
         } else {
             while(off < total){
                 uint32_t want = (uint32_t)std::min((uint64_t)CHUNK, total - off);
                 size_t got = fread(buf.data(), 1, want, fp);
                 if(got != want){ ok = false; break; }
                 bool last = (off + want >= total);
-                cli->send_mission_file_push_data(xid, off, buf.data(), want, last);
+                if(!cli->send_mission_file_push_data(xid, off, buf.data(), want, last)){
+                    sent = false; break;
+                }
                 off += want;
                 {
                     std::lock_guard<std::mutex> lk(g_ul_mtx);
@@ -1291,8 +1328,10 @@ static void start_upload(NetClient* cli, FFTViewer& v,
         }
         {
             std::lock_guard<std::mutex> lk(g_ul_toast_mtx);
-            g_ul_pending_toast = ok ? "Upload complete" : "Upload aborted (read error)";
+            g_ul_pending_toast = !sent ? "Upload aborted (send failed)"
+                               : ok    ? "Upload complete" : "Upload aborted (read error)";
         }
+        g_db_save_busy.fetch_sub(1);
     }).detach();
 }
 
@@ -1314,8 +1353,24 @@ static void local_context_menu(FFTViewer& v, NetClient* cli,
                 std::string fpath_copy = full_path;
                 std::string op = login_get_id() ? std::string(login_get_id()) : std::string();
                 // 워커 스레드 — UI freeze 방지. cmd_db_save 가 내부적으로 on_db_upload_progress fire.
-                std::thread([cli, fpath_copy, op](){
-                    cli->cmd_db_save(fpath_copy.c_str(), op.c_str());
+                FFTViewer* viewer = &v;
+                // cmd_db_save 의 진행 행 이름 = 경로의 basename
+                std::string xname = fpath_copy.substr(fpath_copy.rfind('/') + 1);
+                g_db_save_busy.fetch_add(1);
+                std::thread([cli, fpath_copy, op, xname, viewer](){
+                    bool ok = cli->cmd_db_save(fpath_copy.c_str(), op.c_str());
+                    if(!ok){
+                        // 실패면 진행 행 제거 (ui.cpp Save DB 와 동일)
+                        {
+                            std::lock_guard<std::mutex> lk(viewer->file_xfer_mtx);
+                            for(auto it=viewer->file_xfers.begin(); it!=viewer->file_xfers.end(); ++it)
+                                if(it->filename == xname && !it->finished){
+                                    viewer->file_xfers.erase(it); break;
+                                }
+                        }
+                        bewe_log_push(0,"[DB] Save failed: %s\n", xname.c_str());
+                    }
+                    g_db_save_busy.fetch_sub(1);
                 }).detach();
                 MissionView::show_toast("DB upload started");
             }
@@ -1417,15 +1472,26 @@ static void draw_central_list(FFTViewer& v, NetClient* cli, uint8_t subdir){
     // mtime 이 아니라 파일명 시각을 쓴다: /hist check 복구가 과거 구간 파일을
     // 새로 쓰면 mtime 이 현재 시각이 되어 목록이 뒤섞이기 때문 (file_time_key 주석 참조).
     // 파일명 파싱이 안 되는 파일만 mtime 으로 비교한다.
-    std::sort(rows.begin(), rows.end(),
-        [](const CentralFileRow& a, const CentralFileRow& b){
-            uint64_t ka = file_time_key(a.filename), kb = file_time_key(b.filename);
-            if(ka && kb && ka != kb) return ka > kb;
-            if(ka && !kb) return true;      // 파싱된 쪽을 위로
-            if(!ka && kb) return false;
-            if(a.mtime_unix != b.mtime_unix) return a.mtime_unix > b.mtime_unix;
-            return strcmp(a.filename, b.filename) > 0;   // 완전 동률 → 안정적 순서
-        });
+    // file_time_key 는 문자열 할당+파싱이라 비교마다 부르지 않고 행마다 1회만 계산.
+    {
+        std::vector<std::pair<uint64_t, size_t>> ord(rows.size());
+        for(size_t i = 0; i < rows.size(); i++) ord[i] = { file_time_key(rows[i].filename), i };
+        std::sort(ord.begin(), ord.end(),
+            [&rows](const std::pair<uint64_t, size_t>& x, const std::pair<uint64_t, size_t>& y){
+                const CentralFileRow& a = rows[x.second];
+                const CentralFileRow& b = rows[y.second];
+                uint64_t ka = x.first, kb = y.first;
+                if(ka && kb && ka != kb) return ka > kb;
+                if(ka && !kb) return true;      // 파싱된 쪽을 위로
+                if(!ka && kb) return false;
+                if(a.mtime_unix != b.mtime_unix) return a.mtime_unix > b.mtime_unix;
+                return strcmp(a.filename, b.filename) > 0;   // 완전 동률 → 안정적 순서
+            });
+        std::vector<CentralFileRow> sorted;
+        sorted.reserve(rows.size());
+        for(auto& o : ord) sorted.push_back(rows[o.second]);
+        rows.swap(sorted);
+    }
     ImGui::TextDisabled("Central: %s/%04d/%s/%s",
         g_cf_req_station, g_sel_year, g_sel_code.c_str(), subdir_label(subdir));
     // Refresh 버튼 우측 정렬 (현재 child 영역의 오른쪽 끝에 배치)
@@ -1652,6 +1718,19 @@ static void draw_central_list(FFTViewer& v, NetClient* cli, uint8_t subdir){
 
 struct LocalFileEntry { std::string name; uint64_t size; time_t mtime; std::string full; };
 
+// 같은 이름은 mtime 이 가장 최신인 것 하나만 남긴다 (동률이면 먼저 넣은 쪽).
+// 파일마다 out 전체를 선형 탐색하던 O(n^2) 대신 정렬 1회.
+static void dedup_newest(std::vector<LocalFileEntry>& v){
+    std::stable_sort(v.begin(), v.end(),
+        [](const LocalFileEntry& a, const LocalFileEntry& b){
+            if(a.name != b.name) return a.name < b.name;
+            return a.mtime > b.mtime;
+        });
+    v.erase(std::unique(v.begin(), v.end(),
+        [](const LocalFileEntry& a, const LocalFileEntry& b){ return a.name == b.name; }),
+        v.end());
+}
+
 // downloads/ 전체(모든 station/year/code + db)에서 특정 sub 폴더를 긁어모은다.
 // IDLE LOCAL 의 HIST 섹션용 — 기지·미션 구분 없이 받아둔 파일을 한 목록에서 본다.
 // 레이아웃: downloads/<station>/<year>/<code>/<sub>/  +  downloads/db/<sub>/
@@ -1713,13 +1792,8 @@ static void draw_local_list(FFTViewer& v, NetClient* cli){
             LocalFileEntry e;
             e.name = it.name; e.size = it.size; e.mtime = it.mtime;
             e.full = dir + "/" + it.name;
-            // 중복 (downloads + missions 둘 다에 같은 이름) 제거 — 더 최신 mtime 우선
-            bool found = false;
-            for(auto& ex : out) if(ex.name == it.name){
-                if(it.mtime > ex.mtime) ex = std::move(e);
-                found = true; break;
-            }
-            if(!found) out.push_back(std::move(e));
+            // 중복 (downloads + missions 둘 다에 같은 이름) 은 스캔 후 dedup_newest 가 제거
+            out.push_back(std::move(e));
         }
     };
 
@@ -1750,6 +1824,7 @@ static void draw_local_list(FFTViewer& v, NetClient* cli){
                                     : (s == 1) ? BEWEPaths::mission_audio_dir(station, year, code)
                                     :            BEWEPaths::mission_hist_dir(station, year, code);
                 scan_into(mi_dir, by[s]);
+                dedup_newest(by[s]);
                 // 최신이 위. 같은 시각이면 이름 오름차순 (DGS-1 이 DGS-2 보다 위).
                 std::sort(by[s].begin(), by[s].end(),
                     [](const LocalFileEntry& a, const LocalFileEntry& b){
@@ -1770,18 +1845,13 @@ static void draw_local_list(FFTViewer& v, NetClient* cli){
                     auto items = list_dir(dir, nullptr);
                     for(auto& it : items){
                         if(is_info_file(it.name)) continue;
-                        bool dup = false;
-                        for(auto& ex : out) if(ex.name == it.name){
-                            if(it.mtime > ex.mtime){ ex.size = it.size; ex.mtime = it.mtime; ex.full = dir+"/"+it.name; }
-                            dup = true; break;
-                        }
-                        if(dup) continue;
                         LocalFileEntry e;
                         e.name = it.name; e.size = it.size; e.mtime = it.mtime;
                         e.full = dir + "/" + it.name;
                         out.push_back(std::move(e));
                     }
                 });
+            dedup_newest(by[2]);
             // 최신이 위. 같은 시각이면 이름 오름차순 (DGS-1 이 DGS-2 보다 위).
             for(int s = 0; s < 3; s++)
                 std::sort(by[s].begin(), by[s].end(),
@@ -2741,6 +2811,8 @@ void on_mission_file_dl_data_recv(const PktMissionFileDlData& d,
                                   const uint8_t* chunk, uint32_t chunk_len){
     std::lock_guard<std::mutex> lk(g_dl_mtx);
     if(!g_dl_active) return;
+    // stall 로 정리된 이전 다운로드의 늦은 청크가 다음 파일에 섞이지 않게.
+    if(strncmp(d.key.filename, g_dl_filename.c_str(), sizeof(d.key.filename)) != 0) return;
     // is_first 일 때 .info sidecar 작성 + total 기록
     if(d.is_first){
         g_dl_total = d.total_bytes;

@@ -95,7 +95,13 @@ static void draw_targets(FFTViewer& v){
 
     // 채널 행 통합 (key = station|ch). freq/mode 는 채널 고유, running = decode_on 인 모듈.
     struct Row{ std::string station; int ch; uint8_t mode; float lo,hi; int running; int hold; float cf_mhz, sr_msps; int dnum; uint32_t dcount, druns; uint8_t det; };
-    std::vector<Row> rows;
+    // 매 프레임 전 모듈 타깃 복사·병합·정렬 대신 250ms 스로틀 ([RUN] run_cache 와 동일 주기).
+    static std::vector<Row> rows;
+    static double rows_last = -1.0;
+    double rows_now = ImGui::GetTime();
+    if(rows_last < 0.0 || rows_now - rows_last >= 0.25){
+    rows_last = rows_now;
+    rows.clear();
     for(int mi:dm){
         auto ts = bewe_mod_targets(v, mods[mi].id);
         for(auto& e : ts){
@@ -112,6 +118,7 @@ static void draw_targets(FFTViewer& v){
         if(a.station!=b.station) return a.station<b.station;
         if(a.dnum!=b.dnum) return a.dnum<b.dnum;
         return a.ch<b.ch; });
+    }
 
     // 데이터 컬럼은 고정폭, 남는 폭은 끝의 빈 stretch 컬럼이 흡수 → Center 안 늘어나고 Decode 안 짤림
     // 세로 구분선 없음. 가로 inner 선(채널 행마다 구분) = TableBorderLight 회색.

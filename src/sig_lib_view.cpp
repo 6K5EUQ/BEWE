@@ -95,9 +95,32 @@ bool emitter_matches_filter(FFTViewer& v, const PktEmitterEntry& e){
     return false;
 }
 
+// ── sig_lib_mtx 로 보호 (merge_* 는 NetClient recv 스레드) ─────────────────
+// 다음 페이지 요청: merge_* 가 세팅, draw_overlay 가 꺼내 락 밖에서 전송.
+int         s_emitter_next_off = -1;
+int         s_emitter_want_off = -1;  // 이 JOIN 이 요청해 기다리는 페이지 offset (broadcast 는 이어받기 안 함)
+int         s_sight_next_off   = -1;
+std::string s_sight_next_uid;
+uint32_t    s_emitters_gen     = 0;   // sig_lib_emitters 변경 세대 (표 캐시 무효화)
+
+// ── UI 스레드 전용 ───────────────────────────────────────────────────────
+// 같은 uid 의 sightings 요청은 응답 대기 중 3초에 한 번만 (매 프레임 재전송 방지).
+std::string s_sight_req_uid;
+double      s_sight_req_t = -1e9;
+
+// 락(sig_lib_mtx) 잡지 않은 상태에서 호출할 것 — 네트워크 send 는 블로킹일 수 있다.
+void request_sightings(NetClient* cli, const std::string& uid, bool force){
+    if(!cli || uid.empty()) return;
+    double now = ImGui::GetTime();
+    if(!force && uid == s_sight_req_uid && now - s_sight_req_t < 3.0) return;
+    s_sight_req_uid = uid;
+    s_sight_req_t   = now;
+    cli->cmd_sighting_list_req(uid.c_str(), 0, MAX_SIGHTINGS_PER_PKT);
+}
+
 void draw_emitter_table(FFTViewer& v, NetClient* cli){
-    (void)cli;
-    std::lock_guard<std::mutex> lk(v.sig_lib_mtx);
+    std::string clicked_uid;   // 락 밖에서 sightings 요청
+    std::unique_lock<std::mutex> lk(v.sig_lib_mtx);
     if(v.sig_lib_emitters.empty()){
         ImGui::TextDisabled("(no emitters yet - waiting for Central data)");
         return;
@@ -114,17 +137,36 @@ void draw_emitter_table(FFTViewer& v, NetClient* cli){
     ImGui::TableSetupColumn("Last seen", ImGuiTableColumnFlags_WidthStretch, 0.25f);
     ImGui::TableHeadersRow();
 
-    // Build filtered + sorted view.
-    std::vector<int> rows;
+    // Build filtered + sorted view — 데이터 세대·검색어·정렬이 바뀔 때만 재구성.
+    static std::vector<int> rows;
+    static uint32_t    rows_gen = 0;
+    static std::string rows_q;
+    static int         rows_col = -2;
+    static bool        rows_asc = false;
+    static bool        rows_valid = false;
+    int  sort_col = -1;
+    bool sort_asc = false;
+    if(auto* sort = ImGui::TableGetSortSpecs()){
+        if(sort->SpecsCount > 0){
+            sort_col = sort->Specs[0].ColumnIndex;
+            sort_asc = sort->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+        }
+    }
+    if(!rows_valid || rows_gen != s_emitters_gen || rows_q != v.sig_lib_search ||
+       rows_col != sort_col || rows_asc != sort_asc){
+    rows_valid = true;
+    rows_gen = s_emitters_gen; rows_q = v.sig_lib_search;
+    rows_col = sort_col;       rows_asc = sort_asc;
+    rows.clear();
     rows.reserve(v.sig_lib_emitters.size());
     for(int i=0; i<(int)v.sig_lib_emitters.size(); i++){
         if(emitter_matches_filter(v, v.sig_lib_emitters[i]))
             rows.push_back(i);
     }
-    if(auto* sort = ImGui::TableGetSortSpecs()){
-        if(sort->SpecsCount > 0){
-            int col = sort->Specs[0].ColumnIndex;
-            bool asc = sort->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
+    {
+        if(sort_col >= 0){
+            int col = sort_col;
+            bool asc = sort_asc;
             auto& src = v.sig_lib_emitters;
             std::sort(rows.begin(), rows.end(), [&](int a, int b){
                 auto cmp3 = [](auto x, auto y){ return (x < y) ? -1 : (y < x) ? 1 : 0; };
@@ -140,18 +182,23 @@ void draw_emitter_table(FFTViewer& v, NetClient* cli){
             });
         }
     }
+    }
 
     for(int idx : rows){
+        if(idx < 0 || idx >= (int)v.sig_lib_emitters.size()) continue;
         const auto& e = v.sig_lib_emitters[idx];
         ImGui::TableNextRow();
         ImGui::TableSetColumnIndex(0);
         bool is_sel = (v.sig_lib_selected_uid == e.emitter_uid);
+        // 이름이 같거나 비어 있어도 행마다 ID 가 다르게 uid 로 스코프.
+        ImGui::PushID(e.emitter_uid, e.emitter_uid + strnlen(e.emitter_uid, EMITTER_UID_LEN));
         if(ImGui::Selectable(e.display_name, is_sel,
                              ImGuiSelectableFlags_SpanAllColumns)){
             v.sig_lib_selected_uid = e.emitter_uid;
-            // 새로 선택된 emitter의 sightings 받기.
-            if(cli) cli->cmd_sighting_list_req(e.emitter_uid, 0, MAX_SIGHTINGS_PER_PKT);
+            // 새로 선택된 emitter의 sightings 받기 (락 밖에서).
+            clicked_uid = v.sig_lib_selected_uid;
         }
+        ImGui::PopID();
         ImGui::TableSetColumnIndex(1);
         ImGui::Text("%.4f", e.freq_center_mhz);
         ImGui::TableSetColumnIndex(2);
@@ -162,10 +209,17 @@ void draw_emitter_table(FFTViewer& v, NetClient* cli){
         ImGui::TextUnformatted(fmt_ago(e.last_seen_utc).c_str());
     }
     ImGui::EndTable();
+    lk.unlock();
+    if(!clicked_uid.empty()) request_sightings(cli, clicked_uid, true);
 }
 
 void draw_detail_panel(FFTViewer& v, NetClient* cli){
-    std::lock_guard<std::mutex> lk(v.sig_lib_mtx);
+    // 네트워크 send 는 sig_lib_mtx 를 푼 뒤 한다 (recv 스레드가 같은 락을 쓴다).
+    bool             do_upsert = false;
+    PktEmitterUpsert up{};
+    std::string      del_uid, sight_uid, link_id;
+    int              link_act = -1;
+    std::unique_lock<std::mutex> lk(v.sig_lib_mtx);
     const PktEmitterEntry* sel = nullptr;
     for(auto& e : v.sig_lib_emitters){
         if(v.sig_lib_selected_uid == e.emitter_uid){ sel = &e; break; }
@@ -215,7 +269,6 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
                               ImVec2(-1, 80.f));
 
     if(ImGui::Button("Save changes") && cli){
-        PktEmitterUpsert up{};
         strncpy(up.emitter_uid,    sel->emitter_uid,    sizeof(up.emitter_uid)-1);
         strncpy(up.display_name,   name_buf,            sizeof(up.display_name)-1);
         up.freq_center_mhz    = sel->freq_center_mhz;
@@ -226,7 +279,7 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
         strncpy(up.tags_id,        tags_buf,            sizeof(up.tags_id)-1);
         strncpy(up.operator_notes, notes_buf,           sizeof(up.operator_notes)-1);
         // editor stamp = my_name (NetClient에서 채움)
-        cli->cmd_emitter_upsert(up);
+        do_upsert = true;
     }
     ImGui::SameLine();
     if(ImGui::Button("Delete emitter") && cli){
@@ -236,7 +289,7 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
                               ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoTitleBar)){
         ImGui::Text("Delete '%s'? Children sightings will be unlinked.", sel->display_name);
         if(ImGui::Button("Confirm delete", ImVec2(160, 0)) && cli){
-            cli->cmd_emitter_delete(sel->emitter_uid);
+            del_uid.assign(sel->emitter_uid, strnlen(sel->emitter_uid, EMITTER_UID_LEN));
             v.sig_lib_selected_uid.clear();
             ImGui::CloseCurrentPopup();
         }
@@ -255,7 +308,7 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
     if(v.sig_lib_sightings_filter_uid != sel->emitter_uid){
         // Cache mismatch — show hint until incoming list refreshes.
         ImGui::TextDisabled("(loading sightings...)");
-        if(cli) cli->cmd_sighting_list_req(sel->emitter_uid, 0, MAX_SIGHTINGS_PER_PKT);
+        sight_uid.assign(sel->emitter_uid, strnlen(sel->emitter_uid, EMITTER_UID_LEN));
     } else {
         ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY;
         if(ImGui::BeginTable("##sightings", 5, flags, ImVec2(-1, 200.f))){
@@ -280,27 +333,48 @@ void draw_detail_panel(FFTViewer& v, NetClient* cli){
                 ImGui::PopStyleColor();
                 ImGui::TableSetColumnIndex(4);
                 ImGui::PushID(s.sighting_id);
+                const std::string sid(s.sighting_id, strnlen(s.sighting_id, SIGHTING_ID_LEN));
                 if(s.match_status == 2 /*pending*/){
-                    if(ImGui::SmallButton("Confirm") && cli)
-                        cli->cmd_sighting_link(s.sighting_id, "", 0, nullptr);
+                    if(ImGui::SmallButton("Confirm") && cli){ link_id = sid; link_act = 0; }
                     ImGui::SameLine();
-                    if(ImGui::SmallButton("Reject") && cli)
-                        cli->cmd_sighting_link(s.sighting_id, "", 1, nullptr);
+                    if(ImGui::SmallButton("Reject") && cli){ link_id = sid; link_act = 1; }
                 } else {
-                    if(ImGui::SmallButton("Split") && cli)
-                        cli->cmd_sighting_link(s.sighting_id, "", 3, nullptr);
+                    if(ImGui::SmallButton("Split") && cli){ link_id = sid; link_act = 3; }
                 }
                 ImGui::PopID();
             }
             ImGui::EndTable();
         }
     }
+    lk.unlock();
+    if(!cli) return;
+    if(do_upsert)        cli->cmd_emitter_upsert(up);
+    if(!del_uid.empty()) cli->cmd_emitter_delete(del_uid.c_str());
+    if(!sight_uid.empty()) request_sightings(cli, sight_uid, false);
+    if(link_act >= 0)    cli->cmd_sighting_link(link_id.c_str(), "", (uint8_t)link_act, nullptr);
 }
 
 void merge_emitter_into_cache(FFTViewer& v,
                               const PktEmitterList& hdr,
                               const std::vector<PktEmitterEntry>& list){
     std::lock_guard<std::mutex> lk(v.sig_lib_mtx);
+    auto is_del_sig = [](const PktEmitterEntry& e){
+        return e.freq_center_mhz == 0.f && e.display_name[0] == 0
+            && e.sighting_count == 0 && e.first_seen_utc == 0;
+    };
+    // 자기 요청의 응답인가: offset 만 보면 Central 의 단건 upsert/delete 방송(offset 0, count 1)이
+    // offset-0 대기를 가로채 페이징이 첫 페이지에서 멈춘다. 페이지 응답은 count 가 항상
+    // min(MAX, total-offset) 이고, 단건 방송은 (전체가 1개가 아닌 한) 그 값과 다르다.
+    // 삭제 신호 단건은 total 이 1 이어도 응답이 아니다.
+    int expect = (int)hdr.total_count - (int)hdr.offset;
+    if(expect < 0) expect = 0;
+    if(expect > MAX_EMITTERS_PER_PKT) expect = MAX_EMITTERS_PER_PKT;
+    const bool is_reply = (int)hdr.offset == s_emitter_want_off &&
+                          (int)hdr.count == expect &&
+                          !(list.size() == 1 && is_del_sig(list[0]));
+    // 자기 offset-0 응답 = Central 의 최신 목록 첫 페이지 — 병합하지 않고 교체한다.
+    // (삭제 방송을 놓친 JOIN 이 지워진 emitter 를 재시작 전까지 들고 있지 않게.)
+    if(is_reply && hdr.offset == 0) v.sig_lib_emitters.clear();
     // 단건 또는 페이지 모두 처리: uid로 갱신/삽입.
     for(auto& ne : list){
         bool found = false;
@@ -316,8 +390,7 @@ void merge_emitter_into_cache(FFTViewer& v,
     // 단건 broadcast(EMITTER_LIST count=1)에서 freq=0 + name 빈 엔트리 = delete signal:
     // emitter_uid만 있고 다른 필드 비어있으면 (freq==0 && name[0]==0) 캐시에서 제거.
     for(auto& ne : list){
-        if(ne.freq_center_mhz == 0.f && ne.display_name[0] == 0
-           && ne.sighting_count == 0 && ne.first_seen_utc == 0){
+        if(is_del_sig(ne)){
             v.sig_lib_emitters.erase(
                 std::remove_if(v.sig_lib_emitters.begin(), v.sig_lib_emitters.end(),
                     [&](const PktEmitterEntry& x){
@@ -327,7 +400,24 @@ void merge_emitter_into_cache(FFTViewer& v,
                 v.sig_lib_emitters.end());
         }
     }
-    (void)hdr;
+    s_emitters_gen++;
+    // 페이지가 남았으면 다음 페이지 요청 예약 (draw_overlay 가 전송).
+    // Central 단건 broadcast 와 기다리던 offset 이 아닌 페이지는 이어받기에 쓰지 않는다.
+    if(is_reply){
+        s_emitter_want_off = -1;
+        if(hdr.count == MAX_EMITTERS_PER_PKT && (int)hdr.offset + (int)hdr.count < (int)hdr.total_count)
+            s_emitter_next_off = (int)hdr.offset + (int)hdr.count;
+    }
+}
+
+// 자기 요청 offset 을 기록한 뒤 전송 (sig_lib_mtx 는 기록 동안만, 전송은 락 밖).
+void request_emitters(FFTViewer& v, NetClient* cli, int off){
+    if(!cli) return;
+    {
+        std::lock_guard<std::mutex> lk(v.sig_lib_mtx);
+        s_emitter_want_off = off;
+    }
+    cli->cmd_emitter_list_req((uint16_t)off, MAX_EMITTERS_PER_PKT);
 }
 
 void merge_sighting_into_cache(FFTViewer& v,
@@ -338,6 +428,12 @@ void merge_sighting_into_cache(FFTViewer& v,
     char filter_buf[EMITTER_UID_LEN+1] = {};
     memcpy(filter_buf, hdr.emitter_uid_filter, EMITTER_UID_LEN);
     std::string new_filter = filter_buf;
+    // 선택이 바뀐 뒤 늦게 온 이전 emitter 의 뒷 페이지 — 현재 목록에 섞지 않는다.
+    if(v.sig_lib_sightings_filter_uid != new_filter && hdr.offset != 0) return;
+    if(hdr.count > 0 && (int)hdr.offset + (int)hdr.count < (int)hdr.total_count){
+        s_sight_next_off = (int)hdr.offset + (int)hdr.count;
+        s_sight_next_uid = new_filter;
+    }
     if(v.sig_lib_sightings_filter_uid != new_filter && hdr.offset == 0){
         v.sig_lib_sightings = list;
         v.sig_lib_sightings_filter_uid = new_filter;
@@ -380,7 +476,22 @@ void draw_overlay(FFTViewer& v, NetClient* cli){
     // 첫 진입 시 emitter 목록 요청.
     if(v.sig_lib_dirty){
         v.sig_lib_dirty = false;
-        if(cli) cli->cmd_emitter_list_req(0, MAX_EMITTERS_PER_PKT);
+        request_emitters(v, cli, 0);
+    }
+    // 남은 페이지 이어 받기 (MAX_*_PER_PKT 초과분).
+    {
+        int e_off = -1, s_off = -1;
+        std::string s_uid;
+        {
+            std::lock_guard<std::mutex> lk(v.sig_lib_mtx);
+            e_off = s_emitter_next_off; s_emitter_next_off = -1;
+            s_off = s_sight_next_off;   s_sight_next_off   = -1;
+            s_uid.swap(s_sight_next_uid);
+        }
+        if(e_off >= 0)
+            request_emitters(v, cli, e_off);
+        if(cli && s_off >= 0 && !s_uid.empty())
+            cli->cmd_sighting_list_req(s_uid.c_str(), (uint16_t)s_off, MAX_SIGHTINGS_PER_PKT);
     }
 
     ImGuiIO& io = ImGui::GetIO();
@@ -408,9 +519,9 @@ void draw_overlay(FFTViewer& v, NetClient* cli){
     ImGui::InputText("##search", v.sig_lib_search, sizeof(v.sig_lib_search));
     ImGui::SameLine();
     if(ImGui::Button("Refresh") && cli){
-        cli->cmd_emitter_list_req(0, MAX_EMITTERS_PER_PKT);
+        request_emitters(v, cli, 0);
         if(!v.sig_lib_selected_uid.empty())
-            cli->cmd_sighting_list_req(v.sig_lib_selected_uid.c_str(), 0, MAX_SIGHTINGS_PER_PKT);
+            request_sightings(cli, v.sig_lib_selected_uid, true);
     }
     ImGui::SameLine(); ImGui::TextDisabled("|");
     ImGui::SameLine();
