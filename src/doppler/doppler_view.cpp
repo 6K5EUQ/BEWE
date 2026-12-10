@@ -77,21 +77,59 @@ void cell_name(const char* s){
     if(ImGui::IsItemHovered()) ImGui::SetTooltip("%s", s);
 }
 
+// 마지막으로 받아 온 워커 스냅샷의 표식 (상태, 트랙 수). 워커는 g_tracks 를 바꾼 뒤에
+// 트랙 수·상태를 갱신하므로, 둘 중 하나가 바뀌었을 때만 복사하면 된다 — 매 프레임
+// 전 트랙(점 수천 개씩)을 깊은 복사하지 않는다. -1 = 다음 프레임에 반드시 받는다.
+int      g_snap_state = -1;
+uint32_t g_snap_n     = 0;
+
+// 결과를 내려놓고 새 스캔을 받을 준비. 트랙 id 는 스캔마다 0..n 으로 다시 매겨지므로
+// 옛 선택·후보를 남기면 새 트랙에 옛 위성 후보가 붙는다.
+void reset_results(){
+    g_sel_track = -1; g_sel.clear();
+    g_have_match = false; g_match_of = 0xFFFFFFFFu;
+    g_tracks.clear(); g_top_name.clear();
+    g_auto_selected = false;
+    g_snap_state = -1;
+}
+
 void refresh_from_worker(){
-    std::vector<Doppler::Candidate> t;
-    if(DopplerScan::results(t)){
-        g_tracks = std::move(t);
-        // 오버레이 라벨 캐시 갱신. 위성으로 판정된 트랙만 이름을 붙인다.
-        g_top_name.assign(g_tracks.size(), std::string());
-        for(size_t i = 0; i < g_tracks.size(); i++)
-            if(g_tracks[i].score > 0.0f)
-                DopplerScan::top_name_of(g_tracks[i].id, g_top_name[i]);
+    const DopplerScan::Status st = DopplerScan::status();
+    if((int)st.st != g_snap_state || st.n_tracks != g_snap_n){
+        g_snap_state = (int)st.st; g_snap_n = st.n_tracks;
+        std::vector<Doppler::Candidate> t;
+        if(DopplerScan::results(t)){
+            // 선택은 인덱스가 아니라 트랙 id 로 이어 간다 — 최종 스냅샷은 중복제거로
+            // 벡터가 압축돼 같은 인덱스가 다른 트랙을 가리킬 수 있다.
+            const bool had_sel = (g_sel_track >= 0 && g_sel_track < (int)g_tracks.size());
+            const uint32_t sel_id = had_sel ? g_tracks[g_sel_track].id : 0xFFFFFFFFu;
+            g_tracks = std::move(t);
+            if(had_sel){
+                g_sel_track = -1;
+                for(size_t i = 0; i < g_tracks.size(); i++)
+                    if(g_tracks[i].id == sel_id){ g_sel_track = (int)i; break; }
+                if(g_sel_track < 0){ g_sel.clear(); g_auto_selected = false; }
+            }
+            // 매칭은 트랙보다 늦게 채워진다 — 새 스냅샷마다 후보를 다시 받는다.
+            g_have_match = false; g_match_of = 0xFFFFFFFFu;
+            // 오버레이 라벨 캐시 갱신. 위성으로 판정된 트랙만 이름을 붙인다.
+            g_top_name.assign(g_tracks.size(), std::string());
+            for(size_t i = 0; i < g_tracks.size(); i++)
+                if(g_tracks[i].score > 0.0f)
+                    DopplerScan::top_name_of(g_tracks[i].id, g_top_name[i]);
+        } else if(!g_tracks.empty()){
+            // 워커가 비었다 = 새 스캔이 시작됐거나 닫혔다. 옛 표를 붙들고 있으면
+            // 새 스캔의 같은 id 트랙에 옛 선택이 옮겨 붙는다.
+            reset_results();
+            g_snap_state = (int)st.st; g_snap_n = st.n_tracks;
+        }
     }
     if(g_sel_track >= 0 && g_sel_track < (int)g_tracks.size()){
         const uint32_t id = g_tracks[g_sel_track].id;
         if(id != g_match_of){
             g_have_match = DopplerScan::match_of(id, g_match);
-            g_match_of = id;
+            // 아직 매칭 전이면 기록하지 않는다 — 다음 프레임에 다시 묻는다.
+            if(g_have_match) g_match_of = id;
         }
     }
 }
@@ -186,12 +224,9 @@ static void claim(const HistReader& R){
     g_owner_rows = R.is_open() ? R.num_rows() : 0;
 }
 static void wipe(){
-    g_sel_track = -1; g_sel.clear();
-    g_have_match = false; g_match_of = 0xFFFFFFFFu;
-    g_tracks.clear(); g_top_name.clear();
+    reset_results();
     g_want_tle.clear(); g_want_since = 0.0;
     g_pending_scan = false;
-    g_auto_selected = false;
 }
 
 // HIST 파일을 열면 **언제나** 이전 분석을 버린다. 같은 파일을 다시 열어도 마찬가지다 —
@@ -300,7 +335,7 @@ float draw_panel(const HistReader& R, float h){
                 for(int k = 0; k < 3; k++)
                     if(ImGui::Selectable(SENS[k], (int)g_sens == k)){
                         g_sens = (Doppler::Sensitivity)k;
-                        g_auto_selected = false;
+                        reset_results();
                         Doppler::ExtractParams P; P.apply(g_sens);
                         DopplerScan::start_full(R, P, g_mp, tle_dir());
                     }
@@ -309,12 +344,12 @@ float draw_panel(const HistReader& R, float h){
             ImGui::SameLine(availW - bw - bb - rmargin - 8.0f);
             // 새 결과가 나오면 자동선택을 한 번 다시 허용한다.
             if(ImGui::Button("BURST")){
-                g_auto_selected = false;
+                reset_results();
                 DopplerScan::start_burst(R, g_mp, tle_dir(), g_sens);
             }
             ImGui::SameLine(availW - bw - rmargin);
             if(ImGui::Button(rl)){
-                g_auto_selected = false;
+                reset_results();
                 Doppler::ExtractParams P; P.apply(g_sens);
                 DopplerScan::start_full(R, P, g_mp, tle_dir());
             }

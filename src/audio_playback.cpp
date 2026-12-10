@@ -95,6 +95,18 @@ bool AudioPlayback::start(const std::string& path, uint32_t out_sr, double offse
             return false;
         };
 
+        // EOF: ring 에 남은 꼬리(최대 ~0.5 s)를 mix 가 다 빼갈 때까지 active 유지.
+        // mix 가 안 돌면 영영 안 비므로 (일시정지 제외) 2 s 상한.
+        auto drain_ring = [&](){
+            int waited_ms = 0;
+            while(!stop_req_.load(std::memory_order_relaxed)
+                  && rd_.load(std::memory_order_acquire) != wr_.load(std::memory_order_relaxed)
+                  && waited_ms < 2000){
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                if(!paused_.load(std::memory_order_relaxed)) waited_ms += 5;
+            }
+        };
+
         if(!read_next_input_frame(cur_L, cur_R)){
             fclose(f);
             active_.store(false, std::memory_order_release);
@@ -108,6 +120,7 @@ bool AudioPlayback::start(const std::string& path, uint32_t out_sr, double offse
                 prev_R = cur_R;
                 if(!read_next_input_frame(cur_L, cur_R)){
                     fclose(f);
+                    drain_ring();
                     active_.store(false, std::memory_order_release);
                     return;
                 }

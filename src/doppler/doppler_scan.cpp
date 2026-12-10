@@ -83,15 +83,21 @@ void run_job(HistReader reader, Doppler::ExtractParams P, DopplerMatch::Params M
         if(g_cancel){ err = "cancelled"; break; }
 
         // ── 버스트 2차 패스 ─────────────────────────────────────────────
-        // 두 패스는 임계(thr_relax_db)가 달라 보정을 공유할 수 없다 — 프리셋마다
-        // 다시 잰다. 합친 뒤 아래 적합·매칭·중복제거를 **한 번에** 태우므로, 두
-        // 패스가 같은 신호를 잡으면 NORAD+시간겹침 규칙이 알아서 하나로 줄인다.
+        // 보정은 thr_relax_db / dc_mask_bins / edge_frac 만 읽고, burst_preset 은
+        // 민감도(P.sens)를 그대로 물려받아 이 셋이 1차와 같다 — 같으면 1차 보정을
+        // 재사용한다 (같은 행을 또 훑을 이유가 없다). 합친 뒤 아래 적합·매칭·중복제거를
+        // **한 번에** 태우므로, 두 패스가 같은 신호를 잡으면 NORAD+시간겹침 규칙이
+        // 알아서 하나로 줄인다.
         if(both_passes && !refine){
             set_stage("burst");
             const Doppler::ExtractParams BP = burst_preset(P);
             Doppler::Calib BC;
             std::vector<Doppler::Candidate> btracks;
-            if(Doppler::calibrate(reader, BP, BC, progress, cancelled) && !g_cancel){
+            const bool same_calib = BP.thr_relax_db == P.thr_relax_db
+                                 && BP.dc_mask_bins == P.dc_mask_bins
+                                 && BP.edge_frac    == P.edge_frac;
+            if(same_calib) BC = C;
+            if((same_calib || Doppler::calibrate(reader, BP, BC, progress, cancelled)) && !g_cancel){
                 Doppler::ExtractStats bst;
                 Doppler::extract_tracks(reader, BP, BC, btracks, bst, progress, cancelled);
                 for(auto& t : btracks) tracks.push_back(std::move(t));
@@ -102,12 +108,13 @@ void run_job(HistReader reader, Doppler::ExtractParams P, DopplerMatch::Params M
         // 적합 + 점수. 통과 못한 트랙도 남긴다 — reject_reason 을 UI 가 보여준다.
         set_stage("fit");
         const double cf = (double)reader.hdr().center_freq_hz;
-        for(size_t i = 0; i < tracks.size(); i++){
+        for(size_t i = 0; i < tracks.size() && !g_cancel; i++){
             tracks[i].id = (uint32_t)i;
             Doppler::fit_scurve(tracks[i].pts, cf, reader.bin_hz(),
                                 reader.hdr().row_rate_hz, tracks[i].fit);
             Doppler::score_candidate(tracks[i], tracks[i].reject_reason, P.sens);
         }
+        if(g_cancel){ err = "cancelled"; break; }   // 반쯤 적합된 트랙은 내지 않는다
         {
             std::lock_guard<std::mutex> lk(g_mtx);
             g_tracks = tracks;

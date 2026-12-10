@@ -58,6 +58,14 @@ void bewe_log(const char* fmt, ...){
 // Open flag for the band category management modal (toggled from band Add/Edit modal).
 bool g_band_cat_modal_open = false;
 
+// JOIN: 내가 채널 범위를 마지막으로 보낸 시각 (ms) — CH_SYNC 의 채널 교체 감지에서
+// 내 이동/리사이즈를 제외한다. 렌더 스레드가 쓰고 recv 스레드가 읽는다.
+static std::atomic<int64_t> g_my_range_edit_ms[MAX_CHANNELS];
+static int64_t steady_ms_now(){
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // 메인창(##main) 위에 얹힌 별도 ImGui 창(MSN 모달·서브모달·팝업 등)이 마우스를
 // 먹고 있는가. 메인페이지의 직접 좌표 검사 입력 경로들이 이걸 보고 스스로 물러난다.
 bool FFTViewer::float_win_capturing_mouse(){
@@ -202,6 +210,7 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
                 //  로 새 폭을 보내고 HOST 가 det_s/det_e 갱신 + 기준선 재수집을 수행한다.)
                 // JOIN: send new range to HOST (복조 재시작은 HOST 가 한다)
                 if(net_cli) net_cli->cmd_update_ch_range(i, channels[i].s, channels[i].e);
+                g_my_range_edit_ms[i].store(steady_ms_now(), std::memory_order_relaxed);
             }
         }
         return;
@@ -232,6 +241,7 @@ void FFTViewer::handle_channel_interactions(float gx, float gw, float gy, float 
                     any_moved = true;
                     // JOIN: send new range to HOST (복조 재시작은 HOST 가 한다)
                     if(net_cli) net_cli->cmd_update_ch_range(i, channels[i].s, channels[i].e);
+                    g_my_range_edit_ms[i].store(steady_ms_now(), std::memory_order_relaxed);
                 }
             }
         }
@@ -1756,6 +1766,8 @@ void FFTViewer::draw_waterfall_area(ImDrawList* dl, float full_x, float full_y, 
                 int disp_idx=tm_active.load()?tm_display_fft_idx:current_fft_idx;
                 region.fft_top=disp_idx-(int)(ry0-gy);
                 region.fft_bot=disp_idx-(int)(ry1-gy);
+                if(region.fft_top<0) region.fft_top=0;   // 데이터 없는 아래쪽 행 → 음수 slot 방지
+                if(region.fft_bot<0) region.fft_bot=0;
                 // wall_time_ms 기반 타임스탬프 (JOIN 포함 정확한 시간, ms 정밀도)
                 {
                     int64_t wt_top_ms = fft_idx_to_wall_time_ms(region.fft_top);
@@ -1944,7 +1956,7 @@ void FFTViewer::draw_waterfall_area(ImDrawList* dl, float full_x, float full_y, 
         // 커서 y → fft_idx → wall-clock ms (HIST hover와 동일 포맷)
         int hov_disp_idx = tm_active.load() ? tm_display_fft_idx : current_fft_idx;
         int hov_fft_idx = hov_disp_idx - (int)(mm.y - gy);
-        int64_t wt_ms = fft_idx_to_wall_time_ms(hov_fft_idx);
+        int64_t wt_ms = hov_fft_idx>=0 ? fft_idx_to_wall_time_ms(hov_fft_idx) : 0;
         if(wt_ms <= 0){
             float rps = (float)header.sample_rate / (float)fft_input_size / (float)time_average;
             if(rps <= 0) rps = 37.5f;
@@ -2076,6 +2088,9 @@ static const char* draw_chat_cmd_popup(const char* buf, int& sel,
 // S키로 STATUS 를 처음 열 때의 폭(px). 채널 행에 든 위젯 폭이 창 크기와 무관하게
 // 고정이라 비율이 아니라 픽셀로 잡는다. 이후 세로 구분선을 끌면 그 값이 우선한다.
 static constexpr float STATUS_DEFAULT_W_PX = 462.0f;
+
+// Save DB / 미션 Upload 워커 스레드 수 — mission_view.cpp 도 같이 센다 (종료 시 net_cli delete 전 대기)
+std::atomic<int> g_db_save_busy{0};
 
 // ─────────────────────────────────────────────────────────────────────────────
 void run_streaming_viewer(){
@@ -2324,11 +2339,16 @@ void run_streaming_viewer(){
     }
 
     static std::atomic<bool> reconn_busy{false};
+    static std::atomic<int>& db_save_busy = g_db_save_busy;   // Save DB 업로드 스레드 수 (종료 시 net_cli delete 전 대기)
+    static std::atomic<int>  iq_writer_busy{0}; // region IQ write 스레드 수 (종료 시 v 해제 전 대기)
     // 함수 레벨 파일 목록 (스코프 공유 필요)
     // Record 탭: 세션 중 실시간 녹음 (record/iq, record/audio)
     static std::vector<std::string> rec_iq_files;
     static std::vector<std::string> rec_audio_files;
     static std::atomic<bool> g_arch_rescan{false}; // 파일 목록 강제 재스캔 플래그 (thread-safe)
+    // recv 스레드가 받은 TLE 파일명 → UI 스레드가 DopplerView/sat_view 에 반영 (둘 다 UI 전용 상태)
+    static std::mutex tle_arr_mtx;
+    static std::vector<std::string> tle_arr_q;
     {
     FFTViewer v;
     extern FFTViewer* g_log_viewer;
@@ -3171,9 +3191,27 @@ void run_streaming_viewer(){
                 if(v.ch_pending_create[i] && !now_active) continue;
                 if(now_active) v.ch_pending_create[i] = false;
 
+                // active->active 인데 다른 채널로 바뀐 경우 감지 (Central 데이터 큐가
+                // 삭제 sync 를 버리면 삭제+재생성이 active->active 로 보인다):
+                // owner 가 바뀌었거나, 내가 방금 옮긴 게 아닌데 범위가 이전과 겹치지 않음.
+                bool dragging = v.channels[i].move_drag || v.channels[i].resize_drag;
+                bool replaced = false;
+                if(was_active && now_active && !dragging){
+                    // 로컬 생성 직후엔 owner 가 비어 있다 — 첫 sync 를 교체로 보지 않는다
+                    bool owner_chg = v.channels[i].owner[0] &&
+                        strncmp(v.channels[i].owner, sync.ch[i].owner_name, 31) != 0;
+                    float olo = std::min(v.channels[i].s, v.channels[i].e);
+                    float ohi = std::max(v.channels[i].s, v.channels[i].e);
+                    float nlo = std::min(sync.ch[i].s, sync.ch[i].e);
+                    float nhi = std::max(sync.ch[i].s, sync.ch[i].e);
+                    int64_t my_t = g_my_range_edit_ms[i].load(std::memory_order_relaxed);
+                    bool my_edit = my_t > 0 && (steady_ms_now() - my_t) < 3000;
+                    bool jumped = !my_edit && (nhi < olo || nlo > ohi);
+                    replaced = owner_chg || jumped;
+                }
+
                 v.channels[i].filter_active = now_active;
                 // 드래그 중인 채널은 s/e를 덮어쓰지 않음 (덜덜 떨림 방지)
-                bool dragging = v.channels[i].move_drag || v.channels[i].resize_drag;
                 if(!dragging){
                     v.channels[i].s   = sync.ch[i].s;
                     v.channels[i].e   = sync.ch[i].e;
@@ -3231,6 +3269,17 @@ void run_streaming_viewer(){
                     cli->audio[i].clear();
                     v.ch_created_by_me[i] = false;
                     v.local_ch_out[i] = 1;
+                    v.auto_df_on[i] = false; v.auto_df_last_t[i] = 0.f;
+                    if(v.selected_ch==i) v.selected_ch=-1;
+                }
+                if(replaced){
+                    // 삭제와 같은 정리 (선택·자동 DF) + 남이 새로 만든 채널과 같은 초기 상태 (Mute)
+                    v.auto_df_on[i] = false; v.auto_df_last_t[i] = 0.f;
+                    if(v.selected_ch==i){ v.channels[i].selected=false; v.selected_ch=-1; }
+                    cli->audio[i].clear();
+                    v.ch_created_by_me[i] = false;
+                    v.local_ch_out[i] = 3;
+                    cli->cmd_toggle_recv(i, false);
                 }
             }
         };
@@ -3354,6 +3403,9 @@ void run_streaming_viewer(){
             strncpy(wev.label, ev.label, 31);
             std::lock_guard<std::mutex> lk(v.wf_events_mtx);
             v.wf_events.push_back(wev);
+            int cutoff=v.current_fft_idx-MAX_FFTS_MEMORY;
+            v.wf_events.erase(std::remove_if(v.wf_events.begin(),v.wf_events.end(),
+                [&](const FFTViewer::WfEvent& e){ return e.fft_idx<cutoff; }),v.wf_events.end());
         };
 
         // 파일 수신 메타/진행/완료 콜백
@@ -3533,6 +3585,7 @@ void run_streaming_viewer(){
             std::condition_variable cv;
             std::thread     thr;
             std::atomic<bool> done_flag{false};
+            std::atomic<bool> failed{false};   // fopen 실패 → DATA 청크 버림
             uint64_t        xfer_done = 0;
         };
         static std::unordered_map<uint32_t, std::shared_ptr<IqWriteCtx>> s_iq_ctx;
@@ -3584,11 +3637,22 @@ void run_streaming_viewer(){
                 ctx->sr = sample_rate;
                 s_iq_ctx[req_id] = ctx;
                 // write 스레드 시작
+                iq_writer_busy.fetch_add(1);
                 ctx->thr = std::thread([ctx, req_id, fn, save_path, filesize, &v, &rec_iq_files](){
+                    // 모든 return 경로에서 카운트 해제 (v 를 마지막으로 쓴 뒤)
+                    struct BusyDec { ~BusyDec(){ iq_writer_busy.fetch_sub(1); } } busy_dec;
                     FILE* fp = fopen(save_path.c_str(), "wb");
                     if(!fp){
                         bewe_log_push(0,"[JOIN] IQ write thread: fopen failed '%s' errno=%d\n",
                                save_path.c_str(), errno);
+                        ctx->failed.store(true);
+                        { std::lock_guard<std::mutex> lk(ctx->mtx); ctx->write_queue.clear(); }
+                        std::lock_guard<std::mutex> lk(v.rec_entries_mtx);
+                        for(auto& e : v.rec_entries)
+                            if(e.is_region && !e.finished && e.filename == fn){
+                                e.req_state = FFTViewer::RecEntry::REQ_DENIED;
+                                e.req_deny_timer = 5.f; break;
+                            }
                         return;
                     }
                     uint64_t written = 0;
@@ -3626,8 +3690,8 @@ void run_streaming_viewer(){
                     fflush(fp);
                     fclose(fp);
                     bewe_log_push(0,"[JOIN] IQ write done: %s (%.1fMB written)\n", fn.c_str(), written/1048576.0);
-                    // 빈 파일이면 디스크에서 삭제하고 [Done] 표시 안 함
-                    if(written == 0){
+                    // 빈 파일 또는 연결 끊김으로 중단된 전송이면 디스크에서 삭제하고 [Done] 표시 안 함
+                    if(written == 0 || ctx->failed.load()){
                         remove(save_path.c_str());
                         remove(SigMF::sidecar_path(save_path).c_str());
                         bewe_log_push(0,"[JOIN] IQ write: EMPTY file removed '%s'\n", save_path.c_str());
@@ -3700,6 +3764,14 @@ void run_streaming_viewer(){
                     e.req_sr = sample_rate;
                     v.rec_entries.push_back(e);
                 }
+                // write 스레드의 fopen 실패가 위 갱신보다 먼저 끝났으면 여기서 표시
+                if(ctx->failed.load()){
+                    for(auto& e : v.rec_entries)
+                        if(e.is_region && !e.finished && e.filename == fn){
+                            e.req_state = FFTViewer::RecEntry::REQ_DENIED;
+                            e.req_deny_timer = 5.f; break;
+                        }
+                }
             } else if(seq == 0xFFFFFFFFu){
                 // END: write 스레드에 종료 신호
                 bewe_log_push(2,"[JOIN] IQ_CHUNK END: req_id=%u file='%s'\n", req_id, fn.c_str());
@@ -3715,7 +3787,9 @@ void run_streaming_viewer(){
             } else {
                 // DATA: write 큐에 push (recv 스레드 비블로킹)
                 auto it = s_iq_ctx.find(req_id);
-                if(it != s_iq_ctx.end() && data && data_len > 0){
+                if(it != s_iq_ctx.end() && it->second->failed.load()){
+                    // fopen 실패한 전송 — 메모리에 쌓지 않고 버린다
+                } else if(it != s_iq_ctx.end() && data && data_len > 0){
                     std::vector<uint8_t> chunk(data, data + data_len);
                     {
                         std::lock_guard<std::mutex> lk(it->second->mtx);
@@ -3803,6 +3877,11 @@ void run_streaming_viewer(){
                 if(db_dl_active.count(key) && db_dl_active[key].fp) fclose(db_dl_active[key].fp);
                 dl.fp = fopen(dl.path.c_str(), "wb");
                 dl.recv = 0;
+                if(!dl.fp){
+                    db_dl_active.erase(key);
+                    bewe_log_push(0,"[DB] Download failed: cannot open %s (errno=%d)\n", dl.path.c_str(), errno);
+                    return;
+                }
                 db_dl_active[key] = dl;
                 bewe_log_push(2,"[DB] Download start: %s (%.1fMB)\n", d->filename, d->total_bytes/1048576.0);
                 // 진행률 표시용 file_xfers 등록
@@ -3832,10 +3911,9 @@ void run_streaming_viewer(){
                 std::string done_path = it->second.path;
                 db_dl_active.erase(it);
                 bewe_log_push(2,"[DB] Download done: %s\n", done_path.c_str());
-                DopplerView::note_tle_arrived(std::string(d->filename));
+                { std::lock_guard<std::mutex> tlk(tle_arr_mtx); tle_arr_q.emplace_back(d->filename); }
                 if(strncmp(d->filename, "all_", 4) == 0 || strncmp(d->filename, "leo_", 4) == 0)
                     TleCache::note_arrived(d->filename);
-                if(strncmp(d->filename, "all_", 4) == 0) sat_view_reload();
                 // 완료 표시
                 {
                     std::lock_guard<std::mutex> lk(v.file_xfer_mtx);
@@ -3851,6 +3929,35 @@ void run_streaming_viewer(){
                 // 캐시 무효화: 다운로드 진행중 stat()으로 캐싱된 작은 size 폐기
                 g_arch_rescan.store(true);
             }
+        };
+
+        // 연결 끊김 (recv 스레드에서 1회): 진행 중이던 region IQ / DB 다운로드를 실패로 정리.
+        // s_iq_ctx / db_dl_active 는 recv 스레드 콜백 전용이라 별도 락 불필요.
+        cli->on_disconnected = [&v](){
+            bewe_modules_link_lost(v);
+            for(auto& kv : s_iq_ctx){
+                kv.second->failed.store(true);
+                {
+                    std::lock_guard<std::mutex> lk(kv.second->mtx);
+                    kv.second->done_flag.store(true);
+                }
+                kv.second->cv.notify_all();
+            }
+            s_iq_ctx.clear();
+            if(db_dl_active.empty()) return;
+            std::lock_guard<std::mutex> lk(v.file_xfer_mtx);
+            for(auto& kv : db_dl_active){
+                if(kv.second.fp){ fclose(kv.second.fp); kv.second.fp = nullptr; }
+                if(!kv.second.path.empty()) unlink(kv.second.path.c_str());
+                v.file_xfers.erase(
+                    std::remove_if(v.file_xfers.begin(), v.file_xfers.end(),
+                        [&kv](const FFTViewer::FileXfer& x){
+                            return x.filename == kv.first && !x.finished
+                                && x.dir == FFTViewer::FileXfer::DIR_DOWNLOAD;
+                        }),
+                    v.file_xfers.end());
+            }
+            db_dl_active.clear();
         };
 
         // JOIN: 수신 파일 저장 경로 결정 (region IQ 요청 결과 → record/iq)
@@ -4153,6 +4260,16 @@ void run_streaming_viewer(){
     while(!glfwWindowShouldClose(win)){
         // SIGINT/SIGTERM 받으면 윈도우 닫기 트리거 → 루프 탈출 후 cleanup 경로 거침
         if(g_signal_shutdown.load()) glfwSetWindowShouldClose(win, GLFW_TRUE);
+        {   // recv 스레드가 넘긴 TLE 도착 처리
+            std::vector<std::string> arr;
+            { std::lock_guard<std::mutex> tlk(tle_arr_mtx); arr.swap(tle_arr_q); }
+            bool reload=false;
+            for(auto& fn : arr){
+                DopplerView::note_tle_arrived(fn);
+                if(strncmp(fn.c_str(), "all_", 4) == 0) reload=true;
+            }
+            if(reload) sat_view_reload();
+        }
         {   // TLE 수신 완료 알림 (채팅 한 줄)
             std::string tdone = TleCache::poll_done();
             if(!tdone.empty() && v.net_cli){
@@ -4511,6 +4628,8 @@ void run_streaming_viewer(){
                         // fft_idx_to_wall_time_ms()으로 정확히 계산됨 (절대 wall_time_ms, ms 정밀도)
                         // HOST/JOIN 워터폴 동일 → 같은 시간 = 같은 데이터
                         {
+                            if(v.region.fft_top<0) v.region.fft_top=0;
+                            if(v.region.fft_bot<0) v.region.fft_bot=0;
                             int64_t wt_top_ms = v.fft_idx_to_wall_time_ms(v.region.fft_top);
                             int64_t wt_bot_ms = v.fft_idx_to_wall_time_ms(v.region.fft_bot);
                             if(wt_top_ms > 0 && wt_bot_ms > 0){
@@ -4622,6 +4741,11 @@ void run_streaming_viewer(){
                         }
                     }
                     if(v.net_cli) v.net_cli->cmd_delete_ch(sci);
+                    v.channels[sci].reset_slot();
+                    if(v.net_cli) v.net_cli->audio[sci].clear();
+                    v.local_ch_out[sci]=1;
+                    v.ch_created_by_me[sci] = false; v.ch_pending_create[sci] = false;
+                    v.auto_df_on[sci] = false; v.auto_df_last_t[sci] = 0.f;
                     v.selected_ch=-1;
                 } else if(file_ctx.selected && file_ctx.type == FileCtxMenu::FT_DB){
                     // DB 파일: cmd_db_delete (Central에서 처리)
@@ -4911,6 +5035,7 @@ void run_streaming_viewer(){
                            : (v.hw.type == HWType::KRAKEN);
             static bool  gpend_on  = false;
             static float gpend_db  = 0.f;
+            static float gdrag_sent = 0.f, gdrag_last = 0.f; // 드래그 중 송신은 스텝 단위로만
             auto krk_snap=[&](float db)->float{
                 return HWConfig::rtl_gain_tenths_at(
                            HWConfig::rtl_gain_index((int)(db*10.f+0.5f))) / 10.0f;
@@ -4950,7 +5075,16 @@ void run_streaming_viewer(){
                 float ng=GMIN+((mx-gsp.x)/GW)*GRNG;
                 ng=ng<GMIN?GMIN:ng>GMAX?GMAX:ng;
                 if(krk){ gpend_db=krk_snap(ng); gpend_on=true; }
-                else if(v.net_cli){ v.gain_db=ng; v.net_cli->cmd_set_gain(ng); }
+                else if(v.net_cli){
+                    v.gain_db=ng; gdrag_last=ng;
+                    float gstep=(v.hw.type==HWType::RTLSDR)?0.5f:1.0f;
+                    if(ImGui::IsItemActivated() || fabsf(ng-gdrag_sent)>=gstep){
+                        gdrag_sent=ng; v.net_cli->cmd_set_gain(ng);
+                    }
+                }
+            }
+            if(!krk && v.net_cli && ImGui::IsItemDeactivated() && gdrag_last!=gdrag_sent){
+                gdrag_sent=gdrag_last; v.gain_db=gdrag_last; v.net_cli->cmd_set_gain(gdrag_last);
             }
             if(krk && gpend_on && ImGui::IsItemDeactivated()){
                 gpend_on=false;
@@ -5019,8 +5153,14 @@ void run_streaming_viewer(){
                 if(wheel!=0.0f) apply_thr(thr_db+(wheel>0?STEP:-STEP));
             }
             if(ImGui::IsItemActive()){
+                // 드래그 중엔 1 dB 단위로 값이 바뀔 때만 송신 (HOST 가 매번 CH_SYNC 를 뿌린다)
+                static float sq_drag_sent = 0.f;
                 float mx=ImGui::GetIO().MousePos.x;
-                apply_thr(DB_MIN+((mx-sp.x)/SLIDER_W)*DB_RNG);
+                float nthr=roundf(DB_MIN+((mx-sp.x)/SLIDER_W)*DB_RNG);
+                nthr=nthr<DB_MIN?DB_MIN:nthr>DB_MAX?DB_MAX:nthr;
+                if(ImGui::IsItemActivated() || nthr!=sq_drag_sent){
+                    sq_drag_sent=nthr; apply_thr(nthr);
+                }
             }
             ImGui::SetCursorScreenPos(ImVec2(sp.x+SLIDER_W+6,ImGui::GetCursorScreenPos().y));
             if(v.sel_snr_ok){
@@ -5100,6 +5240,7 @@ void run_streaming_viewer(){
             if(self != 4 && v.sig_lib_panel_open) return true;
             if(self != 5 && v.mission_modal_open) return true;
             if(self != 6 && v.demod_panel_open) return true;
+            if(self != 7 && v.df_panel_open) return true;
             return false;
         };
         auto try_toggle = [&](int self, bool& flag){
@@ -5110,7 +5251,7 @@ void run_streaming_viewer(){
 
         // viewer(SA/HIST/SIG_LIB)가 떠 있으면 글로벌 토글 핫키 중 L/M/B 는 무시.
         // E(SA) / H(HIST) 는 자기 자신 토글이므로 viewer 위에서도 켜기/끄기 가능.
-        bool viewer_open_blocking = v.eid_panel_open || v.lwf_modal_open || v.sig_lib_panel_open;
+        bool viewer_open_blocking = v.eid_panel_open || v.lwf_modal_open || v.sig_lib_panel_open || v.df_panel_open;
 
         // ── SA (Signal Analysis) 토글 — E 키 (viewer 위에서도 토글 가능) ──
         if(ImGui::IsKeyPressed(ImGuiKey_E, false) && !io.WantTextInput
@@ -5915,6 +6056,10 @@ void run_streaming_viewer(){
                     ImGui::Spacing();
 
                     // ── Record ───────────────────────────────────────────
+                    // 채널 삭제·SA 열기는 rec_entries_mtx 를 풀고 나서 (stop_join_audio_rec 이
+                    // 같은 mutex 를 잡고, eid/sa cleanup 은 스레드 join 으로 오래 걸린다)
+                    int rec_del_ci = -1;
+                    std::string rec_open_sa_path;
                     {
                         std::lock_guard<std::mutex> lk(v.rec_entries_mtx);
 
@@ -6013,12 +6158,7 @@ void run_streaming_viewer(){
                                                     ImGui::EndPopup();
                                                 }
                                                 if(ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !re.path.empty()){
-                                                    v.eid_panel_open=true; v.eid_view_mode=1;
-                                                    v.audio_play_stop(); v.eid_audio_cursor_sample=0;
-                                                    v.eid_cleanup(); v.eid_start(re.path);
-                                                    v.sa_cleanup(); v.sa_mode=false;
-                                                    v.sa_view_x0=0.f; v.sa_view_x1=1.f; v.sa_view_y0=0.f; v.sa_view_y1=1.f;
-                                                    v.sa_start(re.path);
+                                                    rec_open_sa_path = re.path;
                                                 }
                                                 if(!szstr.empty()){
                                                     float tw_r = ImGui::CalcTextSize(szstr.c_str()).x;
@@ -6079,11 +6219,7 @@ void run_streaming_viewer(){
                                                     // 더블클릭: IQ 녹음 중지 + 채널 삭제
                                                     if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)){
                                                         if(re.ch_idx>=0){
-                                                            int ci=re.ch_idx;
-                                                            if(v.channels[ci].audio_rec_on.load()) v.stop_join_audio_rec(ci);
-                                                            if(v.net_cli) v.net_cli->cmd_delete_ch(ci);
-                                                            v.channels[ci].reset_slot();
-                                                            if(v.selected_ch==ci) v.selected_ch=-1;
+                                                            rec_del_ci = re.ch_idx; // rec_entries_mtx 밖에서 처리
                                                         }
                                                     }
                                                 }
@@ -6139,12 +6275,7 @@ void run_streaming_viewer(){
                                                     ImGui::EndPopup();
                                                 }
                                                 if(ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !re.path.empty()){
-                                                    v.eid_panel_open=true; v.eid_view_mode=1;
-                                                    v.audio_play_stop(); v.eid_audio_cursor_sample=0;
-                                                    v.eid_cleanup(); v.eid_start(re.path);
-                                                    v.sa_cleanup(); v.sa_mode=false;
-                                                    v.sa_view_x0=0.f; v.sa_view_x1=1.f; v.sa_view_y0=0.f; v.sa_view_y1=1.f;
-                                                    v.sa_start(re.path);
+                                                    rec_open_sa_path = re.path;
                                                 }
                                                 if(!sz_s.empty()){
                                                     float tw=ImGui::CalcTextSize(sz_s.c_str()).x;
@@ -6267,12 +6398,7 @@ void run_streaming_viewer(){
                                                 ImGui::EndPopup();
                                             }
                                             if(ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !re.path.empty()){
-                                                v.eid_panel_open=true; v.eid_view_mode=1;
-                                                v.audio_play_stop(); v.eid_audio_cursor_sample=0;
-                                                v.eid_cleanup(); v.eid_start(re.path);
-                                                v.sa_cleanup(); v.sa_mode=false;
-                                                v.sa_view_x0=0.f; v.sa_view_x1=1.f; v.sa_view_y0=0.f; v.sa_view_y1=1.f;
-                                                v.sa_start(re.path);
+                                                rec_open_sa_path = re.path;
                                             }
                                             if(!szstr.empty()){
                                                 float tw_a = ImGui::CalcTextSize(szstr.c_str()).x;
@@ -6303,6 +6429,25 @@ void run_streaming_viewer(){
                             ImGui::Spacing();
                         }
 
+                    }
+                    if(rec_del_ci>=0){
+                        int ci=rec_del_ci;
+                        if(v.channels[ci].audio_rec_on.load()) v.stop_join_audio_rec(ci);
+                        if(v.net_cli) v.net_cli->cmd_delete_ch(ci);
+                        v.channels[ci].reset_slot();
+                        if(v.net_cli) v.net_cli->audio[ci].clear();
+                        v.local_ch_out[ci]=1;
+                        v.ch_created_by_me[ci] = false; v.ch_pending_create[ci] = false;
+                        v.auto_df_on[ci] = false; v.auto_df_last_t[ci] = 0.f;
+                        if(v.selected_ch==ci) v.selected_ch=-1;
+                    }
+                    if(!rec_open_sa_path.empty()){
+                        v.eid_panel_open=true;
+                        v.audio_play_stop(); v.eid_audio_cursor_sample=0;
+                        v.eid_cleanup(); v.eid_start(rec_open_sa_path);
+                        v.sa_cleanup(); v.sa_mode=false;
+                        v.sa_view_x0=0.f; v.sa_view_x1=1.f; v.sa_view_y0=0.f; v.sa_view_y1=1.f;
+                        v.sa_start(rec_open_sa_path);
                     }
                     ImGui::Spacing();
 
@@ -6783,7 +6928,6 @@ void run_streaming_viewer(){
             if(ImGui::Selectable("  Signal Analysis")){
                 v.sa_temp_path = file_ctx.filepath;
                 v.eid_panel_open = true;
-                v.eid_view_mode = 1; // 기본 Amp
                 // 기존 audio 재생 정지 + cursor 리셋
                 v.audio_play_stop();
                 v.eid_audio_cursor_sample = 0;
@@ -6879,16 +7023,21 @@ void run_streaming_viewer(){
                     // JOIN: cmd_db_save (HOST→Central relay로 전달됨)
                     NetClient* cli_cap = v.net_cli;
                     auto* viewer = &v;
+                    db_save_busy.fetch_add(1);
                     std::thread([cli_cap, fp_cap, op_cap, fn_cap, viewer](){
-                        cli_cap->cmd_db_save(fp_cap.c_str(), op_cap.c_str());
-                        // 완료 표시 (cmd_db_save 동기 — 끝나면 done)
-                        std::lock_guard<std::mutex> lk(viewer->file_xfer_mtx);
-                        for(auto& x : viewer->file_xfers)
-                            if(x.filename == fn_cap && !x.finished){
-                                x.finished = true;
-                                x.done_bytes = x.total_bytes;
-                                break;
-                            }
+                        bool ok = cli_cap->cmd_db_save(fp_cap.c_str(), op_cap.c_str());
+                        // 완료 표시 (cmd_db_save 동기 — 끝나면 done). 실패면 진행 행 제거
+                        {
+                            std::lock_guard<std::mutex> lk(viewer->file_xfer_mtx);
+                            for(auto it=viewer->file_xfers.begin(); it!=viewer->file_xfers.end(); ++it)
+                                if(it->filename == fn_cap && !it->finished){
+                                    if(ok){ it->finished = true; it->done_bytes = it->total_bytes; }
+                                    else viewer->file_xfers.erase(it);
+                                    break;
+                                }
+                        }
+                        if(!ok) bewe_log_push(0,"[DB] Save failed: %s\n", fn_cap.c_str());
+                        db_save_busy.fetch_sub(1);
                     }).detach();
                 }
                 file_ctx.open = false;
@@ -7041,6 +7190,21 @@ void run_streaming_viewer(){
                         std::string new_info = new_path + ".info";
                         if(access(info_modal.info_path.c_str(), F_OK) == 0)
                             ::rename(info_modal.info_path.c_str(), new_info.c_str());
+                        // IQ 는 .sigmf-meta 가 없으면 열리지 않는다 — 같이 이동
+                        if(SigMF::is_sigmf_data(info_modal.filepath) && SigMF::is_sigmf_data(new_path)){
+                            std::string old_meta = SigMF::sidecar_path(info_modal.filepath);
+                            if(access(old_meta.c_str(), F_OK) == 0)
+                                ::rename(old_meta.c_str(), SigMF::sidecar_path(new_path).c_str());
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(v.rec_entries_mtx);
+                            size_t sl = new_path.rfind('/');
+                            for(auto& e : v.rec_entries)
+                                if(e.path == info_modal.filepath){
+                                    e.path = new_path;
+                                    e.filename = (sl==std::string::npos) ? new_path : new_path.substr(sl+1);
+                                }
+                        }
                         info_modal.filepath = new_path;
                         info_modal.info_path = new_info;
                     }
@@ -7989,7 +8153,7 @@ void run_streaming_viewer(){
                             float ri=v.eid_ch_i[s], rq=v.eid_ch_q[s];
                             float sx=plot_cx+ri*scale;
                             float sy=plot_cy-rq*scale;
-                            fg->AddCircleFilled(ImVec2(sx,sy),1.5f,IM_COL32(80,255,140,120));
+                            fg->AddRectFilled(ImVec2(sx-1.5f,sy-1.5f),ImVec2(sx+1.5f,sy+1.5f),IM_COL32(80,255,140,120)); // 비-AA 사각 (원 대비 정점 1/10)
                         }
                     } else {
                         // 점당 cos/sin 대신 Givens 회전 점화식 (첫 점 theta=0, emit 후 회전)
@@ -8002,7 +8166,7 @@ void run_streaming_viewer(){
                             float qv=ri*(float)st+rq*(float)ct;
                             float sx=plot_cx+iv*scale;
                             float sy=plot_cy-qv*scale;
-                            fg->AddCircleFilled(ImVec2(sx,sy),1.5f,IM_COL32(80,255,140,120));
+                            fg->AddRectFilled(ImVec2(sx-1.5f,sy-1.5f),ImVec2(sx+1.5f,sy+1.5f),IM_COL32(80,255,140,120)); // 비-AA 사각 (원 대비 정점 1/10)
                             double nct=ct*dct-st*dst;
                             st=ct*dst+st*dct; ct=nct;
                         }
@@ -8481,16 +8645,35 @@ void run_streaming_viewer(){
                     float db_range=psd_max-psd_min;
                     if(db_range<1.f) db_range=1.f;
                     ImVec2 prev_pt;
+                    // 빈 수가 픽셀보다 훨씬 많으면 픽셀 열마다 min/max 세로선 + 열 간 연결선만 그린다
+                    const bool psd_decim = fft_n > (int)ea_w*2;
+                    int   pcol=-1; float pymn=0.f,pymx=0.f,pyfirst=0.f,pylast=0.f; bool phave=false;
+                    auto pflush=[&](){
+                        float x=ea_x0+(float)pcol;
+                        if(phave) fg->AddLine(prev_pt,ImVec2(x,pyfirst),IM_COL32(255,100,100,220),1.2f);
+                        if(pymx>pymn) fg->AddLine(ImVec2(x,pymn),ImVec2(x,pymx),IM_COL32(255,100,100,220),1.2f);
+                        prev_pt=ImVec2(x,pylast); phave=true;
+                    };
                     for(int i=0;i<fft_n;i++){
                         int si=(i+fft_n/2)%fft_n;
                         float fx=ea_x0+((float)i/(fft_n-1))*ea_w;
                         float fy=ea_y0+(1.f-(psd_db[si]-psd_min)/db_range)*ea_h;
                         fy=std::max(ea_y0,std::min(ea_y1,fy));
+                        if(psd_decim){
+                            int c=(int)(fx-ea_x0);
+                            if(c!=pcol){
+                                if(pcol>=0) pflush();
+                                pcol=c; pymn=pymx=pyfirst=fy;
+                            } else { pymn=std::min(pymn,fy); pymx=std::max(pymx,fy); }
+                            pylast=fy;
+                            continue;
+                        }
                         ImVec2 pt(fx,fy);
                         if(i>0)
                             fg->AddLine(prev_pt,pt,IM_COL32(255,100,100,220),1.2f);
                         prev_pt=pt;
                     }
+                    if(psd_decim && pcol>=0) pflush();
                     fg->PopClipRect();
                     fg->AddRect(ImVec2(ea_x0,ea_y0),ImVec2(ea_x1,ea_y1),IM_COL32(60,60,80,255));
 
@@ -8827,16 +9010,16 @@ void run_streaming_viewer(){
                             float rx0=std::max(bx0,ea_x0), rx1=std::min(bx1,ea_x1);
                             if(rx1>rx0)
                                 fg->AddRectFilled(ImVec2(rx0,ea_y0),ImVec2(rx1,ea_y1),IM_COL32(255,255,0,28));
-                            // 격자
-                            for(double s=v.eid_baud_s0+interval; s<=vt1; s+=interval){
-                                float xx=ea_x0+(float)((s-vt0)/vis_samp)*ea_w;
-                                if(xx>=ea_x0&&xx<=ea_x1)
-                                    fg->AddLine(ImVec2(xx,ea_y0),ImVec2(xx,ea_y1),IM_COL32(255,255,0,80),1.f);
-                            }
-                            for(double s=v.eid_baud_s0-interval; s>=vt0; s-=interval){
-                                float xx=ea_x0+(float)((s-vt0)/vis_samp)*ea_w;
-                                if(xx>=ea_x0&&xx<=ea_x1)
-                                    fg->AddLine(ImVec2(xx,ea_y0),ImVec2(xx,ea_y1),IM_COL32(255,255,0,80),1.f);
+                            // 격자 — 화면 안 구간만, 선 간격이 3 px 미만이면 생략 (줌아웃 시 수십만 줄 방지)
+                            if(interval/vis_samp*ea_w >= 3.0){
+                                for(double k=std::ceil((vt0-v.eid_baud_s0)/interval); ; k+=1.0){
+                                    double s=v.eid_baud_s0+k*interval;
+                                    if(s>vt1) break;
+                                    if(k==0.0) continue;
+                                    float xx=ea_x0+(float)((s-vt0)/vis_samp)*ea_w;
+                                    if(xx>=ea_x0&&xx<=ea_x1)
+                                        fg->AddLine(ImVec2(xx,ea_y0),ImVec2(xx,ea_y1),IM_COL32(255,255,0,80),1.f);
+                                }
                             }
                             if(bx1>=ea_x0&&bx1<=ea_x1)
                                 fg->AddLine(ImVec2(bx1,ea_y0),ImVec2(bx1,ea_y1),IM_COL32(255,255,0,255),2.f);
@@ -9301,10 +9484,11 @@ void run_streaming_viewer(){
                                         && bits_c_gen==v.eid_edit_gen;
                             if(!bits_ok){
                                 bits_cache.clear();
-                                bits_cache.reserve((size_t)((double)total/interval)+2);
-                                double first_edge = v.eid_baud_s0;
-                                while(first_edge - interval >= 0) first_edge -= interval;
-                                for(double edge = first_edge; edge + interval <= (double)total; edge += interval){
+                                const size_t BITS_MAX = (size_t)1 << 24;   // 서브샘플 interval 시 GB 단위 할당 방지
+                                bits_cache.reserve(std::min(BITS_MAX, (size_t)((double)total/interval)+2));
+                                double first_edge = std::fmod(v.eid_baud_s0, interval);
+                                for(double edge = first_edge; edge + interval <= (double)total
+                                                              && bits_cache.size() < BITS_MAX; edge += interval){
                                     double mid = edge + interval * 0.5;
                                     int64_t si = (int64_t)mid;
                                     if(si < 0 || si >= total) continue;
@@ -9728,13 +9912,13 @@ void run_streaming_viewer(){
                                 fg->PushClipRect(ImVec2(ea_x0,cy),ImVec2(ea_x1,ea_y1),true);
                                 for(int row=v.eid_bits_scroll; row<total_rows && cy<ea_y1; row++){
                                     int bi = bit_off + row * BPR;
+                                    // 0 비트는 배경(거의 검은색)에 맡기고 1 비트만, 화면 밖 셀은 생략
                                     for(int k=0; k<BPR && bi+k<n_bits; k++){
                                         float x0 = cx + k * cell_w;
+                                        if(x0 >= ea_x1) break;
+                                        if(!bits[bi+k]) continue;
                                         float x1 = x0 + cell_w - 0.5f;
-                                        ImU32 col = bits[bi+k] ?
-                                            IM_COL32(220,240,255,255) :  // 1: 밝은 흰색
-                                            IM_COL32(12,12,20,255);      // 0: 거의 검은색
-                                        fg->AddRectFilled(ImVec2(x0,cy),ImVec2(x1,cy+cell_h),col);
+                                        fg->AddRectFilled(ImVec2(x0,cy),ImVec2(x1,cy+cell_h),IM_COL32(220,240,255,255));
                                     }
                                     cy += line_h_v;
                                 }
@@ -10123,7 +10307,8 @@ void run_streaming_viewer(){
     } // end if(!join_failed) - 접속 실패 시 운용화면 스킵
 
     // 재연결 스레드 완료 대기 (central_cli 참조하는 detached 스레드 보호)
-    for(int w=0; w<100 && reconn_busy.load(); w++)
+    // join_room connect(후보당 3 s) + 룸 확인 2 s + AUTH 대기 10 s 를 넘겨 기다린다.
+    for(int w=0; w<400 && reconn_busy.load(); w++)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     // 활성 미션 있으면 안전 종료 (HIST/IQ finalize + Central push + sync).
@@ -10147,7 +10332,19 @@ void run_streaming_viewer(){
     if(v.net_bcast_thr.joinable()) v.net_bcast_thr.join();
     central_cli.stop_mux_adapter();
     central_cli.stop_polling();
-    if(v.net_cli){ v.net_cli->disconnect(); delete v.net_cli; v.net_cli=nullptr; }
+    if(v.net_cli){
+        v.net_cli->disconnect();
+        // Save DB 업로드 스레드가 net_cli/v 를 쓰는 중이면 끝날 때까지 (끊긴 뒤엔 send 실패로 곧 끝난다)
+        for(int w=0; w<100 && db_save_busy.load(); w++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // region IQ write 스레드: disconnect 가 on_disconnected 로 종료 신호를 보냈다 — v 를 쓰므로 끝날 때까지
+        for(int w=0; w<200 && iq_writer_busy.load(); w++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // 재연결 스레드가 아직 net_cli 를 쓰고 있으면 delete 하지 않는다 (곧 프로세스 종료)
+        if(reconn_busy.load()) bewe_log_push(0,"[JOIN] reconnect still running at exit - net_cli not freed\n");
+        else delete v.net_cli;
+        v.net_cli=nullptr;
+    }
     if(v.waterfall_texture) glDeleteTextures(1,&v.waterfall_texture);
     v.sa_cleanup();
     v.eid_cleanup();      // eid_thread join 보장

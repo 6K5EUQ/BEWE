@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <ctime>
 #include <iterator>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -50,7 +51,7 @@ bool load_catalogue(const std::string& tle_dir, double for_utc, bool want_starli
     // 아카이브본 중 녹화 시각에 가장 가까운 에폭을 고른다. 오늘 TLE 를 3주 뒤로
     // 역전파하는 것은 3주 된 TLE 를 순전파하는 것과 정확히 똑같이 나쁘다 —
     // Celestrak GP 는 현재 원소만 주므로 과거 파일엔 과거 원소가 필요하다.
-    struct Cand { std::string path; double dist; };
+    struct Cand { std::string path; double dist; bool leo; std::string date; };
     std::vector<Cand> cands;
     const std::string adir = tle_dir + "/archive";
     if(DIR* d = opendir(adir.c_str())){
@@ -63,13 +64,37 @@ bool load_catalogue(const std::string& tle_dir, double for_utc, bool want_starli
             // Starlink 를 원하면 all_ 만이 답이다. 아니면 둘 다 쓸 수 있지만 leo_ 가
             // 작고 분리도가 좋으므로 같은 날짜면 아래 tie-break 이 leo_ 를 고른다.
             if(want_starlink && !is_all) continue;
-            cands.push_back({adir + "/" + n, 1e18});
+            // 파일명 날짜(YYYYMMDD)로 녹화 시각과의 거리를 먼저 잰다. 아카이브는 매일
+            // 2개씩 늘어나므로(실측 117개 182 MB) 전부 파싱+sgp4init 하면 스캔마다
+            // 수 초가 들고, 그동안 파일 전환이 UI 스레드 join 으로 멈춘다.
+            double dist = 1e18;
+            int y = 0, mo = 0, dd = 0;
+            if(sscanf(n.c_str() + 4, "%4d%2d%2d", &y, &mo, &dd) == 3 && y > 1900){
+                struct tm g{}; g.tm_year = y - 1900; g.tm_mon = mo - 1; g.tm_mday = dd;
+                dist = std::fabs((double)timegm(&g) - for_utc);
+            }
+            cands.push_back({adir + "/" + n, dist, is_leo, n.substr(4, 8)});
         }
         closedir(d);
     }
+    // Starlink 가 필요 없으면 같은 날짜에 leo_ 가 있을 때만 그 날짜의 all_ 을 뺀다.
+    // 날짜가 다르면 all_ 도 후보로 남겨 녹화 시각에 더 가까운 에폭을 고른다.
+    if(!want_starlink){
+        std::vector<std::string> leo_dates;
+        for(const Cand& c : cands) if(c.leo) leo_dates.push_back(c.date);
+        cands.erase(std::remove_if(cands.begin(), cands.end(),
+                        [&leo_dates](const Cand& c){
+                            return !c.leo && std::find(leo_dates.begin(), leo_dates.end(),
+                                                       c.date) != leo_dates.end();
+                        }), cands.end());
+    }
     if(cands.empty()){ why = "no TLE catalogue in " + tle_dir; return false; }
+    // 파일명 날짜가 가장 가까운 2개만 읽어 중앙 에폭으로 최종 결정한다 (스냅샷 원소는
+    // 파일 날짜보다 하루쯤 앞서므로 이웃 날짜와 겨뤄 본다).
+    std::sort(cands.begin(), cands.end(),
+              [](const Cand& a, const Cand& b){ return a.dist < b.dist; });
+    if(cands.size() > 2) cands.resize(2);
 
-    // 각 후보의 중앙 에폭을 재려면 읽어야 한다. 후보가 몇 개 안 되므로 그냥 읽는다.
     double best = 1e300; std::string best_path; std::vector<TleElem> best_v;
     for(Cand& c : cands){
         std::vector<TleElem> v;

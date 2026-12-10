@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <climits>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <sys/stat.h>
 
 #ifndef M_PI
@@ -21,6 +23,10 @@
 
 namespace {
     enum SatMode { SAT_SOI = 0, SAT_LEO = 1, SAT_ALL = 2 };
+
+    std::atomic<bool>    g_soi_busy{false};   // 백그라운드 SOI 갱신 중
+    std::atomic<bool>    g_soi_done{false};   // 끝났다 — UI 스레드가 다시 읽는다
+    std::string          g_loaded_all;        // 마지막으로 읽은 all_ 파일 (재클릭 판정)
 
     std::vector<TleElem> g_sats;
     std::set<int>        g_soi_ids;       // catalog_nums listed in SOI_tle.txt
@@ -321,7 +327,15 @@ std::string sat_view_update_tle_status() {
     // Celestrak 을 직접 때리지 않는다 — 궤도원소 정본은 Central 이다. 여기서는
     // Central 에 최근 며칠치 all_ 스냅샷을 요청하고, 도착한 것 중 가장 최근을 읽는다.
     // (SOI 는 운용자 정의 목록이라 종전대로 로컬에서 갱신한다.)
-    sat_tle_refresh_soi(true);          // SOI 는 운용자 목록 — 종전대로 로컬 갱신
+    // SOI 갱신은 curl(최대 30초)이라 렌더 스레드에서 돌리지 않는다. 끝나면 다음
+    // sat_view_draw 가 다시 읽는다. 이미 돌고 있으면 겹쳐 띄우지 않는다 (같은 임시파일).
+    if (!g_soi_busy.exchange(true)) {
+        std::thread([]{
+            sat_tle_refresh_soi(true);  // SOI 는 운용자 목록 — 종전대로 로컬 갱신
+            g_soi_done = true;
+            g_soi_busy = false;
+        }).detach();
+    }
     if(!TleCache::wired())
         return "Not connected to Central - cannot get satellite data.";
     const int asked = TleCache::request_recent("all", 7);
@@ -342,11 +356,14 @@ void sat_view_reload() {
     g_all_loaded = false;
     g_leo_loaded = false;
     sat_view_init();
-    if (g_mode == SAT_ALL) { ensure_all_loaded(); ensure_leo_loaded(); }
+    // ALL 은 같은 all_ 파일을 이미 전부 넣었다 — LEO 를 또 읽으면 전부 중복으로 버려진다.
+    if (g_mode == SAT_ALL) ensure_all_loaded();
     if (g_mode == SAT_LEO) ensure_leo_loaded();
+    g_loaded_all = TleCache::newest("all");
 }
 
 void sat_view_draw(GlobeRenderer& globe, ImGuiIO& io, time_t now_utc) {
+    if (g_soi_done.exchange(false)) sat_view_reload();
     // ── Bottom-left control: ALL / SOI / OFF ─────────────────────────────
     {
         ImVec2 ds = io.DisplaySize;
@@ -382,11 +399,16 @@ void sat_view_draw(GlobeRenderer& globe, ImGuiIO& io, time_t now_utc) {
         // 모드를 고를 때마다 assets/tle 를 다시 읽는다. 카탈로그는 룸에서 /Update TLEs
         // 로 받아 오므로 이 화면이 뜬 뒤에 도착하는데, 한 번 읽고 캐시해 두면 새로 받은
         // 것이 영영 안 보인다. 도착을 감시하지 않고 버튼을 누른 그 순간에만 스캔한다.
-        if (ImGui::RadioButton("SOI", &g_mode, SAT_SOI)) sat_view_reload();
+        // 같은 모드를 다시 누른 경우엔 새 카탈로그가 도착했을 때만 다시 읽는다.
+        const int prev_mode = g_mode;
+        bool hit = false;
+        if (ImGui::RadioButton("SOI", &g_mode, SAT_SOI)) hit = true;
         ImGui::SameLine();
-        if (ImGui::RadioButton("LEO", &g_mode, SAT_LEO)) sat_view_reload();
+        if (ImGui::RadioButton("LEO", &g_mode, SAT_LEO)) hit = true;
         ImGui::SameLine();
-        if (ImGui::RadioButton("ALL", &g_mode, SAT_ALL)) sat_view_reload();
+        if (ImGui::RadioButton("ALL", &g_mode, SAT_ALL)) hit = true;
+        if (hit && (g_mode != prev_mode || TleCache::newest("all") != g_loaded_all))
+            sat_view_reload();
         ImGui::End();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
@@ -460,7 +482,10 @@ void sat_view_draw(GlobeRenderer& globe, ImGuiIO& io, time_t now_utc) {
 
         bool   selected = ((int)i == g_selected);
         ImU32  c        = sat_color(i, pc.alt);
-        const int LAYERS = 8;
+        // ALL 은 수천 개가 동시에 보인다 — 선택 안 된 마커는 글로우 층·분할을 줄인다.
+        const bool lod = (g_mode == SAT_ALL && !selected);
+        const int LAYERS = lod ? 4 : 8;
+        const int SEGS   = lod ? 8 : 16;
         float scale = selected ? 2.0f : 1.0f;
         float r_out = 4.5f * scale;
         float r_in  = 0.75f * scale;
@@ -468,7 +493,7 @@ void sat_view_draw(GlobeRenderer& globe, ImGuiIO& io, time_t now_utc) {
             float t = (float)k / (float)(LAYERS - 1);
             float r = r_in + (r_out - r_in) * t;
             unsigned a = (unsigned)(240.f * (1.f - t) * (1.f - t) + 15.f);
-            fdl->AddCircleFilled(ImVec2(sx, sy), r, with_alpha(c, a), 16);
+            fdl->AddCircleFilled(ImVec2(sx, sy), r, with_alpha(c, a), SEGS);
         }
         fdl->AddCircleFilled(ImVec2(sx, sy), 0.75f * scale,
                              IM_COL32(255, 255, 255, 230), selected ? 16 : 8);

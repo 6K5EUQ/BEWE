@@ -26,10 +26,23 @@ void FFTViewer::mix_worker(){
             if(!alsa.pcm) continue;
         }
 
+        // 이번 주기에 볼 채널만 추린다: 링에 샘플이 있거나 녹음 중인 채널.
+        // (빈 링·비녹음 채널은 PERIOD 동안 할 일이 없다 — 그 사이 들어온 샘플은 다음 주기에)
+        int vis[MAX_CHANNELS]; int nvis=0;
+        if(net_cli && remote_mode){
+            for(int c=0;c<MAX_CHANNELS;c++){
+                if(channels[c].audio_rec_on.load(std::memory_order_relaxed)
+                   || net_cli->audio[c].wp.load(std::memory_order_acquire)
+                      != net_cli->audio[c].rp.load(std::memory_order_relaxed))
+                    vis[nvis++]=c;
+            }
+        }
+
         for(int i=0;i<PERIOD;i++){
             float L=0,R=0;
             if(net_cli && remote_mode){
-                for(int c=0;c<MAX_CHANNELS;c++){
+                for(int vi=0;vi<nvis;vi++){
+                    int c=vis[vi];
                     bool is_muted = (local_ch_out[c]==3);
                     bool rec_on = channels[c].audio_rec_on.load(std::memory_order_relaxed);
                     if(is_muted && !rec_on){

@@ -92,13 +92,23 @@ bool fit_scurve(const std::vector<TrackPoint>& pts, double cf_hz, double bin_hz,
     if(dur < 20.0) return false;
 
     // ── 바깥 2D 격자: tau 로그 24점 [30,600]s, t_tca 는 트랙 스팬 ±50% 를 5s 로 ──
+    // 긴 트랙(버스트/지상 신호는 1시간짜리도 있다)은 격자를 균등 솎은 점으로만 돈다 —
+    // 격자는 골짜기 위치만 고르고 값은 아래 정밀화가 전체 점으로 다시 잰다.
     double best_rms = 1e300, best_tca = 0, best_tau = 0, best_A = 0, best_B = 0;
     const double tca_lo = p.front().t - 0.5*dur, tca_hi = p.back().t + 0.5*dur;
+    std::vector<Pt> pd;
+    const size_t kGridPts = 512;
+    if(p.size() > kGridPts){
+        const size_t stride = (p.size() + kGridPts/2 - 1) / (kGridPts/2);
+        pd.reserve(p.size()/stride + 1);
+        for(size_t i = 0; i < p.size(); i += stride) pd.push_back(p[i]);
+    }
+    const std::vector<Pt>& pg = pd.empty() ? p : pd;
     for(int i = 0; i < 24; i++){
         const double tau = 30.0*std::pow(600.0/30.0, i/23.0);
         for(double tc = tca_lo; tc <= tca_hi; tc += 5.0){
             double A, B;
-            const double r = solve_AB(p, tc, tau, A, B);
+            const double r = solve_AB(pg, tc, tau, A, B);
             if(r < best_rms){ best_rms = r; best_tca = tc; best_tau = tau; best_A = A; best_B = B; }
         }
     }
@@ -213,11 +223,19 @@ bool fit_scurve(const std::vector<TrackPoint>& pts, double cf_hz, double bin_hz,
         for(size_t i = 0; i < p.size(); i++){
             const double u = p[i].t - best_tca;
             if(u <= 0) continue;
-            // 대칭점 -u 에 가장 가까운 표본
+            // 대칭점 -u 에 가장 가까운 표본 (점은 시간순 — 이분탐색, 동거리면 앞 표본)
+            const double tgt = best_tca - u;
+            size_t hi = (size_t)(std::lower_bound(p.begin(), p.end(), tgt,
+                            [](const Pt& q, double v){ return q.t < v; }) - p.begin());
             size_t j = 0; double bd = 1e300;
-            for(size_t k = 0; k < p.size(); k++){
-                const double dd = std::fabs((p[k].t - best_tca) + u);
-                if(dd < bd){ bd = dd; j = k; }
+            if(hi > 0){
+                size_t lo = hi - 1;
+                while(lo > 0 && p[lo-1].t == p[lo].t) lo--;
+                j = lo; bd = std::fabs((p[lo].t - best_tca) + u);
+            }
+            if(hi < p.size()){
+                const double dd = std::fabs((p[hi].t - best_tca) + u);
+                if(dd < bd){ bd = dd; j = hi; }
             }
             if(bd > 5.0) continue;
             auto resid = [&](size_t idx){
