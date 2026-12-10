@@ -117,7 +117,8 @@ void close_file_locked(){
     {
         bool short_stub =
             hist_is_short_stub(g_hdr_cur.start_utc_unix, (uint64_t)time(nullptr));
-        if(rows_snapshot == 0 || short_stub){
+        // DIRTY 조각은 Central 이 못 받은 행의 유일한 사본일 수 있어 버리지 않는다 (/hist check 대상).
+        if(rows_snapshot == 0 || (short_stub && !g_file_dirty.load())){
             std::string discard_path;
             { std::lock_guard<std::mutex> lk(g_path_mtx); discard_path = g_cur_path; g_cur_path.clear(); }
             if(!discard_path.empty()){
@@ -334,6 +335,13 @@ bool ingest_new_rows(FFTViewer* v){
     g_seen_pmin = v->header.power_min;
     g_seen_pmax = v->header.power_max;
     int now = v->total_ffts;
+    // 카운터 리셋 (SR 변경 등에서 rotate 처리가 리셋보다 먼저 끝난 경우) — 그대로 두면
+    // 새 카운터가 옛 값을 넘을 때까지 행이 안 써진다. 기준을 맞추고 새 헤더로 다시 연다.
+    if(now < g_last_total_ffts){
+        g_last_total_ffts = now;
+        g_rotate_req_seq.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if(now <= g_last_total_ffts){ return false; }
 
     // v4.5.3 — 소스는 4× padded (fft_size), HIST 저장은 1× (fft_input_size).

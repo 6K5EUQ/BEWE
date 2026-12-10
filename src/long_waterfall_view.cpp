@@ -286,9 +286,10 @@ void rebuild_texture(float view_db_min, float view_db_max){
 
     std::vector<uint8_t> col_max(fft_sz, 0);  // 호이스팅: 컬럼마다 가시 bin만 zero.
 
-    int rows_total = (int)t_span;
+    // 메모리에 전부 풀려 있으면 컬럼의 모든 행을 max-hold (짧은 버스트 누락 방지).
+    // 아니면 컬럼당 최대 64행을 컬럼 전 구간에 고르게 샘플.
+    const bool all_rows = g_reader.full_ready();
     int rows_per_col_max = 64;
-    int rows_step = std::max(1, rows_total / (W * rows_per_col_max));
 
     // y→bin 매핑은 x 와 무관 — 컬럼마다 재계산하지 않고 1회 계산
     std::vector<int> y_lo(H), y_hi(H);
@@ -319,7 +320,8 @@ void rebuild_texture(float view_db_min, float view_db_max){
         for(int k=0; k<n_br; k++)
             std::memset(col_max.data() + br_lo[k], 0, (size_t)(br_hi[k] - br_lo[k]));
 
-        int n_sampled = 0;
+        const int rows_step = all_rows ? 1
+                            : std::max(1, (rb - ra + rows_per_col_max - 1) / rows_per_col_max);
         for(int r=ra; r<rb; r += rows_step){
             const uint8_t* rb_ptr = get_row((uint32_t)r);   // v3=mmap/fread, v4=블록해제
             if(!rb_ptr) break;
@@ -331,7 +333,6 @@ void rebuild_texture(float view_db_min, float view_db_max){
                 for(int b=b0; b<b1; b++)
                     cm_ptr[b] = std::max(cm_ptr[b], rb_ptr[b]);
             }
-            if(++n_sampled >= rows_per_col_max) break;
         }
         // Y axis: max-hold across all bins mapped to each pixel row (avoids
         // missing strong signals when many bins fall into one pixel).

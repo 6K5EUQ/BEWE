@@ -1,6 +1,5 @@
 #include "fft_viewer.hpp"
 #include "bewe_paths.hpp"
-#include "long_waterfall.hpp"
 #include "ring_scale.hpp"
 #include <sys/stat.h>
 #include <unistd.h>
@@ -68,7 +67,6 @@ void FFTViewer::tm_iq_open(){
     tm_iq_file_ready=true;
     bewe_log_push(0,"TM IQ rolling: ready (wav)  max %.1f GB\n",
            (double)(tm_iq_total_samples*2*sizeof(int16_t))/1e9);
-    LongWaterfall::request_rotate();   // start a fresh long-waterfall file
 }
 
 void FFTViewer::tm_iq_close(){
@@ -95,13 +93,13 @@ void FFTViewer::tm_iq_close_locked(){
     }
     tm_iq_file_ready=false; tm_iq_write_sample=0; tm_iq_flushed_sample=0;
     { std::lock_guard<std::mutex> lk(tm_iq_q_mtx); tm_iq_free.clear(); }
-    LongWaterfall::request_rotate();   // close current long-waterfall file
 }
 
 // writer 스레드: 큐에서 청크를 꺼내 ×16 스케일링 후 링 위치에 pwrite.
 // tm_iq_wr_run=false 후에도 큐 잔여분을 모두 쓰고 종료.
 void FFTViewer::tm_iq_writer_loop(){
     bool write_failed=false;
+    int64_t next_sample=0;   // 다음에 이어져야 할 샘플 위치 (open 이 tm_iq_write_sample=0 으로 시작)
     auto recycle=[&](std::vector<int16_t>&& v){
         std::lock_guard<std::mutex> lk(tm_iq_q_mtx);
         if(tm_iq_free.size()<TM_IQ_FREE_MAX) tm_iq_free.push_back(std::move(v));
@@ -125,6 +123,24 @@ void FFTViewer::tm_iq_writer_loop(){
             recycle(std::move(ck.data));
             continue;
         }
+        // 큐 넘침으로 버려진 구간은 링 파일에 한 바퀴 전 샘플이 그대로 남는다 → 구멍을 뚫어
+        // (0 으로 읽힘) 워터마크가 그 구간을 지나쳐도 옛 IQ 가 현재 것으로 추출되지 않게 한다.
+        if(ck.start_sample > next_sample){
+            const int64_t max_total=tm_iq_total_samples;
+            int64_t len=ck.start_sample-next_sample;
+            auto punch=[&](int64_t pos,int64_t cnt){
+                fallocate(tm_iq_fd, FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,
+                          WAV_HDR_SIZE + pos*2*(off_t)sizeof(int16_t), cnt*2*(off_t)sizeof(int16_t));
+            };
+            if(len>=max_total) punch(0,max_total);
+            else{
+                int64_t pos=next_sample%max_total;
+                int64_t first=std::min(len,max_total-pos);
+                punch(pos,first);
+                if(len>first) punch(0,len-first);
+            }
+        }
+        next_sample=ck.start_sample+(int64_t)(ck.data.size()/2);
         // ring 풀스케일 → ±32768 (URH 풀스케일 정규화). ring 이 ±2048 인 백엔드
         // (BladeRF SC16/RTL/Kraken) 는 ×16, 이미 ±32768 인 Pluto 는 그대로 (×16 하면 포화).
         const int tm_mul = std::max(1, (int)lrintf(32768.f / ring_full_scale(hw)));
@@ -251,6 +267,7 @@ void FFTViewer::toggle_tm_iq(){
 
 
 int64_t FFTViewer::fft_idx_to_wall_time_ms(int fft_idx) const {
+    if(fft_idx < 0) return 0;
     int slot = fft_idx % MAX_FFTS_MEMORY;
     int64_t ms = row_wall_ms[slot];
     return (ms > 0) ? ms : 0;

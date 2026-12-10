@@ -262,6 +262,7 @@ void FFTViewer::sched_begin_rec(int idx){
     pending_sched_meta.end_utc   = e.start_time + (time_t)e.duration_sec;
     start_iq_rec(slot);
     if(!channels[slot].iq_rec_on.load()){
+        pending_sched_meta.active = false;   // start_iq_rec 조기 리턴 시 소비 안 됨 → 다음 수동 녹음 오염 방지
         bewe_log_push(0, "[SCHED] REC start failed: CH%d\n", slot);
         stop_dem(slot);
         channels[slot].reset_slot();

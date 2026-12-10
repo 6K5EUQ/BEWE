@@ -118,18 +118,29 @@ static void make_filename(char* out, size_t sz,
 //   5. WAV 저장
 // ─────────────────────────────────────────────────────────────────────────────
 std::string FFTViewer::do_region_save_work(){
-    uint32_t sr=header.sample_rate;          // 61440000
-    int64_t  max_total=tm_iq_total_samples;
-
-    if(!tm_iq_file_ready || tm_iq_fd < 0 || max_total <= 0){
-        bewe_log_push(0,"[region_save] FAIL: IQ ring not ready (ready=%d fd=%d total=%lld)\n",
-                      (int)tm_iq_file_ready, tm_iq_fd, (long long)max_total);
-        return "";
+    // 요청 파라미터 스냅샷 — 시작(주파수)과 끝(파일명/메타)이 같은 요청 값을 쓴다.
+    const RegionSel rg = region;
+    // 롤링 파일 상태 스냅샷 + fd 복제 (tm_iq_oc_mtx 단독, 안에서 다른 락 안 잡음).
+    // SR 변경의 tm_iq_close() 가 원본 fd 를 닫거나 같은 번호로 새 파일을 열어도
+    // 복제 fd 는 추출이 끝날 때까지 이 파일(같은 SR)을 가리킨다.
+    uint32_t sr; int64_t max_total, snap_write; int iq_fd = -1;
+    {
+        std::lock_guard<std::mutex> oc(tm_iq_oc_mtx);
+        sr         = header.sample_rate;     // 61440000
+        max_total  = tm_iq_total_samples;
+        snap_write = tm_iq_write_sample;
+        if(tm_iq_file_ready && tm_iq_fd >= 0 && max_total > 0) iq_fd = dup(tm_iq_fd);
+        if(iq_fd < 0){
+            bewe_log_push(0,"[region_save] FAIL: IQ ring not ready (ready=%d fd=%d total=%lld)\n",
+                          (int)tm_iq_file_ready, tm_iq_fd, (long long)max_total);
+            return "";
+        }
     }
+    struct FdClose { int fd; ~FdClose(){ close(fd); } } iq_fd_close{iq_fd};
 
     // ── 주파수 계산 ───────────────────────────────────────────────────────
-    float cf_abs_mhz=(region.freq_lo+region.freq_hi)*0.5f;
-    float bw_mhz    = region.freq_hi - region.freq_lo;
+    float cf_abs_mhz=(rg.freq_lo+rg.freq_hi)*0.5f;
+    float bw_mhz    = rg.freq_hi - rg.freq_lo;
     float bw_khz    = bw_mhz * 1000.0f;
     float tune_mhz  = (float)(header.center_frequency/1e6);
     float offset_hz = (cf_abs_mhz - tune_mhz) * 1e6f; // mix-down 오프셋
@@ -159,7 +170,7 @@ std::string FFTViewer::do_region_save_work(){
     // ── fft 행 인덱스 → 롤링 파일 샘플 위치 직접 참조 ──────────────────
     // row_write_pos[fi % MAX_FFTS_MEMORY] = 그 행이 끝나는 IQ 샘플 위치
     // time_t 기반 변환(초단위 오차)을 제거하고 row_write_pos 직접 사용
-    if(tm_iq_write_sample <= 0){
+    if(snap_write <= 0){
         bewe_log_push(0,"[region_save] FAIL: tm_iq not started (write_sample=0)\n");
         return "";
     }
@@ -167,8 +178,8 @@ std::string FFTViewer::do_region_save_work(){
     // fft_top = 영역 위쪽(더 최근), fft_bot = 아래쪽(더 오래됨)
     // row_write_pos[top] = top 행 끝 IQ 샘플 위치 → samp_end 기준
     // row_write_pos[bot] = bot 행 끝 IQ 샘플 위치 → samp_start 기준
-    int64_t snap_write = tm_iq_write_sample;
-    time_t  snap_now   = time(nullptr);
+    const int64_t snap_now_ms = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch()).count();
     int64_t max_cap    = max_total;
 
     auto row_to_samp = [&](int fft_idx) -> int64_t {
@@ -181,27 +192,25 @@ std::string FFTViewer::do_region_save_work(){
 
     int64_t samp_start = -1, samp_end = -1;
 
-    if(region.samp_start > 0 && region.samp_end > 0){
+    if(rg.samp_start > 0 && rg.samp_end > 0){
         // HOST IQ 좌표 직접 지정 (JOIN이 row_write_pos 기반으로 계산) → 지연 0
-        samp_start = region.samp_start;
-        samp_end   = region.samp_end;
-    } else if(region.time_start_ms > 0 && region.time_end_ms > 0){
+        samp_start = rg.samp_start;
+        samp_end   = rg.samp_end;
+    } else if(rg.time_start_ms > 0 && rg.time_end_ms > 0){
         // 절대 wall_time_ms → 샘플 위치 (JOIN 요청 시 가장 정확, ms 정밀도)
-        int64_t snap_now_ms = (int64_t)snap_now * 1000LL;
-        samp_start = snap_write - (snap_now_ms - region.time_start_ms) * (int64_t)sr / 1000LL;
-        samp_end   = snap_write - (snap_now_ms - region.time_end_ms)   * (int64_t)sr / 1000LL;
+        samp_start = snap_write - (snap_now_ms - rg.time_start_ms) * (int64_t)sr / 1000LL;
+        samp_end   = snap_write - (snap_now_ms - rg.time_end_ms)   * (int64_t)sr / 1000LL;
     } else {
         // row_write_pos 기반 (HOST 자체 요청)
-        samp_end   = row_to_samp(region.fft_top);
-        samp_start = row_to_samp(region.fft_bot);
+        samp_end   = row_to_samp(rg.fft_top);
+        samp_start = row_to_samp(rg.fft_bot);
         if(samp_end < 0 || samp_start < 0){
             // row_wall_ms 사용 (ms 정밀도 fallback)
             auto ts2samp_ms = [&](int64_t ts_ms) -> int64_t {
-                int64_t snap_now_ms = (int64_t)snap_now * 1000LL;
                 return snap_write - (snap_now_ms - ts_ms) * (int64_t)sr / 1000LL;
             };
-            if(samp_start < 0) samp_start = (region.time_start_ms > 0) ? ts2samp_ms(region.time_start_ms) : -1;
-            if(samp_end   < 0) samp_end   = (region.time_end_ms > 0) ? ts2samp_ms(region.time_end_ms) : -1;
+            if(samp_start < 0) samp_start = (rg.time_start_ms > 0) ? ts2samp_ms(rg.time_start_ms) : -1;
+            if(samp_end   < 0) samp_end   = (rg.time_end_ms > 0) ? ts2samp_ms(rg.time_end_ms) : -1;
         }
     }
 
@@ -223,7 +232,7 @@ std::string FFTViewer::do_region_save_work(){
     bewe_log_push(0,"[region_save] n_in=%lld n_out=%lld sec=%.1f fft_top=%d fft_bot=%d\n",
                    (long long)(samp_end-samp_start), (long long)((samp_end-samp_start)/decim),
                    (double)(samp_end-samp_start)/(double)sr,
-                   region.fft_top, region.fft_bot);
+                   rg.fft_top, rg.fft_bot);
     if(samp_end <= samp_start){
         bewe_log_push(0,"[region_save] FAIL: no valid IQ data in range\n");
         return "";
@@ -249,7 +258,7 @@ std::string FFTViewer::do_region_save_work(){
     char outpath[512];
     make_filename(outpath, sizeof(outpath),
                   cf_abs_mhz,
-                  region.time_start_ms / 1000, region.time_end_ms / 1000,
+                  rg.time_start_ms / 1000, rg.time_end_ms / 1000,
                   mission_year, mission_code, mission_station_name,
                   station_name.c_str());
     FILE* wf = fopen(outpath, "wb");
@@ -293,9 +302,15 @@ std::string FFTViewer::do_region_save_work(){
 
         static constexpr off_t WAV_HDR_SIZE = 44;
         off_t off1 = WAV_HDR_SIZE + file_pos*2*(off_t)sizeof(int16_t);
-        pread(tm_iq_fd, in_buf.data(),        (size_t)r1*2*sizeof(int16_t), off1);
-        if(r2 > 0)
-            pread(tm_iq_fd, in_buf.data()+r1*2, (size_t)r2*2*sizeof(int16_t), WAV_HDR_SIZE);
+        const ssize_t b1 = (ssize_t)r1*2*(ssize_t)sizeof(int16_t);
+        const ssize_t b2 = (ssize_t)r2*2*(ssize_t)sizeof(int16_t);
+        if(pread(iq_fd, in_buf.data(), (size_t)b1, off1) != b1 ||
+           (r2 > 0 && pread(iq_fd, in_buf.data()+r1*2, (size_t)b2, WAV_HDR_SIZE) != b2)){
+            bewe_log_push(0,"[region_save] FAIL: IQ ring read failed at %lld (%s)\n",
+                          (long long)pos, strerror(errno));
+            fclose(wf); unlink(outpath);
+            return "";
+        }
 
         out_buf.clear();
         for(int i=0; i<to_read; i++){
@@ -406,7 +421,7 @@ std::string FFTViewer::do_region_save_work(){
         write_default_info_file(outpath, recorder_name(),
                                 cf_abs_mhz, (double)bw_khz, duration_sec,
                                 "", login_get_id(), station_name.c_str(),
-                                region.time_start_ms / 1000LL, out_sr);
+                                rg.time_start_ms / 1000LL, out_sr);
     }
 
     // SA 모드: 저장 완료 후 SA 워터폴 계산 시작
