@@ -17,6 +17,9 @@
 #include <sys/ioctl.h>
 #include <linux/usbdevice_fs.h>
 
+extern std::mutex g_sdr_dev_mtx;   // hw_detect.cpp — set_gain 과 핸들 close 직렬화
+extern std::atomic<uint32_t> g_cap_gen;   // hw_detect.cpp — 버린 캡처 스레드 세대
+
 // ── BEWE 가 소유한 RTL 동글 시리얼 ────────────────────────────────────────
 // 왜 필요한가: 0bda:2838 은 KrakenSDR 환경에서 5개가 동시에 꽂혀 있다. 예전
 // 구현은 "첫 번째 매칭"을 리셋했는데, 그건 BEWE 가 연 동글이라는 보장이 전혀
@@ -236,39 +239,49 @@ bool FFTViewer::initialize_bladerf(float cf_mhz, float sr_msps){
     // 대역폭 확장 libbladeRF(bwx) 의 ADC 설정 상한 해제. 순정 libbladeRF 는 이 변수를 안 본다.
     setenv("BWX_ADC_MAX", "61440000", 0);
     if(getenv("BEWE_BLADERF_DEBUG")) bladerf_log_set_verbosity(BLADERF_LOG_LEVEL_DEBUG);
-    int s=bladerf_open(&dev_blade,nullptr);
+    // 새 핸들은 지역에서 열고 락 안에서 대입한다. 버린 캡처 스레드가 종료하면서
+    // g_sdr_dev_mtx 아래 dev_blade 를 자기 핸들과 비교·정리하므로 락 밖 대입은 경합이다.
+    struct bladerf* nd = nullptr;
+    int s=bladerf_open(&nd,nullptr);
     if(s){ bewe_log("bladerf_open: %s\n",bladerf_strerror(s)); return false; }
+    { std::lock_guard<std::mutex> lk(g_sdr_dev_mtx); dev_blade = nd; }
+    // 실패 경로: 닫고 반드시 null — 남기면 set_gain UAF, 재연결/종료 경로 이중 close.
+    auto fail_close = [&](){
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        if(dev_blade == nd) dev_blade = nullptr;
+        bladerf_close(nd);
+    };
 
     s=bladerf_set_frequency(dev_blade,BLADERF_CHANNEL_RX(0),(uint64_t)(cf_mhz*1e6));
-    if(s){ bewe_log("set_freq: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    if(s){ bewe_log("set_freq: %s\n",bladerf_strerror(s)); fail_close(); return false; }
 
     // 122.88 MSPS 는 OVERSAMPLE + SC8 에서만 열린다. 재연결이 이 SR 로 들어오면 그대로
     // set_sample_rate 하다 "out of range" 로 무한 재시도에 갇혔다 (2026-10-14 DGS-1).
     sc8_mode = (sr_msps*1e6f >= 122880000.f);
     if(sc8_mode){
         s=bladerf_enable_feature(dev_blade,BLADERF_FEATURE_OVERSAMPLE,true);
-        if(s){ bewe_log("enable_feature(OVERSAMPLE): %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+        if(s){ bewe_log("enable_feature(OVERSAMPLE): %s\n",bladerf_strerror(s)); fail_close(); return false; }
     }
     uint32_t actual=0;
     s=bladerf_set_sample_rate(dev_blade,BLADERF_CHANNEL_RX(0),(uint32_t)(sr_msps*1e6),&actual);
-    if(s){ bewe_log("set_sr: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    if(s){ bewe_log("set_sr: %s\n",bladerf_strerror(s)); fail_close(); return false; }
 
     uint32_t actual_bw=0;
     s=bladerf_set_bandwidth(dev_blade,BLADERF_CHANNEL_RX(0),(uint32_t)(sr_msps*1e6*0.8f),&actual_bw);
-    if(s){ bewe_log("set_bw: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    if(s){ bewe_log("set_bw: %s\n",bladerf_strerror(s)); fail_close(); return false; }
 
     // Manual Gain Control (AGC 비활성화)
     s=bladerf_set_gain_mode(dev_blade,BLADERF_CHANNEL_RX(0),BLADERF_GAIN_MGC);
     if(s) bewe_log("set_gain_mode: %s\n",bladerf_strerror(s));
 
     s=bladerf_set_gain(dev_blade,BLADERF_CHANNEL_RX(0),BLADERF_RX_GAIN);
-    if(s){ bewe_log("set_gain: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    if(s){ bewe_log("set_gain: %s\n",bladerf_strerror(s)); fail_close(); return false; }
 
     s=bladerf_enable_module(dev_blade,BLADERF_CHANNEL_RX(0),true);
-    if(s){ bewe_log("enable: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    if(s){ bewe_log("enable: %s\n",bladerf_strerror(s)); fail_close(); return false; }
 
     s=bladerf_sync_config(dev_blade,BLADERF_RX_X1,sc8_mode?BLADERF_FORMAT_SC8_Q7:BLADERF_FORMAT_SC16_Q11,512,16384,128,5000);
-    if(s){ bewe_log("sync: %s\n",bladerf_strerror(s)); bladerf_close(dev_blade); return false; }
+    if(s){ bewe_log("sync: %s\n",bladerf_strerror(s)); fail_close(); return false; }
 
     bewe_log("BladeRF: %.2f MHz  %.2f MSPS  BW %.2f MHz\n",cf_mhz,actual/1e6f,actual_bw/1e6f);
 
@@ -293,6 +306,9 @@ bool FFTViewer::initialize_bladerf(float cf_mhz, float sr_msps){
     current_spectrum.resize(fft_size,-100.0f);
 
     display_power_min=-100; display_power_max=0;
+    if(fft_plan){ bewe_fftw_destroy(fft_plan); fft_plan=nullptr; }
+    if(fft_in)  { fftwf_free(fft_in);  fft_in=nullptr; }
+    if(fft_out) { fftwf_free(fft_out); fft_out=nullptr; }
     fft_in =fftwf_alloc_complex(fft_size);
     fft_out=fftwf_alloc_complex(fft_size);
     memset(fft_in, 0, fft_size*sizeof(fftwf_complex));  // zero-pad region
@@ -311,6 +327,10 @@ bool FFTViewer::initialize_bladerf(float cf_mhz, float sr_msps){
 
 void FFTViewer::capture_and_process(){
     CapLifeGuard cap_life(&cap_exited);
+    // 이 스레드가 쓰는 핸들(fpga_reopen 이 갈아끼우면 같이 갱신)과 세대. 버려진 뒤
+    // sdr_up/재연결이 새 핸들을 열었으면 그건 남의 것이다 — 자기 것만 정리한다.
+    const uint32_t my_gen = g_cap_gen.load(std::memory_order_relaxed);
+    struct bladerf* my_blade = dev_blade;
     // RX 버퍼: fft_size와 무관하게 최소 32768 샘플 고정 > USB 오버헤드 최소화
     // + sync_rx 호출/캡처 스레드 웨이크업 1/4 (고SR context switch 절감, 지연 +0.8ms@40MSPS)
     static constexpr int RX_MIN = 32768;
@@ -336,13 +356,18 @@ void FFTViewer::capture_and_process(){
     // hw_detect 의 bladerf_get_device_list() 가 0 을 반환 → "No SDR device found" 를
     // 프로세스 재시작 전까지 무한 반복한다 (2026-07-12 DGS-5 실장애: 일시적 RX 에러
     // 하나가 64분 영구 장애로 굳음). 반드시 닫고 나간다.
+    // 현재 핸들이 이 스레드 것일 때만 닫는다. 다르면(버려진 사이 새 핸들이 열림)
+    // 손대지 않고 자기 핸들은 누수시킨다 — 재열거된 장치의 옛 핸들이라 정리 가치가 없고,
+    // 닫는 도중 새 핸들 쪽 장치 상태를 건드릴 위험만 있다.
     auto blade_teardown = [&](){
-        if(dev_blade){
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        if(dev_blade && dev_blade == my_blade){
             bladerf_enable_module(dev_blade, BLADERF_CHANNEL_RX(0), false);
             bladerf_close(dev_blade);
+            dev_blade = nullptr;
+            sdr_temp_c.store(0, std::memory_order_relaxed);
         }
-        dev_blade = nullptr;
-        sdr_temp_c.store(0, std::memory_order_relaxed);
+        my_blade = nullptr;
     };
     // sync_rx 연속 타임아웃 상한 (3s x 3 = 9s). FFT-stall watchdog(10s)보다 먼저 스스로 감지.
     static constexpr int RX_TIMEOUT_MAX = 3;
@@ -362,12 +387,16 @@ void FFTViewer::capture_and_process(){
     // (실측 2026-10-14: set_sample_rate → "Calibration TIMEOUT (0x16, 0x80)" 후 장치가
     // 'Insufficient initialization' 으로 굳음). 단독 시험처럼 닫고 새로 연다.
     auto fpga_reopen = [&]() -> bool {
-        bladerf_close(dev_blade);
-        dev_blade = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+            bladerf_close(dev_blade);
+            dev_blade = nullptr;
+            my_blade = nullptr;
+        }
         struct bladerf* d = nullptr;
         int s = bladerf_open(&d, nullptr);
         if(s){ bewe_log("[FPGA] reopen failed: %s\n", bladerf_strerror(s)); return false; }
-        dev_blade = d;
+        { std::lock_guard<std::mutex> lk(g_sdr_dev_mtx); dev_blade = d; my_blade = d; }
         return true;
     };
     // 기존 IQ 설정으로 되돌린다 — 포맷/OVERSAMPLE/SR/BW/sync 는 아래 SR 변경 경로가 다시 잡는다.
@@ -493,7 +522,8 @@ void FFTViewer::capture_and_process(){
     // sdr_stream_error 를 루프 조건에 포함: watchdog 등 외부에서 에러를 세팅했을 때
     // 캡처 스레드가 스스로 빠져나와야 cap.join() 이 걸리지 않는다 (안 그러면 재연결
     // 스레드가 join 에서 영구 블록 → USB reset/재초기화가 아예 실행되지 않음).
-    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)){
+    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)
+          && g_cap_gen.load(std::memory_order_relaxed) == my_gen){
         // ── RFIC 온도 발행 (2s) ───────────────────────────────────────────
         // 하트비트가 부르던 것을 여기로 옮겼다. 제어 전송이 sync_rx 와 같은 스레드에서
         // 직렬화되므로 스트리밍 중 동시 접근도 사라진다.
@@ -521,6 +551,7 @@ void FFTViewer::capture_and_process(){
             if(freq_fpga == 1 && !fpga_mode)      fpga_enter();
             else if(freq_fpga == 0 && fpga_mode)  fpga_leave();
         }
+        if(!dev_blade || sdr_stream_error.load(std::memory_order_relaxed)) break;
         // FPGA 모드에선 SR 을 바꾸지 않는다 (아래 SR 경로는 IQ 포맷을 다시 잡는다).
         if(fpga_mode && sr_change_req){
             sr_change_req = false;
@@ -589,8 +620,6 @@ void FFTViewer::capture_and_process(){
             // 122.88M 이상 > SC8_Q7 (8bit) + OVERSAMPLE, 그 외 > SC16_Q11 (16bit)
             bool was_sc8 = sc8_mode;
             sc8_mode = (new_sr >= 122880000);
-            bladerf_format fmt = sc8_mode ? BLADERF_FORMAT_SC8_Q7 : BLADERF_FORMAT_SC16_Q11;
-
             bladerf_enable_module(dev_blade,BLADERF_CHANNEL_RX(0),false);
 
             // OVERSAMPLE 피쳐: SC8 진입 시 enable, 복귀 시 disable
@@ -601,7 +630,20 @@ void FFTViewer::capture_and_process(){
 
             uint32_t actual_sr=0, actual_bw=0;
             int sr_err = bladerf_set_sample_rate(dev_blade,BLADERF_CHANNEL_RX(0),new_sr,&actual_sr);
-            if(sr_err) bewe_log("set_sr(%u): %s\n", new_sr, bladerf_strerror(sr_err));
+            if(sr_err){
+                bewe_log("set_sr(%u): %s\n", new_sr, bladerf_strerror(sr_err));
+                // 실패 시 libbladeRF 는 actual 을 안 쓴다 (0) → 이전 SR/포맷으로 되돌린다
+                if(sc8_mode != was_sc8){
+                    sc8_mode = was_sc8;
+                    bladerf_enable_feature(dev_blade, BLADERF_FEATURE_OVERSAMPLE, sc8_mode);
+                }
+                actual_sr = 0;
+                if(bladerf_set_sample_rate(dev_blade,BLADERF_CHANNEL_RX(0),header.sample_rate,&actual_sr) || !actual_sr){
+                    sdr_stream_error.store(true);   // 재연결 경로가 장치를 다시 잡는다
+                    break;
+                }
+            }
+            bladerf_format fmt = sc8_mode ? BLADERF_FORMAT_SC8_Q7 : BLADERF_FORMAT_SC16_Q11;
 
             // BW: 최대한 열기 (AD9361이 지원하는 범위로 자동 클램프됨)
             uint32_t req_bw = (uint32_t)(actual_sr*0.8f);
@@ -625,6 +667,7 @@ void FFTViewer::capture_and_process(){
              fft_data.assign((size_t)FFT_HISTORY_ROWS*fft_size,0);
              current_spectrum.assign(fft_size,-80.0f);
              total_ffts=0; current_fft_idx=0; cached_sp_idx=-1;}
+            LongWaterfall::request_rotate();   // SR changed → new file
             {std::lock_guard<std::mutex> lk(wf_events_mtx);
              wf_events.clear(); last_tagged_sec=-1;}
 
@@ -676,6 +719,7 @@ void FFTViewer::capture_and_process(){
         // ── FPGA 스펙트럼 모드 RX: 프레임 스트림 파싱 (IQ ring / 채널은 쓰지 않는다) ──
         if(fpga_mode){
             int status = bladerf_sync_rx(dev_blade, fpga_buf.data(), (unsigned)fpga_buf.size(), nullptr, 3000);
+            if(g_cap_gen.load(std::memory_order_relaxed) != my_gen) break;   // 버려짐 — 아무것도 만지지 않는다
             if(status){
                 if(status == BLADERF_ERR_TIMEOUT && ++rx_timeouts < RX_TIMEOUT_MAX) continue;
                 bewe_log("[FPGA] RX error: %s - reconnecting\n", bladerf_strerror(status));
@@ -701,6 +745,7 @@ void FFTViewer::capture_and_process(){
         // ── RX: 고정 청크(min 8192)로 읽기 > fft_size 무관 일정 throughput ──
         if(rx_avail == 0){
             int status=bladerf_sync_rx(dev_blade,iq_buf,rx_chunk,nullptr,3000);
+            if(g_cap_gen.load(std::memory_order_relaxed) != my_gen) break;   // 버려짐 — 아무것도 만지지 않는다
             if(status){
                 if(status==BLADERF_ERR_TIMEOUT){
                     // is_fpga_configured: 1=정상, 0=미구성, <0=조회 실패(장치 이상).
@@ -817,12 +862,7 @@ void FFTViewer::capture_and_process(){
         rx_pos+=fft_input_size; rx_avail-=fft_input_size;
     }
     delete[] iq_buf;
-    if(dev_blade){
-        bladerf_enable_module(dev_blade, BLADERF_CHANNEL_RX(0), false);
-        bladerf_close(dev_blade);
-        dev_blade = nullptr;
-    }
-    sdr_temp_c.store(0, std::memory_order_relaxed);
+    blade_teardown();
 }
 // ── 캡처 공용: 누적 파워(pacc,fcnt) → dB 행 커밋 ─────────────────────────
 // 4개 SDR 백엔드(rtlsdr/bladerf/pluto/kraken)에 바이트동일하게 복붙돼 있던 블록의
@@ -831,6 +871,8 @@ void FFTViewer::capture_and_process(){
 void FFTViewer::commit_fft_row(const std::vector<float>& pacc, int fcnt){
     int fi=total_ffts%FFT_HISTORY_ROWS;
     float* rowp=fft_data.data()+fi*fft_size;
+    // 오토스케일 확정은 표본 복사 + nth_element 라 data_mtx 밖에서 한다 (accum 은 캡처 스레드 소유).
+    size_t as_fin_n=0; bool as_deadline=false;
     {std::lock_guard<std::mutex> lk(data_mtx);
      // current_spectrum은 UI 스레드 전용 > 캡처 쓰기 금지 (race 유발)
      // dB 변환: 10*log10(pacc/fcnt) = 3.0103*log2(pacc) - 10*log10(fcnt).
@@ -868,32 +910,11 @@ void FFTViewer::commit_fft_row(const std::vector<float>& pacc, int fcnt){
          float el_total=std::chrono::duration<float>(now_as-autoscale_start).count();
          bool  deadline=el_total>=AUTOSCALE_DEADLINE_S;   // 재트리거 폭주 시 강제 확정
          if((el>=1.0f||deadline)&&(autoscale_buf_full||autoscale_wp>0)){
-             size_t n=autoscale_buf_full?cap:autoscale_wp;
-             std::vector<float> tmp(autoscale_accum.begin(),
-                                    autoscale_accum.begin()+(ptrdiff_t)n);
-             size_t idx_lo=(size_t)(n*0.15f);
-             std::nth_element(tmp.begin(),tmp.begin()+(ptrdiff_t)idx_lo,tmp.end());
-             float noise=tmp[idx_lo];
-             float peak=*std::max_element(tmp.begin(),tmp.end());
-             // 창 하한의 기준이 되는 관측 최솟값. nth_element 가 idx_lo 앞을
-             // 이미 그보다 작은 것들로 갈라놨으므로 거기서만 찾으면 된다.
-             // 스퍼 하나에 창이 끌려가지 않게 하위 0.5% 분위수를 쓴다.
-             size_t idx_min=(size_t)(n*0.005f);
-             std::nth_element(tmp.begin(),tmp.begin()+(ptrdiff_t)idx_min,
-                              tmp.begin()+(ptrdiff_t)idx_lo);
-             float lo_db=tmp[idx_min];
-             autoscale_db_window(noise,peak,lo_db,display_power_min,display_power_max);
-             header.power_min=display_power_min;
-             header.power_max=display_power_max;
-             // 이제 진짜 창이 잡혔다 — 재접속이 이걸 기본값으로 되돌리지 않게 한다.
-             quant_window_valid = true;
-             bewe_log_push(0,"[autoscale]%s noise=%.1f peak=%.1f lo=%.1f → pmin=%.1f pmax=%.1f\n",
-                 deadline?" (deadline)":"", noise, peak, lo_db,
-                 display_power_min, display_power_max);
+             as_fin_n=autoscale_buf_full?cap:autoscale_wp;
+             as_deadline=deadline;
              autoscale_active=false; autoscale_init=false;
              autoscale_wp=0; autoscale_buf_full=false;
              autoscale_start=std::chrono::steady_clock::time_point{};
-             cached_sp_idx=-1;
          }
      }
      else {
@@ -931,5 +952,31 @@ void FFTViewer::commit_fft_row(const std::vector<float>& pacc, int fcnt){
      tm_add_time_tag(current_fft_idx);
      net_bcast_seq.fetch_add(1, std::memory_order_release);
      net_bcast_cv.notify_one();
+    }
+    if(as_fin_n){
+        const size_t n=as_fin_n;
+        std::vector<float> tmp(autoscale_accum.begin(),
+                               autoscale_accum.begin()+(ptrdiff_t)n);
+        size_t idx_lo=(size_t)(n*0.15f);
+        std::nth_element(tmp.begin(),tmp.begin()+(ptrdiff_t)idx_lo,tmp.end());
+        float noise=tmp[idx_lo];
+        float peak=*std::max_element(tmp.begin(),tmp.end());
+        // 창 하한의 기준이 되는 관측 최솟값. nth_element 가 idx_lo 앞을
+        // 이미 그보다 작은 것들로 갈라놨으므로 거기서만 찾으면 된다.
+        // 스퍼 하나에 창이 끌려가지 않게 하위 0.5% 분위수를 쓴다.
+        size_t idx_min=(size_t)(n*0.005f);
+        std::nth_element(tmp.begin(),tmp.begin()+(ptrdiff_t)idx_min,
+                         tmp.begin()+(ptrdiff_t)idx_lo);
+        float lo_db=tmp[idx_min];
+        {std::lock_guard<std::mutex> lk(data_mtx);
+         autoscale_db_window(noise,peak,lo_db,display_power_min,display_power_max);
+         header.power_min=display_power_min;
+         header.power_max=display_power_max;
+         // 이제 진짜 창이 잡혔다 — 재접속이 이걸 기본값으로 되돌리지 않게 한다.
+         quant_window_valid = true;
+         cached_sp_idx=-1;}
+        bewe_log_push(0,"[autoscale]%s noise=%.1f peak=%.1f lo=%.1f → pmin=%.1f pmax=%.1f\n",
+            as_deadline?" (deadline)":"", noise, peak, lo_db,
+            display_power_min, display_power_max);
     }
 }

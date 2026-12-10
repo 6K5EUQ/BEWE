@@ -9,6 +9,10 @@
 #include <algorithm>
 #include <chrono>
 #include <unistd.h>
+#include <mutex>
+
+extern std::mutex g_sdr_dev_mtx;   // hw_detect.cpp — set_gain 과 핸들 해제 직렬화
+extern std::atomic<uint32_t> g_cap_gen;   // hw_detect.cpp — 버린 캡처 스레드 세대
 
 // ADALM-Pluto 고정 파라미터 (RTL-SDR/BladeRF 경로와 호환)
 static constexpr uint32_t PLUTO_DEFAULT_SR = 3200000;  // 3.2 MSPS
@@ -114,12 +118,15 @@ bool FFTViewer::initialize_pluto(float cf_mhz, float sr_msps){
         iio_context_destroy(ctx); return false;
     }
 
-    pluto_ctx     = ctx;
-    pluto_phy_dev = phy;
-    pluto_rx_dev  = rxd;
-    pluto_rx_i_ch = ri;
-    pluto_rx_q_ch = rq;
-    pluto_rx_buf  = buf;
+    {   // 버린 캡처 스레드가 종료 시 락 아래 pluto_ctx 를 자기 것과 비교한다
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        pluto_ctx     = ctx;
+        pluto_phy_dev = phy;
+        pluto_rx_dev  = rxd;
+        pluto_rx_i_ch = ri;
+        pluto_rx_q_ch = rq;
+        pluto_rx_buf  = buf;
+    }
 
     hw = make_pluto_config(actual_sr);
     // 재초기화에서는 운용자 gain 을 지킨다 (bladerf_io.cpp 와 동일 이유).
@@ -144,6 +151,9 @@ bool FFTViewer::initialize_pluto(float cf_mhz, float sr_msps){
     current_spectrum.resize(fft_size,-100.0f);
 
     display_power_min=-100; display_power_max=0;
+    if(fft_plan){ bewe_fftw_destroy(fft_plan); fft_plan=nullptr; }
+    if(fft_in)  { fftwf_free(fft_in);  fft_in=nullptr; }
+    if(fft_out) { fftwf_free(fft_out); fft_out=nullptr; }
     fft_in =fftwf_alloc_complex(fft_size);
     fft_out=fftwf_alloc_complex(fft_size);
     memset(fft_in, 0, fft_size*sizeof(fftwf_complex));
@@ -162,6 +172,10 @@ bool FFTViewer::initialize_pluto(float cf_mhz, float sr_msps){
 // ── 캡처 루프 ────────────────────────────────────────────────────────────
 void FFTViewer::capture_and_process_pluto(){
     CapLifeGuard cap_life(&cap_exited);
+    // 이 스레드의 컨텍스트와 세대 — 버려진 뒤 새로 연 컨텍스트는 해제하지 않는다
+    // (bladerf_io.cpp 참조). 다르면 자기 ctx/buf 는 누수시킨다.
+    const uint32_t my_gen = g_cap_gen.load(std::memory_order_relaxed);
+    void* const my_ctx = pluto_ctx;
     auto* rxd = (struct iio_device*)pluto_rx_dev;
     auto* phy = (struct iio_device*)pluto_phy_dev;
     auto* buf = (struct iio_buffer*)pluto_rx_buf;
@@ -198,7 +212,8 @@ void FFTViewer::capture_and_process_pluto(){
 
     // sdr_stream_error 를 루프 조건에 포함: watchdog 등 외부에서 에러를 세팅했을 때
     // 캡처 스레드가 스스로 빠져나와야 재연결 경로의 cap.join() 이 영구 블록되지 않는다.
-    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)){
+    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)
+          && g_cap_gen.load(std::memory_order_relaxed) == my_gen){
         {
             auto now_t = std::chrono::steady_clock::now();
             if(std::chrono::duration<float>(now_t - temp_last).count() >= 2.0f){
@@ -224,6 +239,7 @@ void FFTViewer::capture_and_process_pluto(){
             if(need_buf > cur_buf_samps){
                 iio_buffer_destroy(buf);
                 buf = iio_device_create_buffer(rxd, need_buf, false);
+                pluto_rx_buf = buf;   // 실패 시 nullptr → pluto_release() 의 이중 destroy 방지
                 if(!buf){
                     fprintf(stderr,"Pluto: iio_buffer recreate failed (size=%d errno=%d)\n", need_buf, errno);
                     sdr_stream_error.store(true); break;
@@ -325,6 +341,7 @@ void FFTViewer::capture_and_process_pluto(){
              fft_data.assign((size_t)FFT_HISTORY_ROWS*fft_size,0);
              current_spectrum.assign(fft_size,-80.0f);
              total_ffts=0; current_fft_idx=0; cached_sp_idx=-1;}
+            LongWaterfall::request_rotate();   // SR changed → new file
             {std::lock_guard<std::mutex> lk(wf_events_mtx);
              wf_events.clear(); last_tagged_sec=-1;}
 
@@ -382,6 +399,7 @@ void FFTViewer::capture_and_process_pluto(){
         // ── RX ──
         if(rx_avail == 0){
             ssize_t nbytes = iio_buffer_refill(buf);
+            if(g_cap_gen.load(std::memory_order_relaxed) != my_gen) break;   // 버려짐 — 아무것도 만지지 않는다
             if(nbytes <= 0){
                 fprintf(stderr,"Pluto RX: refill=%zd - disconnected\n", nbytes);
                 sdr_stream_error.store(true);
@@ -471,13 +489,24 @@ void FFTViewer::capture_and_process_pluto(){
     }
 
     delete[] iq16;
-    pluto_release();
+    {
+        // 비교와 해제를 한 락 구간에서 한다 (pluto_release 본문과 같음 — 그 함수는 락을
+        // 스스로 잡아 여기서 부르면 비교 뒤 initialize_pluto 가 끼어들 틈이 생긴다).
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        if(pluto_ctx && pluto_ctx == my_ctx){
+            if(pluto_rx_buf){ iio_buffer_destroy((struct iio_buffer*)pluto_rx_buf); pluto_rx_buf=nullptr; }
+            iio_context_destroy((struct iio_context*)pluto_ctx); pluto_ctx=nullptr;
+            pluto_phy_dev=nullptr; pluto_rx_dev=nullptr; pluto_rx_i_ch=nullptr; pluto_rx_q_ch=nullptr;
+            sdr_temp_c.store(0, std::memory_order_relaxed);
+        }
+    }
 }
 
 // ── iio 핸들 해제 ────────────────────────────────────────────────────────
 // 캡처 루프 정상 종료 시 + /powercycle 이 USB 를 deauthorize 하기 직전에 부른다.
 // 후자에선 캡처가 뜨기 전이라 이미 null 일 수 있어 idempotent 해야 한다.
 void FFTViewer::pluto_release(){
+    std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);   // 호출자는 이 락을 쥐지 않는다
     if(pluto_rx_buf){ iio_buffer_destroy((struct iio_buffer*)pluto_rx_buf); pluto_rx_buf=nullptr; }
     if(pluto_ctx){ iio_context_destroy((struct iio_context*)pluto_ctx); pluto_ctx=nullptr; }
     pluto_phy_dev=nullptr; pluto_rx_dev=nullptr; pluto_rx_i_ch=nullptr; pluto_rx_q_ch=nullptr;

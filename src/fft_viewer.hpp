@@ -138,8 +138,10 @@ public:
     int   fft_input_size=DEFAULT_FFT_SIZE;  // 실제 입력 샘플 수 (윈도우 길이)
     float* win_buf=nullptr;                 // pre-computed Nuttall window (fft_input_size)
     float* mag_sq_buf=nullptr;              // VOLK magnitude squared buffer (fft_size)
-    bool  fft_size_change_req=false; int pending_fft_size=DEFAULT_FFT_SIZE;
-    bool  sr_change_req=false; float pending_sr_msps=61.44f; // 샘플레이트 변경 요청
+    // 네트/명령 스레드가 쓰고 캡처 스레드가 소비 — seq_cst: 값 store 후 플래그 store,
+    // 소비측은 플래그 확인 → false → 값 load 순서라 순서가 뒤집히지 않는다 (ARM64).
+    std::atomic<bool>  fft_size_change_req{false}; std::atomic<int> pending_fft_size{DEFAULT_FFT_SIZE};
+    std::atomic<bool>  sr_change_req{false}; std::atomic<float> pending_sr_msps{61.44f}; // 샘플레이트 변경 요청
     bool  texture_needs_recreate=false;
     int   current_fft_idx=0, last_wf_update_idx=-1;
     // 마지막으로 FFT 행이 갱신된 시각 (steady ms) — dec_gate fail-open 판정용.
@@ -883,6 +885,7 @@ public:
     // ── IQ Recording ──────────────────────────────────────────────────────
     std::atomic<bool>     rec_on{false}, rec_stop{false};
     std::thread           rec_thr;
+    std::mutex            rec_ctl_mtx;   // start_rec/stop_rec 직렬화 (rec_thr assign/join). 순서: rec_ctl_mtx → rec_entries_mtx
     std::atomic<size_t>   rec_rp{0};
     float                 rec_cf_mhz=0;
     uint32_t              rec_sr=0;
@@ -1201,10 +1204,14 @@ void run_streaming_viewer();
 
 // 캡처 스레드 수명 표시 RAII. 생성 시 cap_exited=false, 소멸(모든 return/예외
 // 경로) 시 true. /powercycle 이 join 을 포기할지 판단하는 데 쓴다.
+// 버려진(detach) 캡처 스레드가 늦게 끝나면서 새 캡처의 cap_exited 를 true 로
+// 덮지 않도록, 생성 시점의 세대(g_cap_gen)가 그대로일 때만 표시한다.
+extern std::atomic<uint32_t> g_cap_gen;
 struct CapLifeGuard {
     std::atomic<bool>* f;
-    explicit CapLifeGuard(std::atomic<bool>* p) : f(p) { f->store(false); }
-    ~CapLifeGuard(){ f->store(true); }
+    uint32_t gen;
+    explicit CapLifeGuard(std::atomic<bool>* p) : f(p), gen(g_cap_gen.load()) { f->store(false); }
+    ~CapLifeGuard(){ if(g_cap_gen.load()==gen) f->store(true); }
 };
 
 // ── 캡처 스레드 기동 (백엔드 디스패치) ────────────────────────────────────
@@ -1219,7 +1226,7 @@ inline void bewe_spawn_capture(FFTViewer& v, std::thread& cap){
     // (2026-08-11 DGS-2: 죽은 SDR 에 /rx start 를 쳤더니 SIGABRT/core-dump.)
     if(cap.joinable()){
         if(v.cap_exited.load()) cap.join();
-        else                    cap.detach();
+        else { cap.detach(); g_cap_gen.fetch_add(1, std::memory_order_relaxed); }
     }
     switch(v.hw.type){
         case HWType::BLADERF: cap = std::thread(&FFTViewer::capture_and_process,        &v); return;

@@ -289,7 +289,16 @@ void FFTViewer::rec_worker(){
     uint32_t safe_sr=std::max(1u,rec_sr);
     uint32_t decim=SigMF::exact_decim(msr,std::max(1u,msr/safe_sr)), actual_sr=msr/decim;
     WAVWriter wav;
-    if(!wav.open(rec_filename,actual_sr)){ rec_on.store(false); return; }
+    if(!wav.open(rec_filename,actual_sr)){
+        // 열기 실패: 미완료 RecEntry 와 메타를 남기지 않는다
+        {
+            std::lock_guard<std::mutex> lk(rec_entries_mtx);
+            rec_entries.erase(std::remove_if(rec_entries.begin(),rec_entries.end(),
+                [&](const RecEntry& e){return e.path==rec_filename;}),rec_entries.end());
+        }
+        remove(SigMF::meta_path(rec_filename).c_str());
+        rec_on.store(false); return;
+    }
     bewe_log("REC IQ: %.4f MHz  off=%.0fHz  decim=%u  SR=%u\n",rec_cf_mhz,off,decim,actual_sr);
 
     Oscillator osc; osc.set_freq((double)off,(double)msr);
@@ -390,7 +399,9 @@ void FFTViewer::rec_worker(){
 }
 
 void FFTViewer::start_rec(){
+    std::lock_guard<std::mutex> ctl(rec_ctl_mtx);
     if(rec_on.load()) return;
+    if(rec_thr.joinable()) rec_thr.join();   // 스스로 끝난 worker (열기 실패 등)
     int fi=selected_ch;
     if(fi<0||!channels[fi].filter_active){
         bewe_log("REC: no active channel selected\n"); return;
@@ -430,19 +441,20 @@ void FFTViewer::start_rec(){
         rec_entries.push_back(e);
     }
 
-    rec_thr=std::thread(&FFTViewer::rec_worker,this);
-    bewe_log("REC start ch%d → %s  SR=%u\n",fi,fn,rec_sr);
-
+    // 메타는 worker 시작 전에 쓴다 — 열기 실패 시 worker 가 지울 수 있게
     write_default_info_file(rec_filename, recorder_name(),
                             (double)rec_cf_mhz, (se-ss)*1000.0, 0.0,
                             "", login_get_id(), station_name.c_str(),
                             time(nullptr), rec_sr);
+    rec_thr=std::thread(&FFTViewer::rec_worker,this);
+    bewe_log("REC start ch%d → %s  SR=%u\n",fi,fn,rec_sr);
 }
 
 // 예약 전대역 녹음 — 호출 시점에 SDR 이 이미 CF=목표, SR=요청값으로 맞춰져 있다.
 // start_rec 과 같은 rec_worker 를 쓰되 채널 대신 SDR 전대역을 decim 없이 기록한다
 // (rec_cf_mhz = SDR CF → 믹서 오프셋 0, rec_sr = SDR SR → decim 1).
 bool FFTViewer::start_sched_fullband_rec(){
+    std::lock_guard<std::mutex> ctl(rec_ctl_mtx);
     if(rec_on.load()) return false;
     if(rec_thr.joinable()) rec_thr.join();
     rec_cf_mhz = (float)(header.center_frequency/1e6);
@@ -463,17 +475,21 @@ bool FFTViewer::start_sched_fullband_rec(){
         e.t_start=std::chrono::steady_clock::now();
         rec_entries.push_back(e);
     }
-    rec_thr=std::thread(&FFTViewer::rec_worker,this);
-    bewe_log("SCHED full-band REC start > %s  SR=%u\n",fn.c_str(),rec_sr);
     write_default_info_file(fn, recorder_name(),
                             (double)rec_cf_mhz, rec_sr/1000.0, 0.0,
                             "", login_get_id(), station_name.c_str(),
                             time(nullptr), rec_sr);
+    rec_thr=std::thread(&FFTViewer::rec_worker,this);
+    bewe_log("SCHED full-band REC start > %s  SR=%u\n",fn.c_str(),rec_sr);
     return true;
 }
 
 void FFTViewer::stop_rec(){
-    if(!rec_on.load()) return;
+    std::lock_guard<std::mutex> ctl(rec_ctl_mtx);
+    if(!rec_on.load()){
+        if(rec_thr.joinable()) rec_thr.join();   // 스스로 끝난 worker 회수
+        return;
+    }
     rec_stop.store(true);
     if(rec_thr.joinable()) rec_thr.join();
     rec_on.store(false);
@@ -482,10 +498,10 @@ void FFTViewer::stop_rec(){
 void FFTViewer::stop_audio_rec(int ch_idx){
     if(ch_idx<0||ch_idx>=MAX_CHANNELS) return;
     Channel& ch=channels[ch_idx];
-    if(!ch.audio_rec_on.load()) return;
-
-    ch.audio_rec_on.store(false,std::memory_order_release);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::lock_guard<std::mutex> rc(ch.rec_ctl_mtx);   // start/stop 직렬화 (→ rec_entries_mtx)
+    if(!ch.audio_rec_on.exchange(false,std::memory_order_acq_rel)) return;   // 동시 stop 중 하나만
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    while(ch.rec_inflight.load()) std::this_thread::yield();   // 진행 중 maybe_rec_* 종료 대기
 
     ch.audio_rec_drain();   // worker 정지 확인 후 잔여 스테이징 기록
     FILE* fp=ch.audio_rec_fp;
@@ -592,6 +608,14 @@ void FFTViewer::iq_only_worker(int ch_idx){
             off_hz = (float)(((double)ch_cf_mhz - cur_cf / 1e6) * 1e6 + dop_hz);
             osc.retune((double)off_hz, (double)msr);
         }
+        // Holding: 녹음은 maybe_rec_iq 가 어차피 버린다 — DDC 루프 전체를 건너뛴다.
+        if(ch.dem_paused.load(std::memory_order_relaxed)){
+            ch.iq_only_rp.store(ring_wp.load(std::memory_order_acquire), std::memory_order_release);
+            for(int k=0;k<4;k++){ lpi[k].s=lpq[k].s=0; }
+            acc_i=acc_q=0; acc_cnt=0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
         size_t wp = ring_wp.load(std::memory_order_acquire);
         size_t rp = ch.iq_only_rp.load(std::memory_order_relaxed);
         size_t lag = (wp - rp) & IQ_RING_MASK;
@@ -620,7 +644,7 @@ void FFTViewer::iq_only_worker(int ch_idx){
             float fq = (float)(acc_q / acc_cnt);
             acc_i = acc_q = 0; acc_cnt = 0;
             bool gate_open = ch.sq_gate.load(std::memory_order_relaxed);
-            ch.maybe_rec_iq(fi, fq, gate_open);
+            ch.maybe_rec_iq(fi, fq, gate_open, /*from_dem=*/false);
         }
         ch.iq_only_rp.store((rp + avail) & IQ_RING_MASK, std::memory_order_release);
     }
@@ -631,6 +655,9 @@ void FFTViewer::iq_only_worker(int ch_idx){
 void FFTViewer::start_iq_rec(int ch_idx){
     if(ch_idx<0||ch_idx>=MAX_CHANNELS) return;
     Channel& ch=channels[ch_idx];
+    // 진행 중 stop_iq_rec 과 직렬화 — 그 stop 이 새 fp 를 fclose 하거나 iq_only_thr 를
+    // 이중 join 하지 않게. 락 순서: rec_ctl_mtx → rec_entries_mtx.
+    std::lock_guard<std::mutex> rc(ch.rec_ctl_mtx);
     if(!ch.filter_active){
         bewe_log("IQ REC: ch%d not active\n",ch_idx); return;
     }
@@ -686,6 +713,8 @@ void FFTViewer::start_iq_rec(int ch_idx){
     ch.iq_rec_path=fn;
     ch.iq_sqr_state=Channel::SQR_IDLE;
     ch.iq_sqr_tail_remain=0;
+    // 작성자 하나만: 나중에 start_dem 이 dem_worker 를 띄워도 iq_only 녹음엔 쓰지 않는다
+    ch.iq_rec_by_dem.store(!use_iq_only, std::memory_order_relaxed);
     ch.iq_rec_on.store(true,std::memory_order_release);
 
     // demod path 없으면 IQ-only worker 시작
@@ -722,15 +751,16 @@ void FFTViewer::start_iq_rec(int ch_idx){
 void FFTViewer::stop_iq_rec(int ch_idx, bool push){
     if(ch_idx<0||ch_idx>=MAX_CHANNELS) return;
     Channel& ch=channels[ch_idx];
-    if(!ch.iq_rec_on.load()) return;
-
-    ch.iq_rec_on.store(false,std::memory_order_release);
+    std::lock_guard<std::mutex> rc(ch.rec_ctl_mtx);   // start/stop 직렬화 (→ rec_entries_mtx)
+    // exchange: 동시 stop(네트 콜백 mission_end + 메인루프 sched) 중 하나만 정리한다
+    if(!ch.iq_rec_on.exchange(false,std::memory_order_acq_rel)) return;
     // IQ-only worker stop & join (demod path 사용 중이면 no-op)
     if(ch.iq_only_run.load()){
         ch.iq_only_stop_req.store(true, std::memory_order_release);
         if(ch.iq_only_thr.joinable()) ch.iq_only_thr.join();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    while(ch.rec_inflight.load()) std::this_thread::yield();   // 진행 중 maybe_rec_* 종료 대기
 
     ch.iq_rec_drain();   // worker 정지 확인 후 잔여 스테이징 기록
     FILE* fp=ch.iq_rec_fp;
@@ -780,6 +810,7 @@ void FFTViewer::stop_iq_rec(int ch_idx, bool push){
 void FFTViewer::start_join_audio_rec(int ch_idx){
     if(ch_idx<0||ch_idx>=MAX_CHANNELS) return;
     Channel& ch=channels[ch_idx];
+    std::lock_guard<std::mutex> rc(ch.rec_ctl_mtx);   // start/stop 직렬화 (→ rec_entries_mtx)
     if(ch.audio_rec_on.load()) return;
 
     uint32_t asr = AUDIO_SR;
@@ -835,10 +866,10 @@ void FFTViewer::start_join_audio_rec(int ch_idx){
 void FFTViewer::stop_join_audio_rec(int ch_idx){
     if(ch_idx<0||ch_idx>=MAX_CHANNELS) return;
     Channel& ch=channels[ch_idx];
-    if(!ch.audio_rec_on.load()) return;
-
-    ch.audio_rec_on.store(false,std::memory_order_release);
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::lock_guard<std::mutex> rc(ch.rec_ctl_mtx);   // start/stop 직렬화 (→ rec_entries_mtx)
+    if(!ch.audio_rec_on.exchange(false,std::memory_order_acq_rel)) return;   // 동시 stop 중 하나만
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    while(ch.rec_inflight.load()) std::this_thread::yield();   // 진행 중 maybe_rec_* 종료 대기
 
     ch.audio_rec_drain();   // worker 정지 확인 후 잔여 스테이징 기록
     FILE* fp=ch.audio_rec_fp;

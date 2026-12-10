@@ -76,10 +76,23 @@ static void write_json_locked(){
     std::string dir = BEWEPaths::data_dir();
     mkdir(dir.c_str(), 0755);
     std::string path = file_path();
-    FILE* fp = fopen(path.c_str(), "w");
-    if(fp){ fwrite(out.data(), 1, out.size(), fp); fclose(fp); }
-    else fprintf(stderr, "[HostBandCategories] save failed: %s errno=%d\n",
-                 path.c_str(), errno);
+    // tmp + rename (host_state 와 같은 패턴) — 쓰는 중 전원이 나가도 기존 파일이 남는다.
+    // 빈/부분 파일이 남으면 다음 부팅에 기본값으로 덮여 편집이 사라진다.
+    std::string tmp  = path + ".tmp";
+    FILE* fp = fopen(tmp.c_str(), "w");
+    if(!fp){
+        fprintf(stderr, "[HostBandCategories] save: cannot open %s errno=%d\n", tmp.c_str(), errno);
+        return;
+    }
+    bool ok = (fwrite(out.data(), 1, out.size(), fp) == out.size());
+    if(fflush(fp) != 0) ok = false;
+    if(fclose(fp) != 0) ok = false;
+    if(!ok){
+        fprintf(stderr, "[HostBandCategories] save: write incomplete, keeping old %s\n", path.c_str());
+        remove(tmp.c_str());
+        return;
+    }
+    rename(tmp.c_str(), path.c_str());
 }
 
 void save_to_file(){

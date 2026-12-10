@@ -272,9 +272,14 @@ uint64_t fingerprint(const FFTViewer& v){
         const Channel& ch = v.channels[i];
         if(!ch.filter_active) continue;
         h = mix(h, (uint64_t)i);
-        h = mix(h, f2u(ch.s));
-        h = mix(h, f2u(ch.e));
-        h = mix(h, (uint64_t)effective_mode(ch));
+        // save() 가 쓰는 값과 1:1 — detect lock/release 마다 좁아지는 s/e·AM/FM 은
+        // 파일에 안 들어가므로 해시하지 않는다 (같은 내용 재저장 방지).
+        const bool det_on = ch.det_on.load();
+        h = mix(h, (uint64_t)det_on);
+        h = mix(h, (uint64_t)ch.sq_manual.load());
+        h = mix(h, f2u(det_on ? ch.det_s : ch.s));
+        h = mix(h, f2u(det_on ? ch.det_e : ch.e));
+        h = mix(h, (uint64_t)(det_on ? (int)Channel::DM_NONE : effective_mode(ch)));
         h = mix(h, (uint64_t)ch.audio_mask.load());
         h = mix(h, (uint64_t)(uint32_t)ch.pan);
         h = mix(h, f2u(ch.sq_threshold.load()));

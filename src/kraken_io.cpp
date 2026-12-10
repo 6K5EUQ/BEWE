@@ -38,6 +38,8 @@
 #include <thread>
 #include <vector>
 
+extern std::atomic<uint32_t> g_cap_gen;   // hw_detect.cpp — 버린 캡처 스레드 세대
+
 namespace {
 
 // ── DF 엔진 + ch0 스테이징 ───────────────────────────────────────────────
@@ -179,6 +181,7 @@ bool FFTViewer::initialize_kraken(float cf_mhz){
     current_spectrum.resize(fft_size,-100.0f);
 
     display_power_min=-100; display_power_max=0;
+    if(fft_plan){ bewe_fftw_destroy(fft_plan); fft_plan=nullptr; }
     if(fft_in)  { fftwf_free(fft_in);  fft_in=nullptr; }
     if(fft_out) { fftwf_free(fft_out); fft_out=nullptr; }
     fft_in =fftwf_alloc_complex(fft_size);
@@ -257,6 +260,8 @@ bool FFTViewer::initialize_kraken(float cf_mhz){
 // fft_input_size 슬라이스). RX 구간만 "엔진이 채워둔 스테이징 대기" 로 바뀐다.
 void FFTViewer::capture_and_process_kraken(){
     CapLifeGuard cap_life(&cap_exited);
+    // 버려진 캡처 스레드는 세대가 바뀌면 빠진다 (hw_detect.cpp g_cap_gen)
+    const uint32_t my_gen = g_cap_gen.load(std::memory_order_relaxed);
     auto& K = kst();
     if(!K.engine){ sdr_stream_error.store(true); return; }
 
@@ -288,7 +293,8 @@ void FFTViewer::capture_and_process_kraken(){
     int64_t  drop_log_ms = now_ms();
     uint64_t drop_seen   = 0;
 
-    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)){
+    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)
+          && g_cap_gen.load(std::memory_order_relaxed) == my_gen){
         if(capture_pause.load(std::memory_order_relaxed)){
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             rx_pos=0; rx_avail=0;
@@ -311,6 +317,38 @@ void FFTViewer::capture_and_process_kraken(){
             }
         }
 
+        // ── FFT size 변경 — off-lock 재할당 + atomic swap (rtlsdr_io 와 동일).
+        // iq16 은 프레임 단위 스테이징이라 크기 조정이 필요 없다.
+        if(fft_size_change_req){
+            fft_size_change_req=false; int ns=pending_fft_size;
+            int new_input = ns;
+            int new_fft_sz = ns * FFT_PAD_FACTOR;
+            bewe_fftw_destroy(fft_plan); fftwf_free(fft_in); fftwf_free(fft_out);
+            fft_in =fftwf_alloc_complex(new_fft_sz);
+            fft_out=fftwf_alloc_complex(new_fft_sz);
+            memset(fft_in, 0, new_fft_sz*sizeof(fftwf_complex));
+            fft_plan=bewe_fft_plan(new_fft_sz,fft_in,fft_out,FFTW_FORWARD,/*learn=*/false);
+            memset(fft_in, 0, new_fft_sz*sizeof(fftwf_complex));
+            if(win_buf) volk_free(win_buf);
+            win_buf=(float*)volk_malloc(new_input*sizeof(float), volk_get_alignment());
+            fill_nuttall_window(win_buf, new_input);
+            if(mag_sq_buf) volk_free(mag_sq_buf);
+            mag_sq_buf=(float*)volk_malloc(new_fft_sz*sizeof(float), volk_get_alignment());
+            rx_pos=0; rx_avail=0;
+            pacc.assign(new_fft_sz,0.0f); fcnt=0;
+            {std::lock_guard<std::mutex> lk(data_mtx);
+             fft_input_size=new_input;
+             fft_size=new_fft_sz;
+             time_average=hw.compute_time_average(fft_input_size);
+             header.fft_size=fft_size;
+             fft_data.assign((size_t)FFT_HISTORY_ROWS*fft_size,0);
+             current_spectrum.assign(fft_size,-80.0f);
+             total_ffts=0; current_fft_idx=0; cached_sp_idx=-1;}
+            texture_needs_recreate=true;
+            LongWaterfall::request_rotate();
+            continue;
+        }
+
         // ── 샘플레이트 변경 요청은 거부한다 ─────────────────────────────
         // 샘플레이트는 heimdall 의 daq_chain_config.ini 소유고 :5001 로 바꿀
         // 수단이 없다. 플래그만 내리고 알린다.
@@ -329,7 +367,9 @@ void FFTViewer::capture_and_process_kraken(){
             if(t - last_freq_ms >= kFreqCoalesceMs){
                 const float cf = pending_cf.load(std::memory_order_relaxed);
                 char err[128] = {};
-                if(K.engine->set_center_freq((uint64_t)(cf*1e6), err, sizeof err)){
+                const bool cf_ok = K.engine->set_center_freq((uint64_t)(cf*1e6), err, sizeof err);
+                if(g_cap_gen.load(std::memory_order_relaxed) != my_gen) break;   // 재보정 중 버려짐
+                if(cf_ok){
                     last_freq_ms = t;
                     rx_pos=0; rx_avail=0;
                     { std::lock_guard<std::mutex> lk(data_mtx);
@@ -371,6 +411,7 @@ void FFTViewer::capture_and_process_kraken(){
                     K.freelist.push_back(std::move(prev));
                 if(iq16.size() < n*2) iq16.resize(n*2);
             }
+            if(g_cap_gen.load(std::memory_order_relaxed) != my_gen) break;   // 버려짐 — 아무것도 만지지 않는다
             if(n == 0) continue;
 
             // IQ Ring + TM IQ 기록 (pluto/rtl 과 동일)

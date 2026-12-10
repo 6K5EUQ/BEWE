@@ -511,6 +511,23 @@ void FFTViewer::set_channel_detect(int ch_idx, bool on){
     if(net_srv) net_srv->broadcast_channel_sync(channels, MAX_CHANNELS);
 }
 
+// SDR 핸들 close 와 set_gain 직렬화 (hw_detect.cpp 정의, leaf 락)
+extern std::mutex g_sdr_dev_mtx;
+extern std::atomic<uint32_t> g_cap_gen;   // hw_detect.cpp — 버린 캡처 스레드 세대
+
+// 갇힌 캡처 스레드를 detach 한 직후 부른다. 세대를 올려 그 스레드가 깨어나는 즉시
+// 아무것도 만지지 않고 빠지게 하고, 그 스레드가 아직 쥐고 있을 수 있는 FFT 자원은
+// 해제하지 않고 놓는다(누수) — 이후 sdr_down/재연결/initialize 가 해제하면 깨어난
+// 스레드가 해제된 plan/버퍼를 만진다. 장치 핸들은 그 스레드가 종료하면서 자기 것일
+// 때만 닫는다 (*_io.cpp).
+void bewe_dem_clear_resume_mode(FFTViewer& v, int ch_idx);   // demod.cpp
+
+static void cap_abandon_leak(FFTViewer& v){
+    g_cap_gen.fetch_add(1, std::memory_order_relaxed);
+    v.fft_plan = nullptr; v.fft_in = nullptr; v.fft_out = nullptr;
+    v.win_buf = nullptr;  v.mag_sq_buf = nullptr;
+}
+
 // ── Signal handler ───────────────────────────────────────────────────────
 static std::atomic<bool> g_shutdown{false};
 static void sig_handler(int){ g_shutdown.store(true); }
@@ -1205,6 +1222,7 @@ void run_cli_host(){
                 bewe_log_push(2,"[CLI] RX stop: capture thread stuck - detaching\n");
                 cap.detach();   // joinable 인 채로 재대입하면 std::terminate
                 cap_abandoned = true;
+                cap_abandon_leak(v);   // 아래 FFT 해제는 null 이라 건너뛴다
             }
         }
         Mission::stop_utc0_worker();
@@ -1218,11 +1236,14 @@ void run_cli_host(){
         // 빠져나오는 즉시 자기 손으로 닫는다. 여기서 또 닫으면 이중 close 이고,
         // 그 스레드가 장치 락을 쥔 채라면 이 close 가 영영 반환하지 않는다.
         if(!cap_abandoned){
-            if(v.dev_blade){
-                bladerf_enable_module(v.dev_blade, BLADERF_CHANNEL_RX(0), false);
-                bladerf_close(v.dev_blade); v.dev_blade=nullptr;
+            {
+                std::lock_guard<std::mutex> dlk(g_sdr_dev_mtx);   // set_gain 과 직렬화
+                if(v.dev_blade){
+                    bladerf_enable_module(v.dev_blade, BLADERF_CHANNEL_RX(0), false);
+                    bladerf_close(v.dev_blade); v.dev_blade=nullptr;
+                }
+                if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
             }
-            if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
             v.pluto_release();  // Pluto: iio buffer/context 해제 (idempotent)
         }
         v.df_stop_engine();     // Kraken: Heimdall DAQ 연결 해제 (다른 SDR 이면 no-op)
@@ -1241,7 +1262,7 @@ void run_cli_host(){
             bewe_log_push(0,"[CLI] RX stopped - safe to unplug the SDR.\n");
         return true;
     };
-    auto sdr_up = [&](const char* why){
+    auto sdr_up = [&](const char* why, bool keep_sr = true){
         // rx_stopped(의도적 정지) 뿐 아니라 sdr_stream_error(스트림 사망) 에서도
         // 받아 준다. 예전엔 전자만 허용해서, /rx stop 을 안 친 채 SDR 이 죽으면
         // /rx start 가 조용히 거절됐다 — 운용자에겐 "명령이 안 먹는" 것으로 보인다.
@@ -1260,6 +1281,7 @@ void run_cli_host(){
         if(cur_cf < 0.1f) cur_cf = cf;
         float cur_sr = v.header.sample_rate / 1e6f;
         if(cur_sr < 0.1f) cur_sr = 61.44f;
+        if(!keep_sr) cur_sr = 0.f;   // SDR 종류 교체: 새 장치 기본 SR (0 = initialize 의 장치별 기본값)
         v.is_running = true;
         // Kraken 은 /rx stop 이 DAQ 유닛까지 내렸으므로 여기서 다시 올린다. 이미
         // 떠 있으면 systemctl start 는 no-op 이라 그냥 불러도 안전하다.
@@ -1396,9 +1418,20 @@ void run_cli_host(){
     // ── Server callbacks ─────────────────────────────────────────────────
     srv->cb.on_auth = [&,srv](const char* id, const char* pw,
                                uint8_t tier, uint8_t& idx) -> bool {
+        // 연결별 client_loop 스레드에서 동시에 불린다 → 카운터는 락 아래.
+        // 라운드로빈으로 돌되 아직 접속 중인 JOIN 의 index 는 건너뛴다
+        // (재사용되면 audio_mask 비트·region IQ 대상이 두 JOIN 사이에 섞인다).
+        static std::mutex idx_mtx;
         static uint8_t next=1;
-        idx = next++;
-        if(next>MAX_OPERATORS) next=1;
+        {
+            std::lock_guard<std::mutex> lk(idx_mtx);
+            idx = next;
+            for(int k=0;k<MAX_OPERATORS;k++){
+                uint8_t cand = (uint8_t)(1 + (next - 1 + k) % MAX_OPERATORS);
+                if(srv->find_op(cand).expired()){ idx = cand; break; }
+            }
+            next = (uint8_t)(idx % MAX_OPERATORS + 1);
+        }
         if(local_mode) local_relay_on_auth(idx);
         std::thread([&v, srv, local_mode](){
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -1465,6 +1498,10 @@ void run_cli_host(){
         if(mode<0||mode>2) return;   // NONE/AM/FM 외 거부 (구버전 JOIN 보호)
         static const char* mn[]={"NONE","AM","FM"};
         bewe_log_push(0, "[CMD:%s] CH%d mode > %s\n", who, idx, mn[mode]);
+        // Holding 중 보존된 옛 mode 를 먼저 지운다 — NONE 이면 범위 복귀 때 되살아나지 않게,
+        // AM/FM 이면 아래 start_dem 이 새 mode 로 다시 채운다. stop_dem 보다 먼저 지워야
+        // 그 사이 범위 복귀로 옛 mode 가 떠도 바로 아래 stop_dem 이 내린다.
+        bewe_dem_clear_resume_mode(v, idx);
         v.stop_dem(idx,false);   // 오디오 모드만 변경 — IQ-탭 디코더 보존 (decode 는 모드 무관)
         auto dm=(Channel::DemodMode)mode;
         v.channels[idx].mode=dm;
@@ -1554,10 +1591,21 @@ void run_cli_host(){
         static std::atomic<uint32_t> g_req_id{1000};
         uint32_t req_id_val = g_req_id.fetch_add(1);
         std::thread([&v,srv,fl,fh,time_start_ms,time_end_ms,samp_start,samp_end,oidx,req_conn,fname,sid,&central_cli,req_id_val,local_mode](){
+          bool busy_held = false;   // rec_busy_flag 를 이 스레드가 쥐었는지 (예외 시 남의 것 해제 방지)
           try {
             uint32_t req_id = req_id_val;
-            for(int w=0;w<200&&v.rec_busy_flag.load();w++)
+            // v.region 은 공유 — 동시 요청이 서로 덮어쓰지 않게 원자적으로 획득한다.
+            // 10초 안에 못 잡으면 거절 (예전엔 그냥 진행해 앞 요청의 대역/구간을 덮었다).
+            for(int w=0;;w++){
+                bool exp=false;
+                if(v.rec_busy_flag.compare_exchange_strong(exp, true)){ busy_held=true; break; }
+                if(w>=200){
+                    bewe_log_push(0,"[CLI] region request rejected - previous region save still busy\n");
+                    if(srv) srv->send_region_response((int)oidx, false);
+                    return;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
             v.region.fft_top=0; v.region.fft_bot=0; // 사용 안 함 (samp/time 기반)
             v.region.freq_lo=fl; v.region.freq_hi=fh;
             v.region.time_start_ms=time_start_ms;
@@ -1565,7 +1613,6 @@ void run_cli_host(){
             v.region.samp_start=samp_start;
             v.region.samp_end=samp_end;
             v.region.active=true;
-            v.rec_busy_flag.store(true);
             v.region.active = false;
             if(srv){
                 PktIqProgress prog{};
@@ -1578,7 +1625,7 @@ void run_cli_host(){
                 (int)v.tm_iq_on.load(), (long long)v.tm_iq_write_sample,
                 (long long)time_start_ms, (long long)time_end_ms);
             std::string path = v.do_region_save_work();
-            v.rec_busy_flag.store(false);
+            v.rec_busy_flag.store(false); busy_held = false;
             bewe_log_push(0,"[CLI] region_save done: path='%s'\n", path.c_str());
             if(path.empty()){
                 if(srv) srv->send_region_response((int)oidx, false);
@@ -1699,10 +1746,10 @@ void run_cli_host(){
             }
           } catch(const std::exception& e){
             bewe_log_push(0,"[CLI] region thread exception: %s\n", e.what());
-            v.rec_busy_flag.store(false);
+            if(busy_held) v.rec_busy_flag.store(false);
           } catch(...){
             bewe_log_push(0,"[CLI] region thread unknown exception\n");
-            v.rec_busy_flag.store(false);
+            if(busy_held) v.rec_busy_flag.store(false);
           }
         }).detach();
     };
@@ -2017,6 +2064,91 @@ void run_cli_host(){
             bewe_log_push(0,"[BEWE CLI] LOCAL station: 127.0.0.1:%d  cmd=%s\n",
                           host_port, LocalStation::path("cmd").c_str());
 
+        // ── Host-owned band plan (~/BEWE/band_plan.json) ────────
+        // Load from disk on host start, mirror into v.band_segments,
+        // accept JOIN/HOST edits, persist + rebroadcast.
+        HostBandPlan::load_from_file();
+        HostBandPlan::rebuild_cache();
+        auto mirror_into_v = [&v](){
+            PktBandPlan bp{};
+            HostBandPlan::snapshot_pkt(bp);
+            std::lock_guard<std::mutex> lk(v.band_mtx);
+            v.band_segments.clear();
+            int n = std::min<int>((int)bp.count, MAX_BAND_SEGMENTS);
+            for(int i=0;i<n;i++){
+                const auto& be = bp.entries[i];
+                if(!be.valid) continue;
+                FFTViewer::BandSegment s;
+                s.freq_lo_mhz = be.freq_lo_mhz;
+                s.freq_hi_mhz = be.freq_hi_mhz;
+                s.category    = be.category;
+                strncpy(s.label,       be.label,       sizeof(s.label)-1);
+                strncpy(s.description, be.description, sizeof(s.description)-1);
+                v.band_segments.push_back(s);
+            }
+        };
+        mirror_into_v();
+        auto rebroadcast_band_plan = [&v, mirror_into_v](){
+            HostBandPlan::save_to_file();
+            HostBandPlan::rebuild_cache();
+            PktBandPlan bp{};
+            HostBandPlan::snapshot_pkt(bp);
+            if(v.net_srv) v.net_srv->broadcast_band_plan(bp);
+            mirror_into_v();
+        };
+        srv->cb.on_band_add = [rebroadcast_band_plan](const PktBandEntry& e){
+            if(HostBandPlan::apply_add(e)) rebroadcast_band_plan();
+        };
+        srv->cb.on_band_update = [rebroadcast_band_plan](const PktBandEntry& e){
+            if(HostBandPlan::apply_update(e)) rebroadcast_band_plan();
+        };
+        srv->cb.on_band_remove = [rebroadcast_band_plan](const PktBandRemove& r){
+            if(HostBandPlan::apply_remove(r)) rebroadcast_band_plan();
+        };
+
+        // ── Host-owned band categories (~/BEWE/band_categories.json) ─
+        HostBandCategories::load_from_file();
+        HostBandCategories::rebuild_cache();
+        auto rebroadcast_band_cat = [&v](){
+            HostBandCategories::save_to_file();
+            HostBandCategories::rebuild_cache();
+            PktBandCatSync cs{};
+            HostBandCategories::snapshot_pkt(cs);
+            if(v.net_srv) v.net_srv->broadcast_band_categories(cs);
+        };
+        srv->cb.on_band_cat_upsert = [rebroadcast_band_cat](const PktBandCategory& c){
+            if(HostBandCategories::apply_upsert(c)) rebroadcast_band_cat();
+        };
+        srv->cb.on_band_cat_delete = [rebroadcast_band_cat](uint8_t id){
+            if(HostBandCategories::apply_delete(id)) rebroadcast_band_cat();
+        };
+
+        // ── SIGINT Mission System ──────────────────────────────
+        // JOIN이 보낸 미션 명령을 HOST가 실행 (op_name으로 started_by 채움).
+        srv->cb.on_mission_start = [&v](int op_index, const char* who){
+            bool ok = v.mission_start(who ? who : "join",
+                                      (uint8_t)op_index, /*rollover=*/false);
+            bewe_log_push(0, "[CLI-HOST] on_mission_start op=%d who='%s' → ok=%d state=%d\n",
+                          op_index, who ? who : "", (int)ok, (int)v.mission_state);
+            // ok=false이면 mission_start 내부 broadcast가 안 일어남.
+            // 그 경우라도 현재 상태를 JOIN에 알려 stale UI를 갱신.
+            if(!ok) v.mission_broadcast_sync();
+        };
+        srv->cb.on_mission_end = [&v](int op_index, const char* who){
+            (void)op_index; (void)who;
+            v.mission_end();
+        };
+        srv->cb.on_mission_list_req = [&v](int op_index, const char* who){
+            (void)op_index; (void)who;
+            v.mission_broadcast_sync();
+        };
+        srv->cb.on_mission_delete = [&v](int op_index, const char* who,
+                                          const PktMissionDelete& d){
+            (void)op_index; (void)who;
+            char code[9] = {}; memcpy(code, d.code, 8);
+            v.mission_delete((int)d.year, code);
+        };
+
         // Central MUX adapter
         if(central_host[0] != '\0'){
             std::string sid = v.station_name + "_" + std::string(login_get_id());
@@ -2184,91 +2316,6 @@ void run_cli_host(){
                     v.sched_active_idx = new_active;
                     bewe_log_push(0, "[Central] restored %d scheduled entries\n", (int)v.sched_entries.size());
                 });
-
-                // ── Host-owned band plan (~/BEWE/band_plan.json) ────────
-                // Load from disk on host start, mirror into v.band_segments,
-                // accept JOIN/HOST edits, persist + rebroadcast.
-                HostBandPlan::load_from_file();
-                HostBandPlan::rebuild_cache();
-                auto mirror_into_v = [&v](){
-                    PktBandPlan bp{};
-                    HostBandPlan::snapshot_pkt(bp);
-                    std::lock_guard<std::mutex> lk(v.band_mtx);
-                    v.band_segments.clear();
-                    int n = std::min<int>((int)bp.count, MAX_BAND_SEGMENTS);
-                    for(int i=0;i<n;i++){
-                        const auto& be = bp.entries[i];
-                        if(!be.valid) continue;
-                        FFTViewer::BandSegment s;
-                        s.freq_lo_mhz = be.freq_lo_mhz;
-                        s.freq_hi_mhz = be.freq_hi_mhz;
-                        s.category    = be.category;
-                        strncpy(s.label,       be.label,       sizeof(s.label)-1);
-                        strncpy(s.description, be.description, sizeof(s.description)-1);
-                        v.band_segments.push_back(s);
-                    }
-                };
-                mirror_into_v();
-                auto rebroadcast_band_plan = [&v, mirror_into_v](){
-                    HostBandPlan::save_to_file();
-                    HostBandPlan::rebuild_cache();
-                    PktBandPlan bp{};
-                    HostBandPlan::snapshot_pkt(bp);
-                    if(v.net_srv) v.net_srv->broadcast_band_plan(bp);
-                    mirror_into_v();
-                };
-                srv->cb.on_band_add = [rebroadcast_band_plan](const PktBandEntry& e){
-                    if(HostBandPlan::apply_add(e)) rebroadcast_band_plan();
-                };
-                srv->cb.on_band_update = [rebroadcast_band_plan](const PktBandEntry& e){
-                    if(HostBandPlan::apply_update(e)) rebroadcast_band_plan();
-                };
-                srv->cb.on_band_remove = [rebroadcast_band_plan](const PktBandRemove& r){
-                    if(HostBandPlan::apply_remove(r)) rebroadcast_band_plan();
-                };
-
-                // ── Host-owned band categories (~/BEWE/band_categories.json) ─
-                HostBandCategories::load_from_file();
-                HostBandCategories::rebuild_cache();
-                auto rebroadcast_band_cat = [&v](){
-                    HostBandCategories::save_to_file();
-                    HostBandCategories::rebuild_cache();
-                    PktBandCatSync cs{};
-                    HostBandCategories::snapshot_pkt(cs);
-                    if(v.net_srv) v.net_srv->broadcast_band_categories(cs);
-                };
-                srv->cb.on_band_cat_upsert = [rebroadcast_band_cat](const PktBandCategory& c){
-                    if(HostBandCategories::apply_upsert(c)) rebroadcast_band_cat();
-                };
-                srv->cb.on_band_cat_delete = [rebroadcast_band_cat](uint8_t id){
-                    if(HostBandCategories::apply_delete(id)) rebroadcast_band_cat();
-                };
-
-                // ── SIGINT Mission System ──────────────────────────────
-                // JOIN이 보낸 미션 명령을 HOST가 실행 (op_name으로 started_by 채움).
-                srv->cb.on_mission_start = [&v](int op_index, const char* who){
-                    bool ok = v.mission_start(who ? who : "join",
-                                              (uint8_t)op_index, /*rollover=*/false);
-                    bewe_log_push(0, "[CLI-HOST] on_mission_start op=%d who='%s' → ok=%d state=%d\n",
-                                  op_index, who ? who : "", (int)ok, (int)v.mission_state);
-                    // ok=false이면 mission_start 내부 broadcast가 안 일어남.
-                    // 그 경우라도 현재 상태를 JOIN에 알려 stale UI를 갱신.
-                    if(!ok) v.mission_broadcast_sync();
-                };
-                srv->cb.on_mission_end = [&v](int op_index, const char* who){
-                    (void)op_index; (void)who;
-                    v.mission_end();
-                };
-                srv->cb.on_mission_list_req = [&v](int op_index, const char* who){
-                    (void)op_index; (void)who;
-                    v.mission_broadcast_sync();
-                };
-                srv->cb.on_mission_delete = [&v](int op_index, const char* who,
-                                                  const PktMissionDelete& d){
-                    (void)op_index; (void)who;
-                    char code[9] = {}; memcpy(code, d.code, 8);
-                    v.mission_delete((int)d.year, code);
-                };
 
                 // 새 JOIN이 Central을 통해 들어오면 cached band plan + category 즉시 푸시
                 central_cli.set_on_central_conn_open([&v, &central_cli](uint16_t cid){
@@ -2832,30 +2879,44 @@ void run_cli_host(){
             }
         }
 
+        // ── rec_entries / file_xfers 정리 (60s) ─────────────────────────
+        // 헤드리스 HOST 엔 이를 치우는 렌더(STATUS-RECORD)가 없어 무한히 쌓인다.
+        // 끝난 녹음·region 요청 항목만 10분 지나면 버린다 (진행 중 녹음은 유지).
+        {
+            static auto prune_last = clk::now();
+            if(clk::now() - prune_last >= std::chrono::seconds(60)){
+                prune_last = clk::now();
+                const auto cutoff = std::chrono::steady_clock::now() - std::chrono::minutes(10);
+                {
+                    std::lock_guard<std::mutex> lk(v.rec_entries_mtx);
+                    v.rec_entries.erase(std::remove_if(v.rec_entries.begin(), v.rec_entries.end(),
+                        [&](const FFTViewer::RecEntry& e){
+                            return (e.finished || e.req_state == FFTViewer::RecEntry::REQ_CONFIRMED)
+                                   && e.t_start < cutoff;
+                        }), v.rec_entries.end());
+                }
+                {
+                    std::lock_guard<std::mutex> lk(v.file_xfer_mtx);
+                    v.file_xfers.erase(std::remove_if(v.file_xfers.begin(), v.file_xfers.end(),
+                        [](const FFTViewer::FileXfer& x){ return x.finished; }), v.file_xfers.end());
+                }
+            }
+        }
+
         // ── SDR 런타임 교체 ──────────────────────────────────────────────
         if(v.pending_sdr_switch.load()){
             v.pending_sdr_switch.store(false);
             std::string new_sdr;
             { std::lock_guard<std::mutex> lk(v.pending_sdr_mtx); new_sdr = v.pending_sdr_name; }
             bewe_log_push(0, "[CLI][SDR] switching to %s ...\n", new_sdr.c_str());
-            float cur_cf = (float)(v.header.center_frequency / 1e6);
-            for(int ci=0; ci<MAX_CHANNELS; ci++){ v.stop_dem(ci); }
-            v.is_running = false;
-            v.sdr_stream_error.store(true);
-            if(cap.joinable()) cap.join();
-            v.dev_blade = nullptr; v.dev_rtl = nullptr;
-            v.pluto_ctx=nullptr; v.pluto_phy_dev=nullptr; v.pluto_rx_dev=nullptr;
-            v.pluto_rx_i_ch=nullptr; v.pluto_rx_q_ch=nullptr; v.pluto_rx_buf=nullptr;
+            // /rx stop · /rx start 와 같은 몸통: 복조 모드·디코더 보존, 갇힌 캡처는 USB reset
+            // 후 detach, 장치 핸들 close, HIST rotate 까지 그쪽이 한다.
+            if(!v.rx_stopped.load()) sdr_down("switch");
             g_sdr_force = new_sdr;
-            v.is_running = true;
-            if(v.initialize(cur_cf, 0.f)){
-                v.set_gain(v.gain_db);
-                v.sdr_stream_error.store(false);
-                bewe_spawn_capture(v, cap);
+            if(sdr_up("switch", /*keep_sr=*/false))
                 bewe_log_push(0,"[CLI][SDR] switched to %s\n", new_sdr.c_str());
-            } else {
+            else
                 bewe_log_push(2,"[CLI][SDR] switch to %s FAILED\n", new_sdr.c_str());
-            }
         }
 
         // ── 복구 3단계 공통: SDR 정지 + USB 재열거 ────────────────────────
@@ -2931,6 +2992,7 @@ void run_cli_host(){
                                     "detaching and proceeding with re-enumeration\n", tag);
                     cap.detach();   // joinable 인 채로 재대입하면 std::terminate
                     cap_abandoned = true;
+                    cap_abandon_leak(v);   // 이어지는 재연결 경로가 FFT 자원을 해제하지 않게
                 }
             }
 
@@ -2939,10 +3001,13 @@ void run_cli_host(){
             // 장치 락을 쥔 채라면 이 close 가 반환하지 않아 정작 재열거에 도달을 못 한다.
             // 어차피 바로 뒤 재열거가 장치를 무효화하므로 남은 핸들은 커널이 회수한다.
             if(!cap_abandoned){
-                if(v.dev_blade){
-                    bladerf_close(v.dev_blade); v.dev_blade = nullptr;
+                {
+                    std::lock_guard<std::mutex> dlk(g_sdr_dev_mtx);   // set_gain 과 직렬화
+                    if(v.dev_blade){
+                        bladerf_close(v.dev_blade); v.dev_blade = nullptr;
+                    }
+                    if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl = nullptr; }
                 }
-                if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl = nullptr; }
                 // Pluto: 정상 종료면 캡처 루프가 이미 정리했지만, 캡처가 뜨기 전에
                 // 명령이 들어온 경우엔 컨텍스트가 살아 있다. 남으면 libiio 의 USB 클레임
                 // 때문에 deauthorize 가 깨끗하게 안 된다.
@@ -3079,30 +3144,18 @@ void run_cli_host(){
             NetServer* srv_ptr = v.net_srv;
             std::atomic<bool>* bcast_pause_ptr = &v.net_bcast_pause;
             CentralClient* central_ptr = &central_cli;
-            FFTViewer* vp = &v;
-            std::string rh = central_host;
-            int rp = central_port;
-            std::thread([srv_ptr, bcast_pause_ptr, central_ptr, vp, rh, rp](){
+            std::thread([srv_ptr, bcast_pause_ptr, central_ptr](){
                 std::this_thread::sleep_for(std::chrono::seconds(1));
                 srv_ptr->flush_clients();
                 srv_ptr->resume_broadcast();
                 bcast_pause_ptr->store(false, std::memory_order_relaxed);
                 srv_ptr->broadcast_heartbeat(0);
                 srv_ptr->broadcast_chat("SYSTEM", "Chassis 2 stable ...");
-                if(!central_ptr->is_central_connected() && !rh.empty()){
-                    central_ptr->stop_mux_adapter();
-                    std::string sid = vp->station_name + "_" + std::string(login_get_id());
-                    int rfd = central_ptr->open_room(
-                        rh, rp, sid, vp->station_name,
-                        vp->station_lat, vp->station_lon,
-                        (uint8_t)login_get_tier());
-                    if(rfd >= 0){
-                        central_ptr->start_mux_adapter(rfd,
-                            [vp](int fd2){ if(vp->net_srv) vp->net_srv->inject_fd(fd2); },
-                            [vp](){ return vp->net_srv ? (uint8_t)vp->net_srv->client_count() : (uint8_t)0; });
-                        bewe_log_push(0,"[CLI] Central reconnected after chassis 2 reset\n");
-                    }
-                } else if(central_ptr->is_central_connected()){
+                // Central 이 끊겨 있으면 재접속은 auto-reconnect 스레드(reconnect_fn)에 맡긴다.
+                // 끊김 콜백이 이미 그 스레드를 돌리고 있다 — 여기서 따로 open_room +
+                // start_mux_adapter 를 하면 그 스레드와 mux 스레드를 동시에 재대입하고,
+                // on_disconnect 없이 mux 를 띄워 다음 단절 때 재접속이 영영 안 된다.
+                if(central_ptr->is_central_connected()){
                     central_ptr->send_net_reset(1);
                 }
                 bewe_log_push(0,"[CLI] Chassis 2 stable\n");
@@ -3297,8 +3350,11 @@ void run_cli_host(){
                 if(sdr_usb_ids(v.hw.type, &rvid, &rpid, &rlabel)){
                     usb_reset_in_progress.store(true);
                     // 핸들이 열려 있으면 리셋 후 stale fd 가 남는다. 종류별로 닫는다.
-                    if(v.dev_blade){ bladerf_close(v.dev_blade); v.dev_blade=nullptr; }
-                    if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
+                    {
+                        std::lock_guard<std::mutex> dlk(g_sdr_dev_mtx);   // set_gain 과 직렬화
+                        if(v.dev_blade){ bladerf_close(v.dev_blade); v.dev_blade=nullptr; }
+                        if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
+                    }
                     v.pluto_release();
                     std::thread([&usb_reset_in_progress, rvid, rpid, rlabel](){
                         bewe_log_push(0,"[CLI] chassis 1 reset: USB reset %s...\n", rlabel);
@@ -4037,13 +4093,40 @@ void run_cli_host(){
     v.net_bcast_stop.store(true);
     v.net_bcast_cv.notify_all();
     if(v.net_bcast_thr.joinable()) v.net_bcast_thr.join();
-    if(v.net_srv){ v.net_srv->stop(); delete v.net_srv; v.net_srv=nullptr; }
-    if(!v.remote_mode && cap.joinable()) cap.join();
-    if(v.dev_blade){
-        bladerf_enable_module(v.dev_blade, BLADERF_CHANNEL_RX(0), false);
-        bladerf_close(v.dev_blade); v.dev_blade=nullptr;
+    // 캡처를 net_srv 보다 먼저 내린다 — 캡처 스레드가 net_srv 로 broadcast 한다.
+    // 블로킹 read 에 갇혀 있으면 sdr_down 과 같이 USB reset 으로 깨우고, 그래도 안 나오면
+    // detach 한다 (plain join 은 systemd 90초 SIGKILL 까지 멈춘다).
+    bool cap_abandoned = false;
+    if(!v.remote_mode && cap.joinable()){
+        uint16_t dvid = 0, dpid = 0; const char* dlabel = "SDR";
+        sdr_usb_ids(v.hw.type, &dvid, &dpid, &dlabel);
+        for(int attempt = 0; attempt < 5 && !v.cap_exited.load(); attempt++){
+            if(attempt && dvid) usb_reset_vidpid(dvid, dpid, dlabel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+        if(v.cap_exited.load()){
+            cap.join();
+        } else {
+            bewe_log_push(2,"[BEWE CLI] capture thread stuck - detaching\n");
+            cap.detach();
+            cap_abandoned = true;
+            cap_abandon_leak(v);
+        }
     }
-    if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
+    if(v.net_srv){
+        const bool ns_ok = v.net_srv->stop();   // false = client_loop 가 아직 살아 있다
+        NetServer* ns = v.net_srv; v.net_srv=nullptr;
+        // 버린 캡처나 살아 남은 client_loop 가 아직 쥐고 있을 수 있다 — 종료 직전이라 누수 무해
+        if(ns_ok && !cap_abandoned) delete ns;
+    }
+    if(!cap_abandoned){
+        std::lock_guard<std::mutex> dlk(g_sdr_dev_mtx);
+        if(v.dev_blade){
+            bladerf_enable_module(v.dev_blade, BLADERF_CHANNEL_RX(0), false);
+            bladerf_close(v.dev_blade); v.dev_blade=nullptr;
+        }
+        if(v.dev_rtl){ rtlsdr_close(v.dev_rtl); v.dev_rtl=nullptr; }
+    }
     v.sa_cleanup();
     v.eid_cleanup();
 

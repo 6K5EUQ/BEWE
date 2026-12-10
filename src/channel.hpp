@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <thread>
+#include <mutex>
 #include <atomic>
 #include <functional>
 
@@ -145,9 +146,24 @@ struct Channel {
         fwrite("data",1,4,fp); w32(db);
     }
 
+    // 녹음 버퍼/fp 를 만지는 중인 워커 수. stop_*_rec 은 on 플래그를 내린 뒤 0 이 될 때까지
+    // 기다렸다가 drain/fclose 한다 (Dekker: 워커 inc→on 재확인, stop 은 on=false→inflight 확인; seq_cst).
+    std::atomic<int> rec_inflight{0};
+    // start_/stop_ iq·audio rec 직렬화 (제어 경로 전용 — 샘플 워커는 잡지 않는다).
+    // 없으면 진행 중 stop 이 새 start 의 fp 를 fclose 하거나 iq_only_thr 를 이중 join 한다.
+    // 락 순서: rec_ctl_mtx → rec_entries_mtx (안에서 rec_entries_mtx 를 잡는다).
+    std::mutex rec_ctl_mtx;
+    struct RecInflight {
+        std::atomic<int>& n;
+        explicit RecInflight(std::atomic<int>& c) : n(c) { n.fetch_add(1); }
+        ~RecInflight(){ n.fetch_sub(1, std::memory_order_release); }
+    };
+
     // demod worker에서 호출: 스컬치 기반 녹음 상태머신
     inline void maybe_rec_audio(float out, bool gate_open){
-        if(!audio_rec_on.load(std::memory_order_relaxed)) return;
+        if(!audio_rec_on.load(std::memory_order_relaxed)) return;   // 비녹음 fast path
+        RecInflight rg(rec_inflight);
+        if(!audio_rec_on.load()) return;
         if(!audio_rec_fp) return;
         if(dem_paused.load(std::memory_order_relaxed)) return; // Holding 중 쓰기 정지
 
@@ -202,13 +218,21 @@ struct Channel {
     uint32_t          iq_rec_sr      = 0;
     float             iq_rec_gain    = 1.f;   // 입력(hw.iq_scale 정규화) → ring 풀스케일 정규화 (start_iq_rec 이 설정)
     std::string       iq_rec_path;
+    // 이 녹음의 유일한 작성자: true = dem_worker(demod-piggyback), false = iq_only_worker.
+    // 둘이 같은 iq_rec_buf/fp 에 쓰면 안 된다. start_iq_rec 이 iq_rec_on 을 올리기 전에 정한다.
+    std::atomic<bool> iq_rec_by_dem{false};
     int      iq_sqr_state       = SQR_IDLE;
     uint32_t iq_sqr_tail_remain = 0;
 
     // 라이브 IQ 녹음은 raw int16 stereo(.sigmf-data)로 append. 헤더 없음.
     // 메타(cf/시각/SR)는 .sigmf-meta 파일이 담는다 (start_iq_rec에서 생성).
-    inline void maybe_rec_iq(float fi, float fq, bool gate_open){
-        if(!iq_rec_on.load(std::memory_order_relaxed)) return;
+    // from_dem: 호출자가 dem_worker 인지. 작성자가 아니면 버린다 (on 재확인 뒤에 읽어야
+    // 그 녹음의 iq_rec_by_dem 이 보인다 — start 가 플래그를 on 보다 먼저 쓴다).
+    inline void maybe_rec_iq(float fi, float fq, bool gate_open, bool from_dem){
+        if(!iq_rec_on.load(std::memory_order_relaxed)) return;   // 비녹음 fast path
+        RecInflight rg(rec_inflight);
+        if(!iq_rec_on.load()) return;
+        if(iq_rec_by_dem.load(std::memory_order_relaxed) != from_dem) return;
         if(!iq_rec_fp) return;
         if(dem_paused.load(std::memory_order_relaxed)) return; // Holding 중 쓰기 정지
         // 예약 녹음(force_all): squelch 무시하고 전 구간 실신호 녹음

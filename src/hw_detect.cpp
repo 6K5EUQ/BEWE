@@ -6,6 +6,17 @@
 #include <cstring>
 #include <cstdlib>
 #include <string>
+#include <mutex>
+
+// SDR 장치 핸들(dev_blade/dev_rtl/pluto_*) 닫기·재열기와 set_gain(네트워크/메인 스레드)을
+// 직렬화한다. 핸들을 닫거나 바꾸는 쪽은 close+null(또는 새 핸들 대입) 구간만 이 락을 잡고,
+// 락을 쥔 채 set_gain 을 부르지 않는다 (leaf 락 — 안에서 다른 락을 잡지 않음).
+std::mutex g_sdr_dev_mtx;
+
+// 캡처 스레드 세대. HOST 가 갇힌 캡처 스레드를 detach(버림)할 때 1 올린다.
+// 각 캡처 루프는 시작 시 값을 들고 있다가 달라지면 아무것도 만지지 않고 빠진다 —
+// 버린 스레드가 깨어나 새 캡처의 plan/핸들을 쓰거나 sdr_stream_error 를 세우지 않게.
+std::atomic<uint32_t> g_cap_gen{0};
 
 // 전역 강제 선택자 (main --sdr / cli_host SDR 전환에서 설정). 빈 문자열 = 자동 감지.
 // "bladerf" / "rtlsdr" / "pluto" / "kraken" 중 하나.
@@ -137,10 +148,12 @@ void FFTViewer::set_gain(float db){
     if(hw.type == HWType::BLADERF){
         int gain_int = (int)(db + 0.5f);
         // FPGA 모드 전환 중엔 캡처 스레드가 핸들을 닫았다 다시 연다 (bladerf_io.cpp)
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
         if(dev_blade) bladerf_set_gain(dev_blade, BLADERF_CHANNEL_RX(0), gain_int);
     } else if(hw.type == HWType::RTLSDR){
         int snapped = HWConfig::rtl_snap_gain(db);
-        rtlsdr_set_tuner_gain(dev_rtl, snapped);
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        if(dev_rtl) rtlsdr_set_tuner_gain(dev_rtl, snapped);
     } else if(hw.type == HWType::KRAKEN){
         // 게인 소유자는 heimdall DAQ 다 (5소자 동시). 파워스펙트럼 위 게인 위젯도
         // 이 공통 경로로 들어오므로 DF 쪽과 같은 몸을 쓴다 — RTL 이산 스텝으로
@@ -150,6 +163,7 @@ void FFTViewer::set_gain(float db){
                               kerr, sizeof kerr))
             bewe_log_push(2, "[Kraken] gain set failed: %s\n", kerr);
     } else if(hw.type == HWType::PLUTO){
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
         auto* phy = (struct iio_device*)pluto_phy_dev;
         if(!phy) return;
         struct iio_channel* v0 = iio_device_find_channel(phy, "voltage0", false);

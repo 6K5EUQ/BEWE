@@ -11,6 +11,10 @@
 #include <rtl-sdr.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <mutex>
+
+extern std::mutex g_sdr_dev_mtx;   // hw_detect.cpp — set_gain 과 핸들 close 직렬화
+extern std::atomic<uint32_t> g_cap_gen;   // hw_detect.cpp — 버린 캡처 스레드 세대
 
 // RTL-SDR V4 고정 파라미터
 static constexpr uint32_t RTL_SAMPLE_RATE = 2560000;  // 2.56 MSPS (3.2M 은 USB/Pi 에서 샘플드롭 잦음)
@@ -52,12 +56,22 @@ bool FFTViewer::initialize_rtlsdr(float cf_mhz){
         dev_idx = atoi(xi);
         bewe_log_push(0,"RTL-SDR: idx %d (env)\n", dev_idx);
     }
-    int r = rtlsdr_open(&dev_rtl, dev_idx);
+    // 지역에서 열고 락 안에서 대입 — 버린 캡처 스레드가 종료 시 락 아래 dev_rtl 을
+    // 자기 핸들과 비교·정리한다 (bladerf_io.cpp initialize_bladerf 와 같은 이유).
+    rtlsdr_dev_t* nd = nullptr;
+    int r = rtlsdr_open(&nd, dev_idx);
     if(r < 0){
         fprintf(stderr,"RTL-SDR: open failed idx %d (%d)\n", dev_idx, r);
         rtl_set_owned_serial(nullptr);
         return false;
     }
+    { std::lock_guard<std::mutex> lk(g_sdr_dev_mtx); dev_rtl = nd; }
+    // 실패 경로: 락 아래 닫고 null (set_gain 과 직렬화)
+    auto fail_close = [&](){
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        if(dev_rtl == nd) dev_rtl = nullptr;
+        rtlsdr_close(nd);
+    };
 
     // 실제로 연 동글의 EEPROM 시리얼을 기록한다. USB 리셋/파워사이클이 이걸로
     // 대상을 좁힌다 — 없으면 후보가 2개 이상일 때 리셋 자체를 거부한다.
@@ -76,7 +90,7 @@ bool FFTViewer::initialize_rtlsdr(float cf_mhz){
 
     // 샘플레이트 설정
     r = rtlsdr_set_sample_rate(dev_rtl, RTL_SAMPLE_RATE);
-    if(r < 0){ fprintf(stderr,"RTL-SDR: set_sample_rate failed\n"); rtlsdr_close(dev_rtl); dev_rtl=nullptr; return false; }
+    if(r < 0){ fprintf(stderr,"RTL-SDR: set_sample_rate failed\n"); fail_close(); return false; }
     uint32_t actual_sr = rtlsdr_get_sample_rate(dev_rtl);
 
     // Direct Sampling: HF (<24MHz) 시 Q-branch 자동 전환
@@ -89,7 +103,7 @@ bool FFTViewer::initialize_rtlsdr(float cf_mhz){
 
     // 주파수 설정
     r = rtlsdr_set_center_freq(dev_rtl, (uint32_t)(cf_mhz * 1e6));
-    if(r < 0){ fprintf(stderr,"RTL-SDR: set_center_freq failed\n"); rtlsdr_close(dev_rtl); dev_rtl=nullptr; return false; }
+    if(r < 0){ fprintf(stderr,"RTL-SDR: set_center_freq failed\n"); fail_close(); return false; }
 
     // 튜너 BW 자동 (0 = 샘플레이트 기준 자동)
     rtlsdr_set_tuner_bandwidth(dev_rtl, 0);
@@ -127,6 +141,9 @@ bool FFTViewer::initialize_rtlsdr(float cf_mhz){
     current_spectrum.resize(fft_size,-100.0f);
 
     display_power_min=-100; display_power_max=0;
+    if(fft_plan){ bewe_fftw_destroy(fft_plan); fft_plan=nullptr; }
+    if(fft_in)  { fftwf_free(fft_in);  fft_in=nullptr; }
+    if(fft_out) { fftwf_free(fft_out); fft_out=nullptr; }
     fft_in =fftwf_alloc_complex(fft_size);
     fft_out=fftwf_alloc_complex(fft_size);
     memset(fft_in, 0, fft_size*sizeof(fftwf_complex));
@@ -164,6 +181,14 @@ void FFTViewer::set_frequency(float cf_mhz, bool wait){
 // 동기 read 방식 사용 (async보다 지연 제어 쉬움)
 void FFTViewer::capture_and_process_rtl(){
     CapLifeGuard cap_life(&cap_exited);
+    // 이 스레드의 핸들과 세대 — 버려진 뒤 새로 열린 핸들은 닫지 않는다 (bladerf_io.cpp 참조).
+    const uint32_t my_gen = g_cap_gen.load(std::memory_order_relaxed);
+    rtlsdr_dev_t* const my_rtl = dev_rtl;
+    // 현재 핸들이 내 것일 때만 닫는다. 다르면 손대지 않고 내 핸들은 누수시킨다.
+    auto rtl_teardown = [&](){
+        std::lock_guard<std::mutex> lk(g_sdr_dev_mtx);
+        if(dev_rtl && dev_rtl == my_rtl){ rtlsdr_close(dev_rtl); dev_rtl = nullptr; }
+    };
     static constexpr int RX_MIN = 8192; // 최소 RX 청크 (USB 오버헤드 최소화)
     int rx_chunk = std::max(fft_input_size, RX_MIN);
     size_t    n_bytes = (size_t)rx_chunk * 2;
@@ -185,7 +210,8 @@ void FFTViewer::capture_and_process_rtl(){
 
     // sdr_stream_error 를 루프 조건에 포함: watchdog 등 외부에서 에러를 세팅했을 때
     // 캡처 스레드가 스스로 빠져나와야 재연결 경로의 cap.join() 이 영구 블록되지 않는다.
-    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)){
+    while(is_running && !sdr_stream_error.load(std::memory_order_relaxed)
+          && g_cap_gen.load(std::memory_order_relaxed) == my_gen){
         if(capture_pause.load(std::memory_order_relaxed)){
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             rx_avail=0; rx_pos=0;
@@ -269,6 +295,7 @@ void FFTViewer::capture_and_process_rtl(){
              fft_data.assign((size_t)FFT_HISTORY_ROWS*fft_size,0);
              current_spectrum.assign(fft_size,-80.0f);
              total_ffts=0; current_fft_idx=0; cached_sp_idx=-1;}
+            LongWaterfall::request_rotate();   // SR changed → new file
             {std::lock_guard<std::mutex> lk(wf_events_mtx);
              wf_events.clear(); last_tagged_sec=-1;}
 
@@ -322,12 +349,12 @@ void FFTViewer::capture_and_process_rtl(){
         if(rx_avail == 0){
             int n_read = 0;
             int r = rtlsdr_read_sync(dev_rtl, raw, (int)n_bytes, &n_read);
+            if(g_cap_gen.load(std::memory_order_relaxed) != my_gen) break;   // 버려짐 — 아무것도 만지지 않는다
             if(r < 0 || n_read < (int)n_bytes){
                 fprintf(stderr,"RTL-SDR RX: r=%d n_read=%d - SDR disconnected\n", r, n_read);
                 sdr_stream_error.store(true);
                 // 디바이스 닫고 루프 종료 > ui는 sdr_stream_error 빨간불 표시
-                rtlsdr_close(dev_rtl);
-                dev_rtl = nullptr;
+                rtl_teardown();
                 break;
             }
             // IQ Ring write: 전체 청크
@@ -408,5 +435,5 @@ void FFTViewer::capture_and_process_rtl(){
     }
     delete[] raw;
     delete[] iq16;
-    if(dev_rtl){ rtlsdr_close(dev_rtl); dev_rtl=nullptr; }
+    rtl_teardown();
 }

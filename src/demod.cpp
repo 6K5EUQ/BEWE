@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <vector>
 #include <chrono>
+#include <mutex>
 
 void FFTViewer::dem_worker(int ch_idx){
     Channel& ch=channels[ch_idx];
@@ -135,7 +136,7 @@ void FFTViewer::dem_worker(int ch_idx){
             gate_open = ch.sq_gate.load(std::memory_order_relaxed);
 
             // per-channel IQ recording (squelch-gated, decimated baseband)
-            ch.maybe_rec_iq(fi, fq, gate_open);
+            ch.maybe_rec_iq(fi, fq, gate_open, /*from_dem=*/true);
 
             // ── Demodulate ────────────────────────────────────────────────
             {
@@ -193,12 +194,27 @@ void FFTViewer::dem_worker(int ch_idx){
     bewe_log("DEM[%d] worker exited\n",ch_idx);
 }
 
+// 채널별 start/stop 직렬화. 네트워크 콜백·메인 루프·캡처 스레드(update_dem_by_freq)·
+// 모듈 파이프가 같은 채널의 dem_run/dem_thr 를 check-then-act 로 만지므로, 락 없이는
+// 같은 스레드를 두 번 join 하거나 joinable 스레드에 재대입해 std::terminate 가 난다.
+// 재귀 락: update_dem_by_freq → start_dem/stop_dem 중첩. 락 순서: g_dem_mtx[ch] → g_fw_mtx
+// (bewe_mod_ch_none_only). 락을 쥔 채 net 계층·모듈 on_ch_stop 을 부르지 않는다.
+static std::recursive_mutex g_dem_mtx[MAX_CHANNELS];
+
 void FFTViewer::start_dem(int ch_idx, Channel::DemodMode mode){
     Channel& ch=channels[ch_idx];
+    std::lock_guard<std::recursive_mutex> lk(g_dem_mtx[ch_idx]);
     if(ch.dem_run.load()||!ch.filter_active) return;
     // 자체 복조 디코더가 도는 채널엔 AM/FM 오디오 복조를 띄우지 않는다 (이중 복조 금지).
     // 모든 경로(CH_EDIT·/ch·detect·Holding 복귀·상태 복원)가 여기를 지나므로 한 곳에서 막는다.
     if(mode!=Channel::DM_NONE && bewe_mod_ch_none_only(ch_idx)){ ch.mode=Channel::DM_NONE; return; }
+    // Holding(캡처 범위 밖) 채널은 워커를 띄우지 않고 의도한 mode 만 보존한다 —
+    // update_dem_by_freq 가 범위에 들어올 때 이 mode 로 재개한다.
+    if(ch.dem_paused.load()){
+        if(mode!=Channel::DM_NONE) ch.dem_paused_mode=mode;
+        ch.mode=Channel::DM_NONE;
+        return;
+    }
     ch.mode=mode;
     ch.dem_rp.store(ring_wp.load());
     ch.dem_stop_req.store(false);
@@ -218,15 +234,27 @@ void FFTViewer::stop_dem(int ch_idx, bool stop_decoders){
         for(auto& bm : bewe_modules())
             if(bm.on_ch_stop) bm.on_ch_stop(*this, ch_idx);
     }
-    if(ch.dem_run.load()){
-        ch.dem_stop_req.store(true);
-        if(ch.dem_thr.joinable()) ch.dem_thr.join();
-        ch.dem_run.store(false);
-        ch.mode=Channel::DM_NONE;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_dem_mtx[ch_idx]);
+        if(ch.dem_run.load()){
+            ch.dem_stop_req.store(true);
+            if(ch.dem_thr.joinable()) ch.dem_thr.join();
+            ch.dem_run.store(false);
+            ch.mode=Channel::DM_NONE;
+        }
     }
     // demod(FM/AM) + DMR 워커 모두 정지된 뒤 → per-ch Opus 인코더 잔여/상태 리셋.
     // 채널 삭제/모드전환(stop_decoders=true)에서만: 다음 스트림이 stale 없이 시작.
     if(stop_decoders && net_srv) net_srv->reset_audio_ch((uint8_t)ch_idx);
+}
+
+// Holding 채널의 재개 mode 를 지운다. 모드를 NONE 으로 바꾸는 경로는 start_dem 을
+// 부르지 않으므로, 안 지우면 범위에 들어올 때 update_dem_by_freq 가 옛 AM/FM 으로
+// 되살린다. update_dem_by_freq 와 같은 채널 락 아래에서 쓴다.
+void bewe_dem_clear_resume_mode(FFTViewer& v, int ch_idx){
+    if(ch_idx<0||ch_idx>=MAX_CHANNELS) return;
+    std::lock_guard<std::recursive_mutex> lk(g_dem_mtx[ch_idx]);
+    v.channels[ch_idx].dem_paused_mode = Channel::DM_NONE;
 }
 
 void FFTViewer::stop_all_dem(){
@@ -245,6 +273,7 @@ void FFTViewer::update_dem_by_freq(float new_cf_mhz){
 
     for(int i=0;i<MAX_CHANNELS;i++){
         Channel& ch = channels[i];
+        std::lock_guard<std::recursive_mutex> lk(g_dem_mtx[i]);
         if(!ch.filter_active) continue;  // 필터 없으면 무시
 
         // 채널 대역 전체가 가시 범위 안에 포함되어야 visible (full containment)
