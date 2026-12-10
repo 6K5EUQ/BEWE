@@ -213,6 +213,7 @@ else()
         src/sig_lib_view.cpp
         src/mission_view.cpp
         src/df_view.cpp
+        src/map_view.cpp
         src/df_join.cpp
         src/session_spawn.cpp
         src/local_station.cpp
@@ -250,3 +251,11 @@ else()
     target_compile_options(BEWE PRIVATE -O3 -march=native -DNDEBUG)
 
 endif()
+
+# Debug symbols are split into BEWE.debug next to the binary (kept for crash
+# address lookup); the shipped BEWE binary carries only a debuglink.
+target_compile_options(BEWE PRIVATE -g)
+add_custom_command(TARGET BEWE POST_BUILD
+    COMMAND objcopy --only-keep-debug $<TARGET_FILE:BEWE> $<TARGET_FILE:BEWE>.debug
+    COMMAND objcopy --strip-debug --add-gnu-debuglink=$<TARGET_FILE:BEWE>.debug $<TARGET_FILE:BEWE>
+    VERBATIM)

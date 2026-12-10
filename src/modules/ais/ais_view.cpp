@@ -1,7 +1,7 @@
 // ── AIS 모듈 GUI: DEMOD 데이터 뷰 (공용 modview 컴포넌트로 통일) ────────────
 #include "ais_module.hpp"
 #include "../modview.hpp"
-#include "../common/modview_map.hpp"
+#include "../../modview_map.hpp"
 #include "module_api.hpp"
 #include "fft_viewer.hpp"
 #include "kst_time.hpp"

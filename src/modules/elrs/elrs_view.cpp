@@ -2,7 +2,7 @@
 // 한 행 = 한 링크(UID4,5 묶음)의 최신 1초 요약. 클릭 → 하단 세부(복구 UID/홉/텔레).
 #include "elrs_module.hpp"
 #include "../modview.hpp"
-#include "../common/modview_map.hpp"
+#include "../../modview_map.hpp"
 #include "module_api.hpp"
 #include "fft_viewer.hpp"
 #include "kst_time.hpp"

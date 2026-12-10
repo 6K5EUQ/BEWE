@@ -2,7 +2,7 @@
 // 순수 ImGui ImDrawList. 등거리원통 투영 + OSM 한국 육지/해안선 +
 // 위경도 격자 + 항적 꼬리 + 침로 마커 + 커서고정 휠줌 + 드래그 팬 + auto-fit.
 #include "modview_map.hpp"
-#include "../../korea_osm_data.hpp"   // OSM 한국 해안선 (KR_OSM_COAST) — 육지/해안선 유일 소스
+#include "korea_osm_data.hpp"         // OSM 한국 해안선 (KR_OSM_COAST) — 육지/해안선 유일 소스
 #include "place_labels.hpp"           // 주요 항구 지명 오버레이 (KR_PORTS)
 #include <cmath>
 #include <cstdio>

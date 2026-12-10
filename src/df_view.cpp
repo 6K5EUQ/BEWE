@@ -20,7 +20,7 @@
 #include "net_client.hpp"
 #include "kst_time.hpp"
 #include "modules/modview.hpp"
-#include "modules/common/modview_map.hpp"
+#include "modview_map.hpp"
 
 #include "imgui.h"
 #include <imgui_internal.h>   // BringWindowToDisplayFront / DC.CurrLineTextBaseOffset
